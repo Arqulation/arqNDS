@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.13)
+project(arqNDS C)
+
+set(CMAKE_C_STANDARD 11)
+if(NOT CMAKE_BUILD_TYPE)
+	set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Arqulators, from the arqulators submodule (git submodule update --init): the ARM CPU (cpu/arm).
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/CMakeLists.txt)
+	message(FATAL_ERROR "arqNDS builds with the arqulators submodule: git submodule update --init")
+endif()
+add_subdirectory(arqulators)
+
+add_library(arq_nds STATIC
+	src/arm7.c
+	src/arm9.c
+	src/cart.c
+	src/gpu3d.c
+	src/io.c
+	src/nds.c
+	src/rtc.c
+	src/spi.c
+	src/spu.c
+	src/system.c
+	src/video.c
+	src/video2d.c
+	src/vram.c
+)
+target_include_directories(arq_nds PUBLIC src)
+target_link_libraries(arq_nds PUBLIC arqulators-arm m)
+target_compile_options(arq_nds PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+add_executable(ndsrun tools/ndsrun.c)
+target_link_libraries(ndsrun arq_nds)

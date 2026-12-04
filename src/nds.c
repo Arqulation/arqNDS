@@ -1,0 +1,429 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#include "nds.h"
+
+#include "cart.h"
+#include "gpu3d.h"
+#include "spu.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The machine: both CPUs run in turn for short slices of time, and the events between them (video
+// lines, timers, DMA, the card, sound) happen at the slice edges.
+
+// How far one CPU may run ahead of the other: 32 bus cycles.
+enum { SLICE = 64 };
+
+struct NDS* ndsCreate(void) {
+	struct NDS* nds = calloc(1, sizeof(*nds));
+	if (!nds) {
+		return NULL;
+	}
+	nds->main = calloc(1, SIZE_MAIN);
+	nds->vram = calloc(1, SIZE_VRAM);
+	nds->screenTop = calloc(NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
+	nds->screenBottom = calloc(NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
+	nds->cp15.cachable = calloc(1, 1 << 20);
+	nds->gpu3d = gpu3dCreate();
+	nds->spu = spuCreate();
+	nds->audioCapacity = 4096;
+	nds->audio = calloc((size_t) nds->audioCapacity * 2, sizeof(int16_t));
+	if (!nds->main || !nds->vram || !nds->screenTop || !nds->screenBottom || !nds->cp15.cachable || !nds->gpu3d || !nds->spu || !nds->audio) {
+		ndsDestroy(nds);
+		return NULL;
+	}
+	return nds;
+}
+
+void ndsDestroy(struct NDS* nds) {
+	if (!nds) {
+		return;
+	}
+	cartUnload(nds);
+	gpu3dDestroy(nds->gpu3d);
+	spuDestroy(nds->spu);
+	free(nds->main);
+	free(nds->vram);
+	free(nds->screenTop);
+	free(nds->screenBottom);
+	free(nds->cp15.cachable);
+	free(nds->audio);
+	free(nds);
+}
+
+bool ndsLoadSystem(struct NDS* nds, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize) {
+	if (!bios9 || !bios7 || !firmware || firmwareSize < SIZE_FIRMWARE) {
+		return false;
+	}
+	memcpy(nds->bios9, bios9, SIZE_BIOS9);
+	memcpy(nds->bios7, bios7, SIZE_BIOS7);
+	memcpy(nds->firmware, firmware, SIZE_FIRMWARE);
+	return true;
+}
+
+bool ndsLoadGame(struct NDS* nds, const uint8_t* rom, size_t size) {
+	return size <= 0x80000000u && cartLoad(nds, rom, (uint32_t) size);
+}
+
+void ndsSchedule(struct NDS* nds, enum Event event, int64_t when) {
+	nds->events[event] = when;
+	if (when < nds->nextEvent) {
+		nds->nextEvent = when;
+	}
+}
+
+void ndsUnschedule(struct NDS* nds, enum Event event) {
+	nds->events[event] = INT64_MAX;
+	int64_t next = INT64_MAX;
+	for (int i = 0; i < EV_COUNT; ++i) {
+		if (nds->events[i] < next) {
+			next = nds->events[i];
+		}
+	}
+	nds->nextEvent = next;
+}
+
+bool ndsIrqLine9(const struct NDS* nds) {
+	return (nds->io9.ime & 1) && (nds->io9.ie & nds->io9.irqFlags);
+}
+
+bool ndsIrqLine7(const struct NDS* nds) {
+	return (nds->io7.ime & 1) && (nds->io7.ie & nds->io7.irqFlags);
+}
+
+// The ARM9's CP15 wait ends on an enabled interrupt only with IME on ("DS Power Control"); the
+// ARM7's HALTCNT doesn't look at IME.
+static void wake(struct NDS* nds) {
+	if (nds->arm9.halted && ndsIrqLine9(nds)) {
+		nds->arm9.halted = false;
+	}
+	if (nds->arm7.halted && (nds->io7.ie & nds->io7.irqFlags)) {
+		nds->arm7.halted = false;
+	}
+}
+
+void ndsRequestIrq9(struct NDS* nds, uint32_t flags) {
+	nds->io9.irqFlags |= flags;
+	wake(nds);
+}
+
+void ndsRequestIrq7(struct NDS* nds, uint32_t flags) {
+	nds->io7.irqFlags |= flags;
+	wake(nds);
+}
+
+// The firmware's user settings at 27FFC80h: the newer of its two copies at 3FE00h and 3FF00h, by
+// update counter ("DS Firmware User Settings").
+static void userSettings(struct NDS* nds) {
+	uint32_t const base = (uint32_t) (nds->firmware[0x20] | nds->firmware[0x21] << 8) * 8;
+	const uint8_t* a = nds->firmware + ((base + 0x200 <= SIZE_FIRMWARE) ? base : 0x3FE00);
+	const uint8_t* b = a + 0x100;
+	uint16_t ca = a[0x70] | a[0x71] << 8;
+	uint16_t cb = b[0x70] | b[0x71] << 8;
+	const uint8_t* newest = ((uint16_t) (cb - ca) & 0x7F) == 1 ? b : a;
+	if (((uint16_t) (ca - cb) & 0x7F) == 1) {
+		newest = a;
+	}
+	for (int i = 0; i < 0x70; ++i) {
+		ndsWrite9(nds, 0x027FFC80 + i, newest[i], 1);
+	}
+}
+
+void ndsReset(struct NDS* nds) {
+	struct Cart* cart = nds->cart;
+	nds->cart = NULL;
+	uint8_t* main = nds->main;
+	uint8_t* vram = nds->vram;
+	uint32_t* top = nds->screenTop;
+	uint32_t* bottom = nds->screenBottom;
+	uint8_t* cachable = nds->cp15.cachable;
+	struct Gpu3D* gpu3d = nds->gpu3d;
+	struct Spu* spu = nds->spu;
+	int16_t* audio = nds->audio;
+	int audioCapacity = nds->audioCapacity;
+	uint8_t bios9[SIZE_BIOS9];
+	uint8_t bios7[SIZE_BIOS7];
+	memcpy(bios9, nds->bios9, sizeof(bios9));
+	memcpy(bios7, nds->bios7, sizeof(bios7));
+	uint8_t* firmware = malloc(SIZE_FIRMWARE);
+	if (firmware) {
+		memcpy(firmware, nds->firmware, SIZE_FIRMWARE);
+	}
+	memset(nds, 0, sizeof(*nds));
+	nds->cart = cart;
+	nds->main = main;
+	nds->vram = vram;
+	nds->screenTop = top;
+	nds->screenBottom = bottom;
+	nds->cp15.cachable = cachable;
+	nds->gpu3d = gpu3d;
+	nds->spu = spu;
+	nds->audio = audio;
+	nds->audioCapacity = audioCapacity;
+	memcpy(nds->bios9, bios9, sizeof(bios9));
+	memcpy(nds->bios7, bios7, sizeof(bios7));
+	if (firmware) {
+		memcpy(nds->firmware, firmware, SIZE_FIRMWARE);
+		free(firmware);
+	}
+	memset(nds->main, 0, SIZE_MAIN);
+	memset(nds->vram, 0, SIZE_VRAM);
+	for (int i = 0; i < EV_COUNT; ++i) {
+		nds->events[i] = INT64_MAX;
+	}
+	nds->nextEvent = INT64_MAX;
+	nds->keys = 0x3FF;
+	nds->extKeys = 0x7F;
+
+	gpu3dReset(nds);
+	spuReset(nds);
+	cp15Reset(nds);
+	vramRemap(nds);
+	video2dReset(nds);
+
+	// The state the firmware hands the game ("BIOS RAM Usage"): POSTFLG set, all shared WRAM with
+	// the ARM7, the slots with the ARM9, both engines and the LCDs powered, the speakers on.
+	nds->io9.postFlag = 1;
+	nds->io7.postFlag = 1;
+	nds->wramControl = 3;
+	nds->io9.exmem = 0x6000;
+	nds->io7.exmem = 0x6000;
+	nds->powcnt1 = 0x820F;
+	nds->powcnt2 = 1;
+	nds->wifiWait = 0x30;
+	nds->biosProtect = 0x1204;
+	nds->spiControl = 0;
+	nds->pmRegs[0] = 0x0D;
+	nds->rtcStatus1 = 0x02;
+
+	uint32_t entry9 = 0, entry7 = 0;
+	if (nds->cart) {
+		const uint8_t* h = nds->cart->rom;
+		entry9 = h[0x24] | h[0x25] << 8 | h[0x26] << 16 | (uint32_t) h[0x27] << 24;
+		entry7 = h[0x34] | h[0x35] << 8 | h[0x36] << 16 | (uint32_t) h[0x37] << 24;
+		cartDirectBoot(nds);
+	}
+	userSettings(nds);
+	arm9Reset(nds, entry9);
+	arm7Reset(nds, entry7);
+
+	nds->vcount = 0;
+	ndsSchedule(nds, EV_LINE, NDS_CYCLES_PER_LINE);
+	ndsSchedule(nds, EV_HBLANK9, NDS_HBLANK9);
+	ndsSchedule(nds, EV_HBLANK7, NDS_HBLANK7);
+	spuStart(nds);
+}
+
+void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {
+	nds->keys = keys & 0x3FF;
+	nds->extKeys = (nds->extKeys & ~0x03) | (extKeys & 0x03);
+	// The keypad IRQ, for each CPU whose KEYCNT asks for it (as on the GBA).
+	struct CpuIo* ios[2] = { &nds->io9, &nds->io7 };
+	for (int i = 0; i < 2; ++i) {
+		uint16_t control = ios[i]->keyControl;
+		if (!(control & 0x4000)) {
+			continue;
+		}
+		uint16_t pressed = ~nds->keys & 0x3FF;
+		uint16_t wanted = control & 0x3FF;
+		bool fire = (control & 0x8000) ? (pressed & wanted) == wanted : (pressed & wanted) != 0;
+		if (fire) {
+			if (i == 0) {
+				ndsRequestIrq9(nds, IRQ_KEYPAD);
+			} else {
+				ndsRequestIrq7(nds, IRQ_KEYPAD);
+			}
+		}
+	}
+}
+
+void ndsSetTouch(struct NDS* nds, bool touching, int x, int y) {
+	nds->touching = touching;
+	nds->touchX = (uint16_t) (x < 0 ? 0 : x > 255 ? 255 : x);
+	nds->touchY = (uint16_t) (y < 0 ? 0 : y > 191 ? 191 : y);
+	// Pen down shows in EXTKEYIN bit 6.
+	nds->extKeys = touching ? (nds->extKeys & ~0x40) : (nds->extKeys | 0x40);
+}
+
+static void lineStart(struct NDS* nds, int64_t when) {
+	nds->vcount = (uint16_t) ((nds->vcount + 1) % NDS_LINES);
+	int line = nds->vcount;
+	nds->dispstat9 &= ~2;
+	nds->dispstat7 &= ~2;
+	if (line == 0) {
+		nds->frameDone = true;
+		nds->frameStart = when;
+		nds->frame++;
+	}
+	if (line == 192) {
+		nds->dispstat9 |= 1;
+		nds->dispstat7 |= 1;
+		if (nds->dispstat9 & 8) {
+			ndsRequestIrq9(nds, IRQ_VBLANK);
+		}
+		if (nds->dispstat7 & 8) {
+			ndsRequestIrq7(nds, IRQ_VBLANK);
+		}
+		dmaTrigger(nds, true, 1);
+		dmaTrigger(nds, false, 1);
+		gpu3dVBlank(nds);
+	}
+	if (line == 262) {
+		nds->dispstat9 &= ~1;
+		nds->dispstat7 &= ~1;
+	}
+	if (line == 0) {
+		video2dFrameStart(nds);
+	}
+	video2dWindowLine(nds, line);
+	// V-counter match, LYC in DISPSTAT bits 8-15 and 7.
+	uint16_t lyc9 = (uint16_t) ((nds->dispstat9 >> 8) | ((nds->dispstat9 & 0x80) << 1));
+	uint16_t lyc7 = (uint16_t) ((nds->dispstat7 >> 8) | ((nds->dispstat7 & 0x80) << 1));
+	if (line == lyc9) {
+		nds->dispstat9 |= 4;
+		if (nds->dispstat9 & 0x20) {
+			ndsRequestIrq9(nds, IRQ_VCOUNT);
+		}
+	} else {
+		nds->dispstat9 &= ~4;
+	}
+	if (line == lyc7) {
+		nds->dispstat7 |= 4;
+		if (nds->dispstat7 & 0x20) {
+			ndsRequestIrq7(nds, IRQ_VCOUNT);
+		}
+	} else {
+		nds->dispstat7 &= ~4;
+	}
+	// Start of display DMA, for lines 2..193 ("GBA DMA Transfers", video capture mode, as the DS
+	// keeps it).
+	if (line >= 2 && line < 194) {
+		dmaTrigger(nds, true, 3);
+	}
+	if (line == 214) {
+		gpu3dRender(nds);
+	}
+	ndsSchedule(nds, EV_LINE, when + NDS_CYCLES_PER_LINE);
+	ndsSchedule(nds, EV_HBLANK9, when + NDS_HBLANK9);
+	ndsSchedule(nds, EV_HBLANK7, when + NDS_HBLANK7);
+}
+
+static void hblank9(struct NDS* nds) {
+	int line = nds->vcount;
+	nds->dispstat9 |= 2;
+	if (nds->dispstat9 & 0x10) {
+		ndsRequestIrq9(nds, IRQ_HBLANK);
+	}
+	if (line < 192) {
+		video2dRenderLine(nds, line);
+		dmaTrigger(nds, true, 2);
+	}
+	ndsUnschedule(nds, EV_HBLANK9);
+}
+
+static void hblank7(struct NDS* nds) {
+	nds->dispstat7 |= 2;
+	if (nds->dispstat7 & 0x10) {
+		ndsRequestIrq7(nds, IRQ_HBLANK);
+	}
+	ndsUnschedule(nds, EV_HBLANK7);
+}
+
+static void runEvents(struct NDS* nds) {
+	while (nds->nextEvent <= nds->now) {
+		int64_t const when = nds->nextEvent;
+		int which = 0;
+		for (int i = 0; i < EV_COUNT; ++i) {
+			if (nds->events[i] == when) {
+				which = i;
+				break;
+			}
+		}
+		ndsUnschedule(nds, which);
+		switch (which) {
+		case EV_LINE:
+			lineStart(nds, when);
+			break;
+		case EV_HBLANK9:
+			hblank9(nds);
+			break;
+		case EV_HBLANK7:
+			hblank7(nds);
+			break;
+		case EV_TIMER9:
+			timersEvent(nds, true);
+			break;
+		case EV_TIMER7:
+			timersEvent(nds, false);
+			break;
+		case EV_DMA9:
+			dmaEvent(nds, true);
+			break;
+		case EV_DMA7:
+			dmaEvent(nds, false);
+			break;
+		case EV_CART:
+			cartEvent(nds);
+			break;
+		case EV_SPU:
+			spuEvent(nds, when);
+			break;
+		case EV_GX:
+			gpu3dEvent(nds);
+			break;
+		case EV_SPI:
+			break;
+		}
+	}
+}
+
+void ndsRunFrame(struct NDS* nds) {
+	nds->frameDone = false;
+	nds->audioCount = 0;
+	while (!nds->frameDone) {
+		int64_t target = nds->now + SLICE;
+		if (nds->nextEvent < target) {
+			target = nds->nextEvent;
+		}
+		if (target < nds->now) {
+			target = nds->now;
+		}
+		arm9Run(nds, target);
+		arm7Run(nds, target);
+		nds->now = target;
+		runEvents(nds);
+	}
+}
+
+static FILE* traceFiles[2];
+static long traceLeft[2];
+static long traceFrame;
+static bool traceReady;
+
+void ndsTrace(struct NDS* nds, const struct ArmCpu* cpu, int which) {
+	if (!traceReady) {
+		traceReady = true;
+		const char* count = getenv("NDS_TRACE_COUNT");
+		const char* frame = getenv("NDS_TRACE_FRAME");
+		traceFrame = frame ? atol(frame) : 0;
+		for (int i = 0; i < 2; ++i) {
+			const char* path = getenv(i ? "NDS_TRACE7" : "NDS_TRACE9");
+			traceFiles[i] = path ? fopen(path, "w") : NULL;
+			traceLeft[i] = count ? atol(count) : 100000;
+		}
+	}
+	int i = which == 7;
+	if (!traceFiles[i] || nds->frame < (uint32_t) traceFrame || traceLeft[i] <= 0) {
+		return;
+	}
+	bool thumb = cpu->cpsr & 0x20;
+	fprintf(traceFiles[i], "%08X %c %lld\n", cpu->r[15] - (thumb ? 2 : 4), thumb ? 'T' : 'A', (long long) cpu->time);
+	if (--traceLeft[i] == 0) {
+		fclose(traceFiles[i]);
+		traceFiles[i] = NULL;
+	}
+}

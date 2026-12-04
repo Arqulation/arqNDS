@@ -1,0 +1,400 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#ifndef ARQ_NDS_H
+#define ARQ_NDS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// The Nintendo DS: an ARM946E-S (the ARM9) at twice the 33.513982 MHz bus clock and an ARM7TDMI
+// (the ARM7) at the bus clock, as GBATEK describes them. Every time in this emulator is counted in
+// ARM9 cycles, half a bus cycle.
+
+enum {
+	NDS_BUS_HZ = 33513982,
+	NDS_CYCLES_PER_DOT = 12,
+	NDS_DOTS_PER_LINE = 355,
+	NDS_CYCLES_PER_LINE = NDS_CYCLES_PER_DOT * NDS_DOTS_PER_LINE,
+	NDS_LINES = 263,
+	NDS_CYCLES_PER_FRAME = NDS_CYCLES_PER_LINE * NDS_LINES,
+	// The H-Blank flag goes up after 1606 bus cycles of a line on the ARM9, 1613 on the ARM7.
+	NDS_HBLANK9 = 1606 * 2,
+	NDS_HBLANK7 = 1613 * 2,
+	NDS_WIDTH = 256,
+	NDS_HEIGHT = 192,
+};
+
+enum {
+	SIZE_MAIN = 4 << 20,
+	SIZE_SHARED_WRAM = 32 << 10,
+	SIZE_ARM7_WRAM = 64 << 10,
+	SIZE_ITCM = 32 << 10,
+	SIZE_DTCM = 16 << 10,
+	SIZE_BIOS9 = 4 << 10,
+	SIZE_BIOS7 = 16 << 10,
+	SIZE_FIRMWARE = 256 << 10,
+	SIZE_PALETTE = 2 << 10,
+	SIZE_OAM = 2 << 10,
+	// VRAM banks A-I together.
+	SIZE_VRAM = 656 << 10,
+};
+
+// Interrupt flags (IE, IF).
+enum {
+	IRQ_VBLANK = 1 << 0,
+	IRQ_HBLANK = 1 << 1,
+	IRQ_VCOUNT = 1 << 2,
+	IRQ_TIMER0 = 1 << 3,
+	IRQ_RTC = 1 << 7,
+	IRQ_DMA0 = 1 << 8,
+	IRQ_KEYPAD = 1 << 12,
+	IRQ_GBA_SLOT = 1 << 13,
+	IRQ_IPC_SYNC = 1 << 16,
+	IRQ_IPC_SEND_EMPTY = 1 << 17,
+	IRQ_IPC_RECV = 1 << 18,
+	IRQ_CART_DONE = 1 << 19,
+	IRQ_CART_IREQ = 1 << 20,
+	IRQ_GXFIFO = 1 << 21,
+	IRQ_HINGE = 1 << 22,
+	IRQ_SPI = 1 << 23,
+	IRQ_WIFI = 1 << 24,
+};
+
+// One CPU's registers, in the form Arqulators' cpu/arm wants them (arm.h).
+struct ArmCpu {
+	uint32_t r[16];
+	uint32_t cpsr;
+	uint32_t spsr;
+	uint32_t bank[6][7];
+	uint32_t bankSpsr[6];
+	uint32_t prefetch[2];
+	uint32_t mode;
+	bool irqMasked;
+	bool fetchSeq;
+	// Halted until an enabled interrupt is requested (the ARM9's CP15 wait, the ARM7's HALTCNT).
+	bool halted;
+	// The CPU's own clock, ahead of the machine's while it runs a slice.
+	int64_t time;
+};
+
+// The ARM946E-S's system control coprocessor, and what it decides for each access.
+struct Cp15 {
+	uint32_t control;
+	uint32_t dtcmSetting;
+	uint32_t itcmSetting;
+	uint32_t region[8];
+	uint32_t dataCachable;
+	uint32_t codeCachable;
+	uint32_t writeBufferable;
+	uint32_t dataPermissions;
+	uint32_t codePermissions;
+	uint32_t traceProcessId;
+	// Derived: where the TCMs answer.
+	uint32_t dtcmBase;
+	uint32_t dtcmMask;
+	uint32_t itcmEnd;
+	bool dtcmReadable;
+	bool itcmReadable;
+	bool dtcmOn;
+	bool itcmOn;
+	// Caches, for timing: tags of 4 ways x sets, 32-byte lines; the next way to replace per set.
+	uint32_t icacheTag[64][4];
+	uint32_t dcacheTag[32][4];
+	uint8_t icacheNext[64];
+	uint8_t dcacheNext[32];
+	// Per 4K page, whether code (bit 0) and data (bit 1) are cachable there, from the protection unit.
+	uint8_t* cachable;
+};
+
+// A DMA channel.
+struct Dma {
+	uint32_t source;
+	uint32_t dest;
+	uint32_t count;
+	uint32_t control;
+	// Running copies of the registers.
+	uint32_t nowSource;
+	uint32_t nowDest;
+	uint32_t nowCount;
+	bool pending;
+};
+
+struct Timer {
+	uint16_t reload;
+	uint16_t control;
+	uint16_t counter;
+	// The time the counter last had the value above.
+	int64_t since;
+};
+
+// The per-CPU I/O: interrupts, timers, DMA, IPC and the keypad's IRQ.
+struct CpuIo {
+	uint32_t ime;
+	uint32_t ie;
+	uint32_t irqFlags;
+	struct Dma dma[4];
+	uint32_t dmaFill[4];
+	struct Timer timers[4];
+	uint16_t keyControl;
+	uint16_t ipcSync;
+	uint16_t ipcFifoControl;
+	uint32_t ipcFifo[16];
+	int ipcFifoCount;
+	int ipcFifoHead;
+	uint32_t ipcLastRead;
+	uint16_t exmem;
+	uint8_t postFlag;
+};
+
+// One 2D engine's registers.
+struct Engine2D {
+	uint32_t dispcnt;
+	uint16_t bgcnt[4];
+	uint16_t bghofs[4];
+	uint16_t bgvofs[4];
+	int16_t bgpa[2], bgpb[2], bgpc[2], bgpd[2];
+	int32_t bgx[2], bgy[2];
+	// The affine reference points as the renderer moves them line by line.
+	int32_t bgxNow[2], bgyNow[2];
+	uint16_t winh[2];
+	uint16_t winv[2];
+	uint16_t winin;
+	uint16_t winout;
+	uint16_t mosaic;
+	uint16_t bldcnt;
+	uint16_t bldalpha;
+	uint16_t bldy;
+	uint16_t masterBright;
+};
+
+struct Cart;
+struct Gpu3D;
+struct Spu;
+
+struct NDS {
+	struct ArmCpu arm9;
+	struct ArmCpu arm7;
+	struct Cp15 cp15;
+	struct CpuIo io9;
+	struct CpuIo io7;
+
+	// The machine's clock: both CPUs have run up to here.
+	int64_t now;
+	// Events: each a time, or INT64_MAX when not scheduled.
+	int64_t events[16];
+	int64_t nextEvent;
+	int64_t frameStart;
+	bool frameDone;
+
+	// Video timing.
+	uint16_t vcount;
+	uint16_t dispstat9;
+	uint16_t dispstat7;
+	uint32_t frame;
+
+	// Memory.
+	uint8_t* main;
+	uint8_t sharedWram[SIZE_SHARED_WRAM];
+	uint8_t arm7Wram[SIZE_ARM7_WRAM];
+	uint8_t itcm[SIZE_ITCM];
+	uint8_t dtcm[SIZE_DTCM];
+	uint8_t bios9[SIZE_BIOS9];
+	uint8_t bios7[SIZE_BIOS7];
+	uint8_t palette[SIZE_PALETTE];
+	uint8_t oam[SIZE_OAM];
+	uint8_t* vram;
+	uint8_t wramControl;
+	uint8_t vramControl[9];
+	uint32_t biosProtect;
+	uint16_t powcnt1;
+	uint16_t powcnt2;
+	uint16_t wifiWait;
+	uint8_t haltControl;
+
+	// VRAM mapping, in 16K pages: per page, a mask of the banks there (bit n for bank A+n), for the
+	// ARM9's areas (BG A 512K, BG B 128K, OBJ A 256K, OBJ B 128K, LCDC 656K) and the ARM7's 256K.
+	uint16_t vramBgA[32];
+	uint16_t vramBgB[8];
+	uint16_t vramObjA[16];
+	uint16_t vramObjB[8];
+	uint16_t vramLcdc[41];
+	uint16_t vramArm7[16];
+	// Extended palettes and 3D memory, per slot: BG ext A/B (4 x 8K), OBJ ext A/B (8K), texture
+	// image (4 x 128K, in 16K pages), texture palette (6 x 16K).
+	uint16_t vramBgExtA[4];
+	uint16_t vramBgExtB[4];
+	uint16_t vramObjExtA;
+	uint16_t vramObjExtB;
+	uint16_t vramTexture[32];
+	uint16_t vramTexPalette[8];
+	// Where each bank starts in the space it is mapped to (in 16K pages), for its offset there.
+	int vramBankBase[9];
+
+	// Keys: the GBA set (bit set = released), and X, Y, debug, pen and hinge.
+	uint16_t keys;
+	uint16_t extKeys;
+	bool touching;
+	uint16_t touchX;
+	uint16_t touchY;
+
+	// Maths unit.
+	uint16_t divControl;
+	int64_t divNumer;
+	int64_t divDenom;
+	int64_t divResult;
+	int64_t divRemainder;
+	int64_t divDone;
+	uint16_t sqrtControl;
+	uint64_t sqrtParam;
+	uint32_t sqrtResult;
+	int64_t sqrtDone;
+
+	// The two 2D engines, and the display capture and FIFO registers.
+	struct Engine2D engineA;
+	struct Engine2D engineB;
+	uint32_t dispcapcnt;
+	uint16_t disp3dcnt;
+	uint32_t dispMmemFifo;
+	uint32_t* screenTop;
+	uint32_t* screenBottom;
+
+	// Serial devices and the cartridge.
+	struct Cart* cart;
+	uint8_t firmware[SIZE_FIRMWARE];
+	uint16_t spiControl;
+	uint8_t spiData;
+	uint8_t spiDevice;
+	bool spiSelected;
+	// Firmware flash state.
+	uint8_t flashCommand;
+	uint32_t flashAddress;
+	int flashStep;
+	uint8_t flashStatus;
+	// Touchscreen controller state.
+	uint8_t tscControl;
+	uint16_t tscValue;
+	int tscStep;
+	// Power management device.
+	uint8_t pmIndex;
+	bool pmHaveIndex;
+	uint8_t pmRegs[8];
+	// Real-time clock.
+	uint8_t rtcPins;
+	uint8_t rtcCommand;
+	int rtcBit;
+	int rtcByte;
+	uint8_t rtcData[8];
+	uint8_t rtcStatus1;
+	uint8_t rtcStatus2;
+	uint8_t rtcAlarm1[3];
+	uint8_t rtcAlarm2[3];
+	uint8_t rtcClockAdjust;
+	uint8_t rtcFree;
+	uint8_t rtcShift;
+	uint8_t rtcOut;
+	bool rtcReading;
+	int64_t rtcBase;
+
+	struct Gpu3D* gpu3d;
+	struct Spu* spu;
+
+	// Output: a frame's audio, stereo 16-bit at 32768 Hz.
+	int16_t* audio;
+	int audioCount;
+	int audioCapacity;
+};
+
+enum Event {
+	EV_LINE,
+	EV_HBLANK9,
+	EV_HBLANK7,
+	EV_TIMER9,
+	EV_TIMER7,
+	EV_DMA9,
+	EV_DMA7,
+	EV_CART,
+	EV_SPU,
+	EV_GX,
+	EV_SPI,
+	EV_COUNT,
+};
+
+struct NDS* ndsCreate(void);
+void ndsDestroy(struct NDS*);
+// The BIOS and firmware dumps: bios9 4K, bios7 16K, firmware 256K.
+bool ndsLoadSystem(struct NDS*, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize);
+// The game; the emulator keeps its own copy.
+bool ndsLoadGame(struct NDS*, const uint8_t* rom, size_t size);
+// Starts the game as the firmware would have left it (direct boot).
+void ndsReset(struct NDS*);
+void ndsRunFrame(struct NDS*);
+void ndsSetKeys(struct NDS*, uint16_t keys, uint16_t extKeys);
+void ndsSetTouch(struct NDS*, bool touching, int x, int y);
+
+// Inside the emulator.
+void ndsSchedule(struct NDS*, enum Event, int64_t when);
+void ndsUnschedule(struct NDS*, enum Event);
+void ndsRequestIrq9(struct NDS*, uint32_t flags);
+void ndsRequestIrq7(struct NDS*, uint32_t flags);
+bool ndsIrqLine9(const struct NDS*);
+bool ndsIrqLine7(const struct NDS*);
+
+// For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the
+// time, from frame NDS_TRACE_FRAME on, for NDS_TRACE_COUNT instructions.
+void ndsTrace(struct NDS*, const struct ArmCpu*, int which);
+
+void arm9Reset(struct NDS*, uint32_t entry);
+void arm7Reset(struct NDS*, uint32_t entry);
+void arm9Run(struct NDS*, int64_t until);
+void arm7Run(struct NDS*, int64_t until);
+void cp15Reset(struct NDS*);
+
+uint32_t ndsRead9(struct NDS*, uint32_t address, int size);
+uint32_t ndsBusRead9(struct NDS*, uint32_t address, int size);
+void ndsBusWrite9(struct NDS*, uint32_t address, uint32_t value, int size);
+void ndsWrite9(struct NDS*, uint32_t address, uint32_t value, int size);
+uint32_t ndsRead7(struct NDS*, uint32_t address, int size);
+void ndsWrite7(struct NDS*, uint32_t address, uint32_t value, int size);
+
+uint32_t io9Read(struct NDS*, uint32_t address, int size);
+void io9Write(struct NDS*, uint32_t address, uint32_t value, int size);
+uint32_t io7Read(struct NDS*, uint32_t address, int size);
+void io7Write(struct NDS*, uint32_t address, uint32_t value, int size);
+
+void vramRemap(struct NDS*);
+uint32_t vramRead(const struct NDS*, const uint16_t* pages, uint32_t offset, int size);
+void vramWrite(struct NDS*, const uint16_t* pages, uint32_t offset, uint32_t value, int size);
+// A byte of VRAM as an engine sees it at a mapping's offset.
+const uint8_t* vramAt(const struct NDS*, const uint16_t* pages, uint32_t offset);
+
+void timersWrite(struct NDS*, struct CpuIo*, bool arm9, int index, uint16_t reload, uint16_t control, int mask);
+uint16_t timersRead(struct NDS*, struct CpuIo*, bool arm9, int index);
+void timersEvent(struct NDS*, bool arm9);
+void dmaWrite(struct NDS*, bool arm9, int channel, uint32_t control);
+void dmaTrigger(struct NDS*, bool arm9, int mode);
+void dmaEvent(struct NDS*, bool arm9);
+
+void ipcSyncWrite(struct NDS*, bool arm9, uint16_t value);
+void ipcFifoControlWrite(struct NDS*, bool arm9, uint16_t value);
+void ipcFifoSend(struct NDS*, bool arm9, uint32_t value);
+uint32_t ipcFifoReceive(struct NDS*, bool arm9);
+uint16_t ipcFifoControlRead(const struct NDS*, bool arm9);
+
+void mathsWrite(struct NDS*);
+void sqrtWrite(struct NDS*);
+
+void videoLine(struct NDS*);
+void video2dRenderLine(struct NDS*, int line);
+void video2dReset(struct NDS*);
+void video2dFrameStart(struct NDS*);
+void video2dWindowLine(struct NDS*, int line);
+
+void spiWrite(struct NDS*, uint8_t value);
+void spiControlWrite(struct NDS*, uint16_t value);
+void rtcWrite(struct NDS*, uint8_t value);
+uint8_t rtcRead(struct NDS*);
+
+#endif

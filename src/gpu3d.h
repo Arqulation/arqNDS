@@ -1,0 +1,27 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#ifndef ARQ_NDS_GPU3D_H
+#define ARQ_NDS_GPU3D_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+struct NDS;
+struct Gpu3D;
+
+struct Gpu3D* gpu3dCreate(void);
+void gpu3dDestroy(struct Gpu3D*);
+void gpu3dReset(struct NDS*);
+uint32_t gpu3dRead(struct NDS*, uint32_t address, int size);
+void gpu3dWrite(struct NDS*, uint32_t address, uint32_t value, int size);
+void gpu3dVBlank(struct NDS*);
+void gpu3dRender(struct NDS*);
+void gpu3dEvent(struct NDS*);
+void gpu3dCheckDma(struct NDS*);
+// The rendered 3D line for engine A's BG0: 256 pixels, alpha in bits 24-28 (0 = transparent), RGB
+// in 6 bits each.
+const uint32_t* gpu3dLine(struct NDS*, int line);
+
+#endif

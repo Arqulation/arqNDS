@@ -1,0 +1,233 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#include "nds.h"
+
+#include <string.h>
+
+// VRAM banks A-I and where VRAMCNT puts them ("DS Memory Control - VRAM"). Each area is a list of
+// 16K pages, each holding a mask of the banks mapped there; where banks overlap, reads OR them
+// together and writes go to all of them.
+
+enum { BANK_A, BANK_B, BANK_C, BANK_D, BANK_E, BANK_F, BANK_G, BANK_H, BANK_I, BANKS };
+
+// Each bank's start in nds->vram (the LCDC order), and its size.
+static const uint32_t bankStart[BANKS] = { 0x00000, 0x20000, 0x40000, 0x60000, 0x80000, 0x90000, 0x94000, 0x98000, 0xA0000 };
+static const uint32_t bankSize[BANKS] = { 0x20000, 0x20000, 0x20000, 0x20000, 0x10000, 0x4000, 0x4000, 0x8000, 0x4000 };
+
+// Maps a bank into an area at a 16K page.
+static void place(struct NDS* nds, uint16_t* pages, int count, int bank, int page) {
+	nds->vramBankBase[bank] = page;
+	int n = (int) (bankSize[bank] >> 14);
+	for (int i = 0; i < n && page + i < count; ++i) {
+		pages[page + i] |= (uint16_t) (1u << bank);
+	}
+}
+
+// Extended palette slots are 8K: maps `slots` of a bank from `slot` on.
+static void placeSlots(struct NDS* nds, uint16_t* table, int count, int bank, int slot, int slots) {
+	nds->vramBankBase[bank] = slot;
+	for (int i = 0; i < slots && slot + i < count; ++i) {
+		table[slot + i] |= (uint16_t) (1u << bank);
+	}
+}
+
+void vramRemap(struct NDS* nds) {
+	memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
+	memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
+	memset(nds->vramObjA, 0, sizeof(nds->vramObjA));
+	memset(nds->vramObjB, 0, sizeof(nds->vramObjB));
+	memset(nds->vramLcdc, 0, sizeof(nds->vramLcdc));
+	memset(nds->vramArm7, 0, sizeof(nds->vramArm7));
+	memset(nds->vramBgExtA, 0, sizeof(nds->vramBgExtA));
+	memset(nds->vramBgExtB, 0, sizeof(nds->vramBgExtB));
+	nds->vramObjExtA = 0;
+	nds->vramObjExtB = 0;
+	memset(nds->vramTexture, 0, sizeof(nds->vramTexture));
+	memset(nds->vramTexPalette, 0, sizeof(nds->vramTexPalette));
+	static const int lcdcPage[BANKS] = { 0, 8, 16, 24, 32, 36, 37, 38, 40 };
+	for (int bank = 0; bank < BANKS; ++bank) {
+		uint8_t c = nds->vramControl[bank];
+		if (!(c & 0x80)) {
+			continue;
+		}
+		int mst = c & 7;
+		int ofs = (c >> 3) & 3;
+		switch (bank) {
+		case BANK_A:
+		case BANK_B:
+			switch (mst & 3) {
+			case 0:
+				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
+				break;
+			case 1:
+				place(nds, nds->vramBgA, 32, bank, 8 * ofs);
+				break;
+			case 2:
+				place(nds, nds->vramObjA, 16, bank, 8 * (ofs & 1));
+				break;
+			case 3:
+				place(nds, nds->vramTexture, 32, bank, 8 * ofs);
+				break;
+			}
+			break;
+		case BANK_C:
+		case BANK_D:
+			switch (mst) {
+			case 0:
+				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
+				break;
+			case 1:
+				place(nds, nds->vramBgA, 32, bank, 8 * ofs);
+				break;
+			case 2:
+				place(nds, nds->vramArm7, 16, bank, 8 * (ofs & 1));
+				break;
+			case 3:
+				place(nds, nds->vramTexture, 32, bank, 8 * ofs);
+				break;
+			case 4:
+				if (bank == BANK_C) {
+					place(nds, nds->vramBgB, 8, bank, 0);
+				} else {
+					place(nds, nds->vramObjB, 8, bank, 0);
+				}
+				break;
+			}
+			break;
+		case BANK_E:
+			switch (mst) {
+			case 0:
+				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
+				break;
+			case 1:
+				place(nds, nds->vramBgA, 32, bank, 0);
+				break;
+			case 2:
+				place(nds, nds->vramObjA, 16, bank, 0);
+				break;
+			case 3:
+				place(nds, nds->vramTexPalette, 8, bank, 0);
+				break;
+			case 4:
+				// Only its lower 32K: four 8K slots.
+				placeSlots(nds, nds->vramBgExtA, 4, bank, 0, 4);
+				break;
+			}
+			break;
+		case BANK_F:
+		case BANK_G: {
+			int page = (ofs & 1) + 4 * (ofs >> 1);
+			switch (mst) {
+			case 0:
+				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
+				break;
+			case 1:
+				place(nds, nds->vramBgA, 32, bank, page);
+				break;
+			case 2:
+				place(nds, nds->vramObjA, 16, bank, page);
+				break;
+			case 3:
+				place(nds, nds->vramTexPalette, 8, bank, page);
+				break;
+			case 4:
+				placeSlots(nds, nds->vramBgExtA, 4, bank, (ofs & 1) * 2, 2);
+				break;
+			case 5:
+				nds->vramObjExtA |= (uint16_t) (1u << bank);
+				nds->vramBankBase[bank] = 0;
+				break;
+			}
+			break;
+		}
+		case BANK_H:
+			switch (mst & 3) {
+			case 0:
+				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
+				break;
+			case 1:
+				place(nds, nds->vramBgB, 8, bank, 0);
+				break;
+			case 2:
+				placeSlots(nds, nds->vramBgExtB, 4, bank, 0, 4);
+				break;
+			}
+			break;
+		case BANK_I:
+			switch (mst & 3) {
+			case 0:
+				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
+				break;
+			case 1:
+				place(nds, nds->vramBgB, 8, bank, 2);
+				break;
+			case 2:
+				place(nds, nds->vramObjB, 8, bank, 0);
+				break;
+			case 3:
+				nds->vramObjExtB |= (uint16_t) (1u << bank);
+				nds->vramBankBase[bank] = 0;
+				break;
+			}
+			break;
+		}
+	}
+}
+
+// Where `offset` in an area falls in a bank that is mapped there.
+static uint32_t bankOffset(const struct NDS* nds, int bank, uint32_t offset) {
+	uint32_t within = offset - ((uint32_t) nds->vramBankBase[bank] << 14);
+	return bankStart[bank] + (within & (bankSize[bank] - 1));
+}
+
+static uint32_t loadSized(const uint8_t* p, int size) {
+	return size == 4 ? (p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24) : size == 2 ? (uint32_t) (p[0] | p[1] << 8) : *p;
+}
+
+uint32_t vramRead(const struct NDS* nds, const uint16_t* pages, uint32_t offset, int size) {
+	uint16_t mask = pages[offset >> 14];
+	uint32_t value = 0;
+	while (mask) {
+		int bank = __builtin_ctz(mask);
+		mask &= mask - 1;
+		value |= loadSized(&nds->vram[bankOffset(nds, bank, offset)], size);
+	}
+	return value;
+}
+
+void vramWrite(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t value, int size) {
+	uint16_t mask = pages[offset >> 14];
+	while (mask) {
+		int bank = __builtin_ctz(mask);
+		mask &= mask - 1;
+		uint8_t* p = &nds->vram[bankOffset(nds, bank, offset)];
+		p[0] = (uint8_t) value;
+		if (size > 1) {
+			p[1] = (uint8_t) (value >> 8);
+		}
+		if (size == 4) {
+			p[2] = (uint8_t) (value >> 16);
+			p[3] = (uint8_t) (value >> 24);
+		}
+	}
+}
+
+const uint8_t* vramAt(const struct NDS* nds, const uint16_t* pages, uint32_t offset) {
+	uint16_t mask = pages[offset >> 14];
+	if (!mask) {
+		return NULL;
+	}
+	return &nds->vram[bankOffset(nds, __builtin_ctz(mask), offset)];
+}
+
+// An 8K extended palette slot, or NULL when no bank is mapped there.
+const uint8_t* vramSlot(const struct NDS* nds, uint16_t mask, int slot) {
+	if (!mask) {
+		return NULL;
+	}
+	int bank = __builtin_ctz(mask);
+	uint32_t within = ((uint32_t) (slot - nds->vramBankBase[bank]) * 0x2000) & (bankSize[bank] - 1);
+	return &nds->vram[bankStart[bank] + within];
+}

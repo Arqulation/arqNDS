@@ -1,0 +1,209 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#include "nds.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Runs a game without a frontend: ndsrun <bios dir> <game.nds> <frames> [options]
+//   --ppm-every N PREFIX   both screens (top over bottom) every N frames, as PREFIX-FFFFF.ppm
+//   --hash                 a hash of both screens per frame
+//   --keys "F:KEYS:N,..."  hold KEYS (letters a b s S r l u d R L x y) from frame F for N frames
+//   --touch "F:X:Y:N,..."  touch X,Y from frame F for N frames
+//   --status               where both CPUs are at the end
+//   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
+
+static uint8_t* readFile(const char* path, size_t* size) {
+	FILE* f = fopen(path, "rb");
+	if (!f) {
+		return NULL;
+	}
+	fseek(f, 0, SEEK_END);
+	long n = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	uint8_t* data = malloc(n > 0 ? (size_t) n : 1);
+	if (data && fread(data, 1, (size_t) n, f) != (size_t) n) {
+		free(data);
+		data = NULL;
+	}
+	fclose(f);
+	*size = (size_t) n;
+	return data;
+}
+
+static uint8_t* systemFile(const char* dir, const char* name, size_t* size) {
+	char path[4096];
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	return readFile(path, size);
+}
+
+static uint64_t hashScreens(const struct NDS* nds) {
+	uint64_t h = 1469598103934665603ull;
+	for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
+		h = (h ^ nds->screenTop[i]) * 1099511628211ull;
+	}
+	for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
+		h = (h ^ nds->screenBottom[i]) * 1099511628211ull;
+	}
+	return h;
+}
+
+static void writePpm(const struct NDS* nds, const char* prefix, unsigned frame) {
+	char path[4096];
+	snprintf(path, sizeof(path), "%s-%05u.ppm", prefix, frame);
+	FILE* f = fopen(path, "wb");
+	if (!f) {
+		return;
+	}
+	fprintf(f, "P6\n256 384\n255\n");
+	for (int s = 0; s < 2; ++s) {
+		const uint32_t* screen = s ? nds->screenBottom : nds->screenTop;
+		for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
+			uint8_t rgb[3] = { (uint8_t) (screen[i] >> 16), (uint8_t) (screen[i] >> 8), (uint8_t) screen[i] };
+			fwrite(rgb, 1, 3, f);
+		}
+	}
+	fclose(f);
+}
+
+static uint16_t keyBits(const char* s, uint16_t* ext) {
+	uint16_t k = 0;
+	for (; *s && *s != ':'; ++s) {
+		switch (*s) {
+		case 'a': k |= 1; break;
+		case 'b': k |= 2; break;
+		case 's': k |= 4; break;
+		case 'S': k |= 8; break;
+		case 'r': k |= 16; break;
+		case 'l': k |= 32; break;
+		case 'u': k |= 64; break;
+		case 'd': k |= 128; break;
+		case 'R': k |= 256; break;
+		case 'L': k |= 512; break;
+		case 'x': *ext |= 1; break;
+		case 'y': *ext |= 2; break;
+		}
+	}
+	return k;
+}
+
+int main(int argc, char** argv) {
+	if (argc < 4) {
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status]\n", argv[0]);
+		return 1;
+	}
+	size_t n9, n7, nf, nr;
+	uint8_t* bios9 = systemFile(argv[1], "bios9.bin", &n9);
+	uint8_t* bios7 = systemFile(argv[1], "bios7.bin", &n7);
+	uint8_t* firmware = systemFile(argv[1], "firmware.bin", &nf);
+	uint8_t* rom = readFile(argv[2], &nr);
+	long frames = atol(argv[3]);
+	long every = 0;
+	const char* prefix = NULL;
+	const char* keys = NULL;
+	const char* touch = NULL;
+	bool hash = false, status = false;
+	uint32_t dumpAddress = 0, dumpLength = 0;
+	const char* dumpPath = NULL;
+	for (int i = 4; i < argc; ++i) {
+		if (!strcmp(argv[i], "--ppm-every") && i + 2 < argc) {
+			every = atol(argv[++i]);
+			prefix = argv[++i];
+		} else if (!strcmp(argv[i], "--hash")) {
+			hash = true;
+		} else if (!strcmp(argv[i], "--keys") && i + 1 < argc) {
+			keys = argv[++i];
+		} else if (!strcmp(argv[i], "--touch") && i + 1 < argc) {
+			touch = argv[++i];
+		} else if (!strcmp(argv[i], "--dump9") && i + 3 < argc) {
+			dumpAddress = (uint32_t) strtoul(argv[++i], NULL, 16);
+			dumpLength = (uint32_t) strtoul(argv[++i], NULL, 16);
+			dumpPath = argv[++i];
+		} else if (!strcmp(argv[i], "--status")) {
+			status = true;
+		}
+	}
+	if (!bios9 || !bios7 || !firmware || !rom) {
+		fprintf(stderr, "missing bios9.bin, bios7.bin, firmware.bin or the game\n");
+		return 1;
+	}
+	struct NDS* nds = ndsCreate();
+	if (!nds || !ndsLoadSystem(nds, bios9, bios7, firmware, nf) || !ndsLoadGame(nds, rom, nr)) {
+		fprintf(stderr, "can't load\n");
+		return 1;
+	}
+	nds->rtcBase = 946684800;
+	extern uint32_t ndsWatch;
+	if (getenv("NDS_WATCH")) {
+		ndsWatch = (uint32_t) strtoul(getenv("NDS_WATCH"), NULL, 16);
+	}
+	ndsReset(nds);
+	for (long f = 0; f < frames; ++f) {
+		uint16_t held = 0, ext = 0;
+		for (const char* p = keys; p && *p;) {
+			long start = strtol(p, (char**) &p, 10);
+			if (*p == ':') {
+				++p;
+			}
+			uint16_t e = 0;
+			uint16_t k = keyBits(p, &e);
+			while (*p && *p != ':') {
+				++p;
+			}
+			if (*p == ':') {
+				++p;
+			}
+			long len = strtol(p, (char**) &p, 10);
+			if (f >= start && f < start + len) {
+				held |= k;
+				ext |= e;
+			}
+			if (*p == ',') {
+				++p;
+			}
+		}
+		ndsSetKeys(nds, (uint16_t) (~held & 0x3FF), (uint16_t) (~ext & 3));
+		bool touching = false;
+		int tx = 0, ty = 0;
+		for (const char* p = touch; p && *p;) {
+			long start = strtol(p, (char**) &p, 10);
+			long x = strtol(p + 1, (char**) &p, 10);
+			long y = strtol(p + 1, (char**) &p, 10);
+			long len = strtol(p + 1, (char**) &p, 10);
+			if (f >= start && f < start + len) {
+				touching = true;
+				tx = (int) x;
+				ty = (int) y;
+			}
+			if (*p == ',') {
+				++p;
+			}
+		}
+		ndsSetTouch(nds, touching, tx, ty);
+		ndsRunFrame(nds);
+		if (hash) {
+			printf("%ld %016llx\n", f, (unsigned long long) hashScreens(nds));
+		}
+		if (every && prefix && (f + 1) % every == 0) {
+			writePpm(nds, prefix, (unsigned) (f + 1));
+		}
+	}
+	if (status) {
+		printf("arm9 pc %08x cpsr %08x halted %d | arm7 pc %08x cpsr %08x halted %d | frame %u\n", nds->arm9.r[15], nds->arm9.cpsr, nds->arm9.halted, nds->arm7.r[15], nds->arm7.cpsr, nds->arm7.halted, nds->frame);
+	}
+	if (dumpPath) {
+		FILE* f = fopen(dumpPath, "wb");
+		for (uint32_t i = 0; f && i < dumpLength; ++i) {
+			uint8_t byte = (uint8_t) ndsRead9(nds, dumpAddress + i, 1);
+			fwrite(&byte, 1, 1, f);
+		}
+		if (f) {
+			fclose(f);
+		}
+	}
+	ndsDestroy(nds);
+	return 0;
+}
