@@ -521,6 +521,52 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 			pd = (int16_t) read16(oam + param * 32 + 30);
 		}
 		unsigned tile = a2 & 0x3FF;
+		// Plain OBJs a tile at a time: its address and its row of texels once.
+		if (!affine && mode != 3 && !(mosaic && omh)) {
+			int const ty = (a1 & 0x2000) ? h - 1 - dy : dy;
+			bool const hflip = a1 & 0x1000;
+			int const bytesPerTile = color256 ? 64 : 32;
+			uint32_t const objPalette = (b ? 0x200 : 0) + 0x100 + (color256 ? 0 : (a2 >> 12) * 16);
+			for (int col = 0; col < w / 8; ++col) {
+				uint32_t offset;
+				if (dispcnt & 0x10) {
+					uint32_t boundary = 32u << ((dispcnt >> 20) & 3);
+					offset = tile * boundary + (uint32_t) ((ty / 8) * (w / 8) + col) * (uint32_t) bytesPerTile;
+				} else {
+					unsigned t = tile + (unsigned) (ty / 8) * 32 + (unsigned) col * (color256 ? 2 : 1);
+					offset = (t & 0x3FF) * 32;
+				}
+				const uint8_t* row = objVram(nds, b, offset + (uint32_t) (ty & 7) * (color256 ? 8 : 4));
+				for (int k = 0; k < 8; ++k) {
+					int const tx = col * 8 + k;
+					int const sx = x + (hflip ? w - 1 - tx : tx);
+					if (sx < 0 || sx >= 256) {
+						continue;
+					}
+					unsigned const index = !row ? 0 : color256 ? row[k] : (unsigned) (row[k / 2] >> ((k & 1) * 4)) & 0xF;
+					if (!index) {
+						continue;
+					}
+					if (mode == 2) {
+						l->objWindow[sx] = 1;
+						continue;
+					}
+					uint32_t rgb;
+					if (color256 && ext) {
+						rgb = rgb6(extSlot ? read16(extSlot + ((a2 >> 12) * 256 + index) * 2) : 0);
+					} else {
+						rgb = nds->palette6[objPalette + index];
+					}
+					uint32_t const color = PX_OPAQUE | rgb | (mode == 1 ? PX_SEMI : 0);
+					if (priority < l->objPriority[sx]) {
+						l->obj[sx] = color;
+						l->objPriority[sx] = (uint8_t) priority;
+						l->objPriorities |= (uint8_t) (1u << priority);
+					}
+				}
+			}
+			continue;
+		}
 		for (int bx = 0; bx < bw; ++bx) {
 			int sx = x + bx;
 			if (sx < 0 || sx >= 256) {
