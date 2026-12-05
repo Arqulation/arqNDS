@@ -277,6 +277,8 @@ static void write9(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 		return;
 	}
 	if (a >= 0x240 && a < 0x24A) {
+		// The drawing threads read VRAMCNT for display capture.
+		video2dSync(nds);
 		bool changed = false;
 		for (int i = 0; i < 2; ++i) {
 			if (!(mask & (0xFF << (8 * i)))) {

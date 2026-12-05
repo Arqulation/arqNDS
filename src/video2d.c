@@ -956,8 +956,7 @@ void video2dRenderLine(struct NDS* nds, int line) {
 			en->bgyNow[i] += en->bgpd[i];
 		}
 	}
-	// A capture writes VRAM that the CPUs may read back, so those frames are drawn here.
-	if (!queue.enabled || job.capturing) {
+	if (!queue.enabled) {
 		video2dSync(nds);
 		drawLine(nds, &job);
 		return;

@@ -106,6 +106,7 @@ uint32_t ndsRead7(struct NDS* nds, uint32_t address, int size) {
 	case 0x04:
 		return io7Read(nds, address, size);
 	case 0x06:
+		video2dSync(nds);
 		return vramRead(nds, nds->vramArm7, address & 0x3FFFF, size);
 	case 0x08:
 	case 0x09:

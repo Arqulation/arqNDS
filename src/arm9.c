@@ -382,6 +382,8 @@ uint32_t ndsBusRead9(struct NDS* nds, uint32_t address, int size) {
 	case 0x05:
 		return loadSized(&nds->palette[address & (SIZE_PALETTE - 1)], size);
 	case 0x06: {
+		// Display capture writes VRAM from the drawing threads.
+		video2dSync(nds);
 		uint32_t offset;
 		const uint16_t* pages = vramArea9(nds, address, &offset);
 		return pages ? vramRead(nds, pages, offset, size) : 0;
