@@ -1563,6 +1563,28 @@ typedef uint32_t u32x4 __attribute__((vector_size(16)));
 typedef double f64x2 __attribute__((vector_size(16)));
 typedef int64_t i64x2 __attribute__((vector_size(16)));
 
+typedef int32_t i32x2 __attribute__((vector_size(8)));
+typedef int32_t i32x4 __attribute__((vector_size(16)));
+
+static inline i32x4 load4i(const int32_t* p) {
+	i32x4 v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline i32x4 pick4(i32x4 mask, i32x4 a, i32x4 b) {
+	return (a & mask) | (b & ~mask);
+}
+
+// Integer division by 64 and 32, rounding towards zero as C's does.
+static inline i32x4 div64(i32x4 v) {
+	return (v + ((v >> 31) & 63)) >> 6;
+}
+
+static inline i32x4 div32(i32x4 v) {
+	return (v + ((v >> 31) & 31)) >> 5;
+}
+
 // Lanes of a where the comparison held, else of b.
 static inline f64x2 pick2(i64x2 mask, f64x2 a, f64x2 b) {
 	return (f64x2) (((i64x2) a & mask) | ((i64x2) b & ~mask));
@@ -1705,10 +1727,9 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
 		double const width = (double) (right.x - left.x);
-		f64x2 const leftRG = { left.r, left.g }, stepRG = { right.r - left.r, right.g - left.g };
-		f64x2 const leftBS = { left.b, left.s }, stepBS = { right.b - left.b, right.s - left.s };
 		// The span's position, 1/W and depth along it, two pixels at a time.
 		double fs[258], iws[258], depths[258];
+		int32_t depthInts[260];
 		{
 			f64x2 const zero = { 0, 0 }, one = { 1, 1 }, tiny = { 1e-9, 1e-9 };
 			f64x2 const w2 = { width, width };
@@ -1728,15 +1749,40 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				memcpy(&fs[x], &f, sizeof(f));
 				memcpy(&iws[x], &iw, sizeof(iw));
 				memcpy(&depths[x], &d, sizeof(d));
+				// Depths are below 2^24, so the signed conversion is the unsigned one.
+				i32x2 const di = __builtin_convertvector(d, i32x2);
+				memcpy(&depthInts[x], &di, sizeof(di));
 			}
 		}
-		for (int x = x0; x <= x1; ++x) {
+		// The pixels that pass the depth and stencil tests, then their colors and texture
+		// coordinates two at a time, their texels, their blending four at a time, and the writes.
+		int at[258], drawn = 0;
+		bool edges[258];
+		int x = x0;
+		// Four at a time where the test is the plain or the equal depth test alone.
+		if (!wire && mode != 3) {
+			i32x4 const lx = { left.x, left.x, left.x, left.x }, rx2 = { right.x, right.x, right.x, right.x };
+			bool const rowEdge = y == p->minY || y == p->maxY;
+			for (; x + 3 <= x1; x += 4) {
+				i32x4 const xs = { x, x + 1, x + 2, x + 3 };
+				i32x4 const d = load4i(&depthInts[x]);
+				i32x4 old;
+				memcpy(&old, &g->depthBuf[y][x], sizeof(old));
+				i32x4 const pass = depthEqual ? (i32x4) (d + 0x200 >= old) & (i32x4) (d <= old + 0x200) : (i32x4) (d < old);
+				i32x4 const edge = (i32x4) (xs <= lx) | (i32x4) (xs >= rx2);
+				for (int i = 0; i < 4; ++i) {
+					if (pass[i]) {
+						edges[drawn] = rowEdge || edge[i];
+						at[drawn++] = x + i;
+					}
+				}
+			}
+		}
+		for (; x <= x1; ++x) {
 			bool const edge = x <= left.x || x >= right.x || y == p->minY || y == p->maxY;
 			if (wire && !edge) {
 				continue;
 			}
-			double const f = fs[x];
-			double const iw = iws[x];
 			uint32_t const depth = (uint32_t) depths[x];
 			uint32_t const old = g->depthBuf[y][x];
 			// "Equal" allows +/-200h.
@@ -1760,68 +1806,116 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 			} else if (!pass) {
 				continue;
 			}
-			f64x2 const rg = (leftRG + stepRG * f) / iw;
-			f64x2 const bs = (leftBS + stepBS * f) / iw;
-			int const vr = (int) rg[0];
-			int const vg = (int) rg[1];
-			int const vb = (int) bs[0];
-			int const va = wire ? 31 : polyAlpha;
-			int r = vr, gr = vg, b = vb, a = va;
-			// Toon and highlight shading take their color from the table at the red component.
-			int sr = vr, sg = vg, sb = vb;
-			if (mode == 2) {
-				uint16_t c = g->r.toonTable[(vr >> 1) & 31];
-				sr = expand(c & 0x1F);
-				sg = expand((c >> 5) & 0x1F);
-				sb = expand((c >> 10) & 0x1F);
-			}
-			int tr = 63, tg = 63, tb = 63, ta = 31;
-			if (textured) {
-				int ts = (int) bs[1] >> 4;
-				int tt = (int) ((left.t + (right.t - left.t) * f) / iw) >> 4;
-				texel(nds, p->texParam, p->palette, ts, tt, &tr, &tg, &tb, &ta);
-				if (debug3d.pixel && debugPolygon >= 0) {
-					if (debug3d.pixelX == x && debug3d.pixelY == y) {
-						fprintf(stderr, "pixel %d,%d poly %d s %d t %d (12.4 %.2f %.2f) rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", x, y, debugPolygon, ts, tt, (left.s + (right.s - left.s) * f) / iw, (left.t + (right.t - left.t) * f) / iw, tr, tg, tb, ta, f, left.x, right.x);
-					}
+			edges[drawn] = edge;
+			at[drawn++] = x;
+		}
+		if (!drawn) {
+			continue;
+		}
+		at[drawn] = at[drawn - 1];
+		int32_t vrs[260], vgs[260], vbs[260], tss[260], tts[260];
+		{
+			f64x2 const lr = { left.r, left.r }, sr2 = { right.r - left.r, right.r - left.r };
+			f64x2 const lg = { left.g, left.g }, sg2 = { right.g - left.g, right.g - left.g };
+			f64x2 const lb = { left.b, left.b }, sb2 = { right.b - left.b, right.b - left.b };
+			f64x2 const ls = { left.s, left.s }, ss2 = { right.s - left.s, right.s - left.s };
+			f64x2 const lt = { left.t, left.t }, st2 = { right.t - left.t, right.t - left.t };
+			for (int k = 0; k < drawn; k += 2) {
+				f64x2 const f = { fs[at[k]], fs[at[k + 1]] };
+				f64x2 const iw = { iws[at[k]], iws[at[k + 1]] };
+				i32x2 const r = __builtin_convertvector((lr + sr2 * f) / iw, i32x2);
+				i32x2 const gg = __builtin_convertvector((lg + sg2 * f) / iw, i32x2);
+				i32x2 const bb = __builtin_convertvector((lb + sb2 * f) / iw, i32x2);
+				memcpy(&vrs[k], &r, sizeof(r));
+				memcpy(&vgs[k], &gg, sizeof(gg));
+				memcpy(&vbs[k], &bb, sizeof(bb));
+				if (textured) {
+					i32x2 const ts = __builtin_convertvector((ls + ss2 * f) / iw, i32x2) >> 4;
+					i32x2 const tt = __builtin_convertvector((lt + st2 * f) / iw, i32x2) >> 4;
+					memcpy(&tss[k], &ts, sizeof(ts));
+					memcpy(&tts[k], &tt, sizeof(tt));
 				}
 			}
-			// Texture blending ("DS 3D Texture Blending"); alpha is 5-bit, so its product is over 32.
+		}
+		int32_t trs[260], tgs[260], tbs[260], tas[260], srs[260], sgs[260], sbs[260];
+		for (int k = 0; k < drawn; ++k) {
+			int tr = 63, tg = 63, tb = 63, ta = 31;
+			if (textured) {
+				texel(nds, p->texParam, p->palette, tss[k], tts[k], &tr, &tg, &tb, &ta);
+				if (debug3d.pixel && debugPolygon >= 0 && debug3d.pixelX == at[k] && debug3d.pixelY == y) {
+					fprintf(stderr, "pixel %d,%d poly %d s %d t %d rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", at[k], y, debugPolygon, tss[k], tts[k], tr, tg, tb, ta, fs[at[k]], left.x, right.x);
+				}
+			}
+			trs[k] = tr;
+			tgs[k] = tg;
+			tbs[k] = tb;
+			tas[k] = ta;
+			// Toon and highlight shading take their color from the table at the red component.
+			if (mode == 2) {
+				uint16_t c = g->r.toonTable[(vrs[k] >> 1) & 31];
+				srs[k] = expand(c & 0x1F);
+				sgs[k] = expand((c >> 5) & 0x1F);
+				sbs[k] = expand((c >> 10) & 0x1F);
+			} else {
+				srs[k] = vrs[k];
+				sgs[k] = vgs[k];
+				sbs[k] = vbs[k];
+			}
+		}
+		for (int k = drawn; k < ((drawn + 3) & ~3); ++k) {
+			vrs[k] = vgs[k] = vbs[k] = trs[k] = tgs[k] = tbs[k] = tas[k] = srs[k] = sgs[k] = sbs[k] = 0;
+		}
+		// Texture blending ("DS 3D Texture Blending"); alpha is 5-bit, so its product is over 32.
+		int32_t rs[260], gs[260], bs4[260], as[260];
+		int const va = wire ? 31 : polyAlpha;
+		for (int k = 0; k < drawn; k += 4) {
+			i32x4 const vr = load4i(&vrs[k]), vg = load4i(&vgs[k]), vb = load4i(&vbs[k]);
+			i32x4 const tr = load4i(&trs[k]), tg = load4i(&tgs[k]), tb = load4i(&tbs[k]), ta = load4i(&tas[k]);
+			i32x4 const vav = { va, va, va, va };
+			i32x4 r = vr, gr = vg, b = vb, a = vav;
 			switch (mode) {
 			case 1:
 				if (textured) {
-					if (ta == 0) {
-						r = vr, gr = vg, b = vb;
-					} else if (ta == 31) {
-						r = tr, gr = tg, b = tb;
-					} else {
-						r = (tr * ta + vr * (63 - ta)) / 64;
-						gr = (tg * ta + vg * (63 - ta)) / 64;
-						b = (tb * ta + vb * (63 - ta)) / 64;
-					}
+					i32x4 const inv = 63 - ta;
+					i32x4 const mr = div64(tr * ta + vr * inv), mg = div64(tg * ta + vg * inv), mb = div64(tb * ta + vb * inv);
+					i32x4 const zero = (i32x4) (ta == 0), full = (i32x4) (ta == 31);
+					r = pick4(zero, vr, pick4(full, tr, mr));
+					gr = pick4(zero, vg, pick4(full, tg, mg));
+					b = pick4(zero, vb, pick4(full, tb, mb));
 				}
-				a = va;
 				break;
-			case 2:
-				r = ((tr + 1) * (sr + 1) - 1) / 64;
-				gr = ((tg + 1) * (sg + 1) - 1) / 64;
-				b = ((tb + 1) * (sb + 1) - 1) / 64;
+			case 2: {
+				i32x4 const sr = load4i(&srs[k]), sg = load4i(&sgs[k]), sb = load4i(&sbs[k]);
+				r = div64((tr + 1) * (sr + 1) - 1);
+				gr = div64((tg + 1) * (sg + 1) - 1);
+				b = div64((tb + 1) * (sb + 1) - 1);
 				if (d3 & 2) {
-					r = r + sr > 63 ? 63 : r + sr;
-					gr = gr + sg > 63 ? 63 : gr + sg;
-					b = b + sb > 63 ? 63 : b + sb;
+					i32x4 const top = { 63, 63, 63, 63 };
+					r = pick4((i32x4) (r + sr > 63), top, r + sr);
+					gr = pick4((i32x4) (gr + sg > 63), top, gr + sg);
+					b = pick4((i32x4) (b + sb > 63), top, b + sb);
 				}
-				a = ((ta + 1) * (va + 1) - 1) / 32;
+				a = div32((ta + 1) * (vav + 1) - 1);
 				break;
+			}
 			default:
 				if (textured) {
-					r = ((tr + 1) * (vr + 1) - 1) / 64;
-					gr = ((tg + 1) * (vg + 1) - 1) / 64;
-					b = ((tb + 1) * (vb + 1) - 1) / 64;
-					a = ((ta + 1) * (va + 1) - 1) / 32;
+					r = div64((tr + 1) * (vr + 1) - 1);
+					gr = div64((tg + 1) * (vg + 1) - 1);
+					b = div64((tb + 1) * (vb + 1) - 1);
+					a = div32((ta + 1) * (vav + 1) - 1);
 				}
 				break;
 			}
+			memcpy(&rs[k], &r, sizeof(r));
+			memcpy(&gs[k], &gr, sizeof(gr));
+			memcpy(&bs4[k], &b, sizeof(b));
+			memcpy(&as[k], &a, sizeof(a));
+		}
+		for (int k = 0; k < drawn; ++k) {
+			int const x = at[k];
+			int r = rs[k], gr = gs[k], b = bs4[k], a = as[k];
+			uint32_t const depth = (uint32_t) depths[x];
 			// Alpha test; fully transparent pixels draw nothing.
 			if (a == 0 || ((d3 & 4) && a <= g->r.alphaRef)) {
 				continue;
@@ -1854,7 +1948,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				g->frame[y][x] = pack(r, gr, b, 31);
 				g->depthBuf[y][x] = depth;
 				g->attrId[y][x] = (uint8_t) id;
-				g->flags[y][x] = (uint8_t) ((fog ? F_FOG : 0) | (edge ? F_EDGE : 0));
+				g->flags[y][x] = (uint8_t) ((fog ? F_FOG : 0) | (edges[k] ? F_EDGE : 0));
 			}
 		}
 	}
