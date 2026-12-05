@@ -69,7 +69,7 @@ void ndmaWrite(struct NDS* nds, bool arm9, uint32_t offset, uint32_t value, uint
 			runAll(nds);
 		} else if (arm9 && mode == 0x0A) {
 			gpu3dCheckDma(nds);
-		} else if (!arm9 && ndmaRequestLevel(nds, mode)) {
+		} else if (ndmaRequestLevel(nds, arm9, mode)) {
 			// The device is already asking (a FIFO full or empty).
 			nds->dsi->ndmaPending[side][ch] = true;
 			runAll(nds);
@@ -182,7 +182,10 @@ static void runAll(struct NDS* nds) {
 	dsi->ndmaRunning = false;
 }
 
-bool ndmaRequestLevel(struct NDS* nds, int mode) {
+bool ndmaRequestLevel(struct NDS* nds, bool arm9, int mode) {
+	if (arm9) {
+		return mode == 0x0B && cameraDataRequest(nds);
+	}
 	switch (mode) {
 	case 0x08:
 		return sdmmcDataRequest(nds);

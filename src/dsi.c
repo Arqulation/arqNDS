@@ -146,6 +146,8 @@ void dsiReset(struct NDS* nds) {
 	dsi->bptwl[0x61] = 0x01;
 	dsi->bptwl[0x80] = 0x10;
 	dsi->bptwl[0x81] = 0x64;
+	aptinaReset(&dsi->aptina[0]);
+	aptinaReset(&dsi->aptina[1]);
 	dsi->gpioDirection = 0x80;
 	dsi->gpioOut = 0x80;
 	dsi->sd.softReset = 0x0007;
@@ -162,6 +164,15 @@ void dsiReset(struct NDS* nds) {
 	}
 }
 
+// The camera at an I2C device number (7Ah internal, 78h external), or -1. The cameras answer only
+// while CAM_MCNT bit5 lets them out of reset.
+static int cameraDevice(const struct Dsi* dsi, uint8_t device) {
+	if (!(dsi->camera.mcnt & 0x20)) {
+		return -1;
+	}
+	return (device & 0xFE) == 0x7A ? 0 : (device & 0xFE) == 0x78 ? 1 : -1;
+}
+
 // I2C ("DSi I2C I/O Ports"): a byte moves when I2C_CNT bit7 is set, at once here. The first byte
 // after a start is the device number with the direction in bit0 (4Ah/4Bh for the BPTWL chip); for
 // the BPTWL chip the next written byte is the register index, which then counts up with each data
@@ -173,7 +184,17 @@ static void i2cTransfer(struct NDS* nds) {
 	if (control & 2) {
 		dsi->i2cDevice = dsi->i2cData;
 		dsi->i2cHaveIndex = false;
-		ack = (dsi->i2cDevice & 0xFE) == 0x4A;
+		int const camera = cameraDevice(dsi, dsi->i2cDevice);
+		ack = (dsi->i2cDevice & 0xFE) == 0x4A || camera >= 0;
+		if (camera >= 0) {
+			aptinaTransfer(nds, camera, dsi->i2cDevice, dsi->i2cDevice & 1, true);
+		}
+	} else if (cameraDevice(dsi, dsi->i2cDevice) >= 0) {
+		ack = true;
+		uint8_t const out = aptinaTransfer(nds, cameraDevice(dsi, dsi->i2cDevice), dsi->i2cData, control & 0x20, false);
+		if (control & 0x20) {
+			dsi->i2cData = out;
+		}
 	} else if ((dsi->i2cDevice & 0xFE) == 0x4A) {
 		ack = true;
 		if (control & 0x20) {
@@ -450,6 +471,10 @@ bool dsiIo9Read(struct NDS* nds, uint32_t address, int size, uint32_t* value) {
 		}
 		return true;
 	}
+	if (a >= 0x200 && a < 0x218) {
+		*value = (dsi->scfgExt9 & (1u << 17)) ? cameraRead(nds, a, size) : 0;
+		return true;
+	}
 	*value = 0;
 	return true;
 }
@@ -468,6 +493,12 @@ bool dsiIo9Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 			uint32_t const shift = (a & 3) * 8;
 			uint32_t const mask = (size == 4 ? 0xFFFFFFFFu : size == 2 ? 0xFFFFu : 0xFFu) << shift;
 			ndmaWrite(nds, true, a & ~3u, value << shift, mask);
+		}
+		return true;
+	}
+	if (a >= 0x200 && a < 0x218) {
+		if (dsi->scfgExt9 & (1u << 17)) {
+			cameraWrite(nds, a, value, size);
 		}
 		return true;
 	}

@@ -332,6 +332,7 @@ enum Event {
 	EV_GX,
 	EV_SPI,
 	EV_SDMMC,
+	EV_CAMERA,
 	EV_COUNT,
 };
 

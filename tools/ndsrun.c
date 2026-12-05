@@ -20,6 +20,7 @@
 //   --save FILE            the save: loaded when the file is there, written at the end
 //   --save-private FILE    a DSi title's private.sav, the same way
 //   --save-nand FILE       the DSi eMMC image as the run left it (without no$gba's footer)
+//   --camera N FILE        what DSi camera N (0 internal, 1 external) sees, a binary PPM
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 
@@ -45,6 +46,46 @@ static uint8_t* systemFile(const char* dir, const char* name, size_t* size) {
 	char path[4096];
 	snprintf(path, sizeof(path), "%s/%s", dir, name);
 	return readFile(path, size);
+}
+
+// A binary PPM (P6, 8-bit) as 0RGB pixels.
+static uint32_t* readPpm(const char* path, int* width, int* height) {
+	size_t size;
+	uint8_t* data = readFile(path, &size);
+	if (!data) {
+		return NULL;
+	}
+	int fields[3], got = 0;
+	size_t at = 2;
+	while (data && size > 2 && !memcmp(data, "P6", 2) && got < 3 && at < size) {
+		if (data[at] == '#') {
+			while (at < size && data[at] != '\n') {
+				++at;
+			}
+		} else if (data[at] >= '0' && data[at] <= '9') {
+			fields[got] = 0;
+			while (at < size && data[at] >= '0' && data[at] <= '9') {
+				fields[got] = fields[got] * 10 + (data[at++] - '0');
+			}
+			++got;
+			continue;
+		}
+		++at;
+	}
+	// One whitespace byte separates the header from the pixels.
+	++at;
+	uint32_t* pixels = NULL;
+	if (got == 3 && fields[2] == 255 && fields[0] > 0 && fields[1] > 0 && fields[0] <= 4096 && fields[1] <= 4096 && at + (size_t) fields[0] * (size_t) fields[1] * 3 <= size) {
+		pixels = malloc((size_t) fields[0] * (size_t) fields[1] * sizeof(uint32_t));
+		for (size_t i = 0; pixels && i < (size_t) fields[0] * (size_t) fields[1]; ++i) {
+			const uint8_t* p = data + at + i * 3;
+			pixels[i] = (uint32_t) p[0] << 16 | (uint32_t) p[1] << 8 | p[2];
+		}
+		*width = fields[0];
+		*height = fields[1];
+	}
+	free(data);
+	return pixels;
 }
 
 static uint64_t hashScreens(const struct NDS* nds) {
@@ -115,6 +156,7 @@ int main(int argc, char** argv) {
 	bool hash = false, status = false;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
+	const char* cameraPaths[2] = { NULL, NULL };
 	uint32_t dumpAddress = 0, dumpLength = 0;
 	const char* dumpPath = NULL;
 	FILE* wav = NULL;
@@ -143,6 +185,9 @@ int main(int argc, char** argv) {
 			savePaths[NDS_SAVE_GAME] = argv[++i];
 		} else if (!strcmp(argv[i], "--save-private") && i + 1 < argc) {
 			savePaths[NDS_SAVE_PRIVATE] = argv[++i];
+		} else if (!strcmp(argv[i], "--camera") && i + 2 < argc) {
+			int const camera = atoi(argv[++i]) ? 1 : 0;
+			cameraPaths[camera] = argv[++i];
 		} else if (!strcmp(argv[i], "--save-nand") && i + 1 < argc) {
 			nandOut = argv[++i];
 		} else if (!strcmp(argv[i], "--status")) {
@@ -168,6 +213,14 @@ int main(int argc, char** argv) {
 		if (!dsiLoadSystem(nds, dsi9, dsi7, dsiFirmware, df, dsiNand, dn)) {
 			fprintf(stderr, "the DSi files didn't load\n");
 		}
+	}
+	for (int camera = 0; camera < 2; ++camera) {
+		int width, height;
+		uint32_t* pixels = cameraPaths[camera] ? readPpm(cameraPaths[camera], &width, &height) : NULL;
+		if (cameraPaths[camera] && (!pixels || !dsiSetCameraImage(nds, camera, pixels, width, height))) {
+			fprintf(stderr, "%s isn't a picture the camera can use\n", cameraPaths[camera]);
+		}
+		free(pixels);
 	}
 	free(dsi9);
 	free(dsi7);

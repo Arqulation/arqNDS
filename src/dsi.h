@@ -33,7 +33,34 @@ enum {
 
 // IE/IF bits the DSi adds.
 enum {
+	IRQ_CAMERA = 1 << 25,
 	IRQ_NDMA0 = 1 << 28,
+};
+
+// An Aptina MT9V113 camera on the I2C bus ("DSi Aptina Camera Registers", "Variables"): 16-bit
+// registers at even indexes, and the MCU's variables reached through MCU_ADDRESS/MCU_DATA.
+struct Aptina {
+	uint16_t regs[0x2000];
+	uint8_t mcu[0x8000];
+	uint16_t index;
+	bool haveIndex;
+	int indexBytes;
+	uint8_t high;
+};
+
+// The ARM9's camera interface ("DSi Cameras"): CAM_MCNT, CAM_CNT, the trimming window, and the
+// block of scanlines waiting in CAM_DAT.
+struct CameraUnit {
+	uint16_t mcnt;
+	uint16_t cnt;
+	uint32_t sofs;
+	uint32_t eofs;
+	uint32_t fifo[16 * 640 / 2];
+	int fifoCount;
+	int fifoRead;
+	// The next scanline of the frame, and whether to wait for the next frame (after a flush).
+	int line;
+	bool waitFrame;
 };
 
 struct Ndma {
@@ -125,6 +152,10 @@ struct Dsi {
 	uint32_t nandSize;
 	uint8_t cid[16];
 	uint32_t consoleId[2];
+	// What each camera sees (internal, external), from the frontend; NULL for test bars.
+	uint32_t* cameraImage[2];
+	int cameraWidth[2];
+	int cameraHeight[2];
 
 	// System control (SCFG).
 	uint16_t scfgRom;
@@ -164,6 +195,8 @@ struct Dsi {
 	bool i2cHaveIndex;
 	uint8_t i2cIndex;
 	uint8_t bptwl[256];
+	struct Aptina aptina[2];
+	struct CameraUnit camera;
 
 	uint8_t gpioOut;
 	uint8_t gpioDirection;
@@ -185,6 +218,10 @@ struct Dsi {
 	// The ARM9's 134 MHz clock: half cycles not yet counted.
 	int fastHalf;
 };
+
+// What a camera (0 internal, 1 external) sees, as 0RGB pixels; NULL for test bars. The emulator
+// keeps a copy and scales it to the camera's output size.
+bool dsiSetCameraImage(struct NDS*, int camera, const uint32_t* pixels, int width, int height);
 
 // Setup: the DSi BIOSes (64K each), the SPI FLASH (128K) and the eMMC image (with no$gba's footer
 // for the CID and the console ID).
@@ -214,7 +251,7 @@ uint32_t ndmaRead(struct NDS*, bool arm9, uint32_t offset);
 void ndmaWrite(struct NDS*, bool arm9, uint32_t offset, uint32_t value, uint32_t mask);
 void ndmaTrigger(struct NDS*, bool arm9, int mode);
 // Whether an ARM7 device's data request for an NDMA start mode is up right now.
-bool ndmaRequestLevel(struct NDS*, int mode);
+bool ndmaRequestLevel(struct NDS*, bool arm9, int mode);
 
 // AES.
 uint32_t aesRead(struct NDS*, uint32_t address, int size);
@@ -224,6 +261,14 @@ void aesSetKeyBytes(struct NDS*, int slot, int which, const uint8_t bytes[16]);
 bool aesDataRequest(const struct NDS*, bool output);
 
 // SD/MMC.
+void aptinaReset(struct Aptina*);
+// One I2C byte for camera 0 (device 7Ah) or 1 (78h): start says it follows the device byte.
+uint8_t aptinaTransfer(struct NDS*, int camera, uint8_t value, bool read, bool start);
+uint32_t cameraRead(struct NDS*, uint32_t address, int size);
+void cameraWrite(struct NDS*, uint32_t address, uint32_t value, int size);
+void cameraEvent(struct NDS*);
+bool cameraDataRequest(const struct NDS*);
+
 uint32_t sdmmcRead(struct NDS*, uint32_t address, int size);
 void sdmmcWrite(struct NDS*, uint32_t address, uint32_t value, int size);
 void sdmmcEvent(struct NDS*);

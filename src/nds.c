@@ -49,6 +49,8 @@ void ndsDestroy(struct NDS* nds) {
 	spuDestroy(nds->spu);
 	if (nds->dsi) {
 		free(nds->dsi->nand);
+		free(nds->dsi->cameraImage[0]);
+		free(nds->dsi->cameraImage[1]);
 		free(nds->dsi);
 	}
 	free(nds->main);
@@ -454,6 +456,9 @@ static void runEvents(struct NDS* nds) {
 			break;
 		case EV_SDMMC:
 			sdmmcEvent(nds);
+			break;
+		case EV_CAMERA:
+			cameraEvent(nds);
 			break;
 		}
 	}
