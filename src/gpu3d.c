@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "gpu3d.h"
 
+#include "dsi.h"
+
 #include "nds.h"
 
 #include <stdio.h>
@@ -870,6 +872,12 @@ void gpu3dCheckDma(struct NDS* nds) {
 			uint32_t c = nds->io9.dma[i].control;
 			if ((c & 0x80000000u) && ((c >> 27) & 7) == 7) {
 				any = true;
+			}
+			if (nds->dsiMode) {
+				uint32_t const n = nds->dsi->ndma[0][i].control;
+				if ((n & 0x80000000u) && ((n >> 24) & 0x1F) == 0x0A) {
+					any = true;
+				}
 			}
 		}
 		if (!any) {

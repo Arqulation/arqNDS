@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
+#include "dsi.h"
 
 #include "cart.h"
 
@@ -16,6 +17,7 @@
 //   --keys "F:KEYS:N,..."  hold KEYS (letters a b s S r l u d R L x y) from frame F for N frames
 //   --touch "F:X:Y:N,..."  touch X,Y from frame F for N frames
 //   --status               where both CPUs are at the end
+//   --save-nand FILE       the DSi eMMC image as the run left it (without no$gba's footer)
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 
@@ -109,6 +111,7 @@ int main(int argc, char** argv) {
 	const char* keys = NULL;
 	const char* touch = NULL;
 	bool hash = false, status = false;
+	const char* nandOut = NULL;
 	uint32_t dumpAddress = 0, dumpLength = 0;
 	const char* dumpPath = NULL;
 	FILE* wav = NULL;
@@ -133,6 +136,8 @@ int main(int argc, char** argv) {
 				uint8_t header[44] = { 0 };
 				fwrite(header, 1, 44, wav);
 			}
+		} else if (!strcmp(argv[i], "--save-nand") && i + 1 < argc) {
+			nandOut = argv[++i];
 		} else if (!strcmp(argv[i], "--status")) {
 			status = true;
 		}
@@ -146,6 +151,21 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "can't load\n");
 		return 1;
 	}
+	// DSi titles run in DSi mode with the DSi files from the same folder.
+	size_t d9, d7, df, dn;
+	uint8_t* dsi9 = systemFile(argv[1], "dsi_bios9.bin", &d9);
+	uint8_t* dsi7 = systemFile(argv[1], "dsi_bios7.bin", &d7);
+	uint8_t* dsiFirmware = systemFile(argv[1], "dsi_firmware.bin", &df);
+	uint8_t* dsiNand = systemFile(argv[1], "dsi_nand.bin", &dn);
+	if (dsi9 && dsi7 && dsiFirmware && dsiNand && d9 >= 0x10000 && d7 >= 0x10000) {
+		if (!dsiLoadSystem(nds, dsi9, dsi7, dsiFirmware, df, dsiNand, dn)) {
+			fprintf(stderr, "the DSi files didn't load\n");
+		}
+	}
+	free(dsi9);
+	free(dsi7);
+	free(dsiFirmware);
+	free(dsiNand);
 	nds->rtcBase = 946684800;
 	extern uint32_t ndsWatch;
 	if (getenv("NDS_WATCH")) {
@@ -204,6 +224,13 @@ int main(int argc, char** argv) {
 		}
 		if (every && prefix && (f + 1) % every == 0) {
 			writePpm(nds, prefix, (unsigned) (f + 1));
+		}
+	}
+	if (nandOut && nds->dsi && nds->dsi->nand) {
+		FILE* f = fopen(nandOut, "wb");
+		if (f) {
+			fwrite(nds->dsi->nand, 1, nds->dsi->nandSize, f);
+			fclose(f);
 		}
 	}
 	if (status) {

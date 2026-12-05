@@ -5,6 +5,7 @@
 #include "nds.h"
 
 #include "cart.h"
+#include "dsi.h"
 #include "gpu3d.h"
 #include "spu.h"
 #include "video.h"
@@ -82,6 +83,14 @@ static bool commonRead(struct NDS* nds, struct CpuIo* io, bool arm9, uint32_t a,
 	case 0x214:
 	case 0x216:
 		*out = half32(io->irqFlags, a);
+		return true;
+	case 0x218:
+	case 0x21A:
+		*out = !arm9 && nds->dsiMode ? half32(nds->ie2, a) : 0;
+		return true;
+	case 0x21C:
+	case 0x21E:
+		*out = !arm9 && nds->dsiMode ? half32(nds->irqFlags2, a) : 0;
 		return true;
 	}
 	return false;
@@ -164,6 +173,20 @@ static bool commonWrite(struct NDS* nds, struct CpuIo* io, bool arm9, uint32_t a
 		io->irqFlags &= ~((uint32_t) (v & mask) << ((a & 2) * 8));
 		if (arm9) {
 			gpu3dCheckIrq(nds);
+		}
+		return true;
+	case 0x218:
+	case 0x21A:
+		if (!arm9 && nds->dsiMode) {
+			// "Trying to set all IE2 bits gives 00007FF7h (DSi7)".
+			merge32(&nds->ie2, (uint32_t) v << ((a & 2) * 8), halfMask((a & 2) >> 1, mask) & 0x7FF7);
+			ndsRequestIrq7Ext(nds, 0);
+		}
+		return true;
+	case 0x21C:
+	case 0x21E:
+		if (!arm9 && nds->dsiMode) {
+			nds->irqFlags2 &= ~((uint32_t) (v & mask) << ((a & 2) * 8));
 		}
 		return true;
 	}
@@ -338,6 +361,10 @@ static uint16_t read7(struct NDS* nds, uint32_t a) {
 		// RCNT: general purpose mode, as the DS leaves it.
 		return 0x8000;
 	case 0x136:
+		// In the touchscreen's DSi mode the PENIRQ bit reads 0 ("DSi Touchscreen Access").
+		if (nds->dsiMode && nds->dsi->tscDsiMode) {
+			return nds->extKeys & ~0x40;
+		}
 		return nds->extKeys;
 	case 0x138:
 		return rtcRead(nds);
@@ -407,7 +434,7 @@ static void write7(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 	case 0x300:
 		if (mask & 0xFF) {
 			// The ARM7's POSTFLG can only be set from code in the BIOS.
-			if (nds->arm7.r[15] < SIZE_BIOS7) {
+			if (nds->arm7.r[15] < (nds->dsiMode ? (uint32_t) SIZE_DSI_BIOS : (uint32_t) SIZE_BIOS7)) {
 				nds->io7.postFlag |= v & 1;
 			}
 		}
@@ -446,6 +473,11 @@ uint32_t io9Read(struct NDS* nds, uint32_t address, int size) {
 	if (address >= 0x04010000) {
 		return 0;
 	}
+	if (nds->dsiMode && (address & 0xFFFFF000) == 0x04004000) {
+		uint32_t value = 0;
+		dsiIo9Read(nds, address, size, &value);
+		return value;
+	}
 	if (isCart(a)) {
 		return (nds->io9.exmem & (1u << 11)) ? 0 : cartRead(nds, address, size);
 	}
@@ -464,6 +496,10 @@ void io9Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	}
 	if (address >= 0x04010000) {
+		return;
+	}
+	if (nds->dsiMode && (address & 0xFFFFF000) == 0x04004000) {
+		dsiIo9Write(nds, address, value, size);
 		return;
 	}
 	uint32_t a = address & 0xFFFF;
@@ -509,6 +545,11 @@ uint32_t io7Read(struct NDS* nds, uint32_t address, int size) {
 	if (address >= 0x04010000) {
 		return 0;
 	}
+	if (nds->dsiMode && (address & 0xFFFFF000) == 0x04004000) {
+		uint32_t value = 0;
+		dsiIo7Read(nds, address, size, &value);
+		return value;
+	}
 	if (isCart(a)) {
 		return (nds->io9.exmem & (1u << 11)) ? cartRead(nds, address, size) : 0;
 	}
@@ -536,6 +577,10 @@ void io7Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	}
 	if (address >= 0x04010000) {
+		return;
+	}
+	if (nds->dsiMode && (address & 0xFFFFF000) == 0x04004000) {
+		dsiIo7Write(nds, address, value, size);
 		return;
 	}
 	uint32_t a = address & 0xFFFF;

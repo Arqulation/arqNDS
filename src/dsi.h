@@ -1,0 +1,230 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#ifndef ARQ_NDS_DSI_H
+#define ARQ_NDS_DSI_H
+
+#include "crypto.h"
+#include "nds.h"
+
+// The DSi's additions ("DSi Reference"): the system control registers, new shared WRAM, new DMA,
+// AES, the SD/MMC controller with the onboard eMMC, I2C with the BPTWL chip, GPIO, and the
+// touchscreen controller's DSi mode. Only DSi titles run with them (DSi mode); DS games don't see
+// any of it.
+
+enum {
+	SIZE_DSI_MAIN = 16 << 20,
+	SIZE_DSI_BIOS = 64 << 10,
+	SIZE_DSI_FIRMWARE = 128 << 10,
+	SIZE_NWRAM = 768 << 10,
+	// New shared WRAM pages of 32K over 3000000h-3FFFFFFh.
+	NWRAM_PAGES = 512,
+	NWRAM_NONE = -1,
+	NWRAM_ZERO = -2,
+};
+
+// IE2/IF2 bits (ARM7).
+enum {
+	IRQ2_SDMMC = 1 << 8,
+	IRQ2_AES = 1 << 12,
+	IRQ2_I2C = 1 << 13,
+};
+
+// IE/IF bits the DSi adds.
+enum {
+	IRQ_NDMA0 = 1 << 28,
+};
+
+struct Ndma {
+	uint32_t source;
+	uint32_t dest;
+	uint32_t total;
+	uint32_t block;
+	uint32_t interval;
+	uint32_t fill;
+	uint32_t control;
+	// Running state: the addresses, the words left of the total (repeat-until-total mode).
+	uint32_t nowSource;
+	uint32_t nowDest;
+	uint32_t totalLeft;
+};
+
+struct AesUnit {
+	uint32_t control;
+	uint32_t blockCount;
+	uint8_t iv[16];
+	uint8_t mac[16];
+	// Per slot: the normal key, Key_X and Key_Y, as written.
+	uint8_t keys[4][3][16];
+	struct AesKey key;
+	uint32_t inFifo[16];
+	int inCount;
+	uint32_t outFifo[16];
+	int outCount;
+	// The running transfer.
+	uint8_t ctr[16];
+	uint8_t cbc[16];
+	uint32_t assocLeft;
+	uint32_t payloadLeft;
+	// Words of the MAC still to come in (CCM decryption with the MAC from the write FIFO).
+	int macWordsIn;
+	bool macPending;
+};
+
+struct Sdmmc {
+	uint16_t command;
+	uint16_t portSelect;
+	uint32_t argument;
+	uint16_t stopAction;
+	uint16_t blockCount;
+	uint16_t blockCountLeft;
+	uint16_t response[8];
+	uint32_t irqStatus;
+	uint32_t irqMask;
+	uint16_t clockControl;
+	uint16_t blockLength;
+	uint16_t cardOption;
+	uint32_t errorDetail;
+	uint16_t cardIrqControl;
+	uint16_t cardIrqStatus;
+	uint16_t cardIrqMask;
+	uint16_t dataControl;
+	uint16_t softReset;
+	uint16_t data32Irq;
+	uint16_t blockLength32;
+	uint16_t blockCount32;
+	uint32_t extIrqStatus;
+	uint32_t extIrqMask;
+	// The data in flight: one block, and where the next one comes from or goes.
+	uint8_t buffer[0x200];
+	int bufferPos;
+	int bufferLength;
+	bool reading;
+	bool writing;
+	bool bufferReady;
+	uint32_t address;
+	// The eMMC: its state ("DSi SD/MMC Protocol: State"), address, status and pending ACMD.
+	int state;
+	uint16_t rca;
+	uint32_t cardStatus;
+	uint32_t cardBlockLength;
+	bool appCommand;
+	bool busy;
+	// What the pending EV_SDMMC event does.
+	int phase;
+};
+
+struct Dsi {
+	uint8_t bios9[SIZE_DSI_BIOS];
+	uint8_t bios7[SIZE_DSI_BIOS];
+	// The SPI FLASH (Wifi calibration and user settings), 128K on the DSi.
+	uint8_t firmware[SIZE_DSI_FIRMWARE];
+	// The eMMC image as the emulator works on it (the user's file is never written).
+	uint8_t* nand;
+	uint32_t nandSize;
+	uint8_t cid[16];
+	uint32_t consoleId[2];
+
+	// System control (SCFG).
+	uint16_t scfgRom;
+	uint16_t scfgClock9;
+	uint16_t scfgReset9;
+	uint32_t scfgExt9;
+	uint16_t scfgClock7;
+	uint16_t scfgJtag;
+	uint32_t scfgExt7;
+	uint16_t scfgCard;
+	uint16_t cardInsertDelay;
+	uint16_t cardPowerOffDelay;
+	uint16_t scfgWireless;
+
+	// New shared WRAM: the 20 bank registers (A0-3, B0-7, C0-7), each side's MBK6-8, MBK9, and
+	// the derived page maps.
+	uint8_t mbkBank[20];
+	uint32_t mbk9Local[3];
+	uint32_t mbk7Local[3];
+	uint32_t mbkProtect;
+	uint8_t nwram[SIZE_NWRAM];
+	int32_t map9[NWRAM_PAGES];
+	int32_t map7[NWRAM_PAGES];
+
+	uint32_t ndmaGlobal[2];
+	struct Ndma ndma[2][4];
+	bool ndmaPending[2][4];
+	bool ndmaRunning;
+
+	struct AesUnit aes;
+	struct Sdmmc sd;
+
+	// I2C and the BPTWL chip.
+	uint8_t i2cData;
+	uint8_t i2cControl;
+	uint8_t i2cDevice;
+	bool i2cHaveIndex;
+	uint8_t i2cIndex;
+	uint8_t bptwl[256];
+
+	uint8_t gpioOut;
+	uint8_t gpioDirection;
+	uint8_t gpioEdge;
+	uint8_t gpioIrqEnable;
+	uint16_t gpioWifi;
+	uint16_t soundExt;
+	uint32_t micControl;
+
+	// The touchscreen/sound controller in DSi mode: page:index registers.
+	bool tscDsiMode;
+	uint8_t tscPage;
+	uint8_t tscIndex;
+	bool tscHaveIndex;
+	bool tscRead;
+	uint8_t tsc[256][128];
+	bool penWasDown;
+
+	// The ARM9's 134 MHz clock: half cycles not yet counted.
+	int fastHalf;
+};
+
+// Setup: the DSi BIOSes (64K each), the SPI FLASH (128K) and the eMMC image (with no$gba's footer
+// for the CID and the console ID).
+bool dsiLoadSystem(struct NDS*, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize, const uint8_t* nand, size_t nandSize);
+void dsiReset(struct NDS*);
+void dsiRemapWram(struct Dsi*);
+// Starts a DSi title as the launcher would (direct boot), in place of cartDirectBoot.
+void dsiDirectBoot(struct NDS*);
+
+// The new memory and I/O.
+uint8_t* dsiWram9(struct NDS*, uint32_t address);
+uint8_t* dsiWram7(struct NDS*, uint32_t address);
+bool dsiWram9Mapped(const struct NDS*, uint32_t address);
+bool dsiWram7Mapped(const struct NDS*, uint32_t address);
+bool dsiIo9Read(struct NDS*, uint32_t address, int size, uint32_t* value);
+bool dsiIo9Write(struct NDS*, uint32_t address, uint32_t value, int size);
+bool dsiIo7Read(struct NDS*, uint32_t address, int size, uint32_t* value);
+bool dsiIo7Write(struct NDS*, uint32_t address, uint32_t value, int size);
+uint32_t dsiMainMask(const struct NDS*);
+
+void ndsRequestIrq7Ext(struct NDS*, uint32_t flags2);
+
+// NDMA.
+uint32_t ndmaRead(struct NDS*, bool arm9, uint32_t offset);
+void ndmaWrite(struct NDS*, bool arm9, uint32_t offset, uint32_t value, uint32_t mask);
+void ndmaTrigger(struct NDS*, bool arm9, int mode);
+// Whether an ARM7 device's data request for an NDMA start mode is up right now.
+bool ndmaRequestLevel(struct NDS*, int mode);
+
+// AES.
+uint32_t aesRead(struct NDS*, uint32_t address, int size);
+void aesWrite(struct NDS*, uint32_t address, uint32_t value, int size);
+// Writes a slot's key words as the hardware would see them (used by the boot too).
+void aesSetKeyBytes(struct NDS*, int slot, int which, const uint8_t bytes[16]);
+bool aesDataRequest(const struct NDS*, bool output);
+
+// SD/MMC.
+uint32_t sdmmcRead(struct NDS*, uint32_t address, int size);
+void sdmmcWrite(struct NDS*, uint32_t address, uint32_t value, int size);
+void sdmmcEvent(struct NDS*);
+bool sdmmcDataRequest(const struct NDS*);
+
+#endif

@@ -83,6 +83,8 @@ bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);
 void cartUnload(struct NDS*);
 // Copies the boot code into memory and sets up what the BIOS and firmware leave behind.
 void cartDirectBoot(struct NDS*);
+// Decrypts a secure area (the 2K at ROM 4000h) with KEY1; false when "encryObj" doesn't come out.
+bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area);
 
 // The slot's registers, for whichever CPU EXMEMCNT gives it to.
 uint32_t cartRead(struct NDS*, uint32_t address, int size);

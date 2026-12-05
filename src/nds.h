@@ -171,6 +171,7 @@ struct Engine2D {
 };
 
 struct Cart;
+struct Dsi;
 struct Gpu3D;
 struct Spu;
 
@@ -308,6 +309,14 @@ struct NDS {
 	int16_t* audio;
 	int audioCount;
 	int audioCapacity;
+
+	// DSi hardware (when DSi files are loaded), and whether the running title uses it; main RAM is
+	// 16MB for the DSi and mainMask is what the running mode sees; the ARM7's IE2/IF2.
+	struct Dsi* dsi;
+	bool dsiMode;
+	uint32_t mainMask;
+	uint32_t ie2;
+	uint32_t irqFlags2;
 };
 
 enum Event {
@@ -322,6 +331,7 @@ enum Event {
 	EV_SPU,
 	EV_GX,
 	EV_SPI,
+	EV_SDMMC,
 	EV_COUNT,
 };
 

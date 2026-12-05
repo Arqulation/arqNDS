@@ -13,13 +13,19 @@ endif()
 add_subdirectory(arqulators)
 
 add_library(arq_nds STATIC
+	src/aes.c
 	src/arm7.c
 	src/arm9.c
 	src/cart.c
+	src/crypto.c
+	src/dsi.c
+	src/dsiboot.c
 	src/gpu3d.c
 	src/io.c
+	src/ndma.c
 	src/nds.c
 	src/rtc.c
+	src/sdmmc.c
 	src/spi.c
 	src/spu.c
 	src/system.c

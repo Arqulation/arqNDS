@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "dsi.h"
+
 #include "gpu3d.h"
 
 // Timers, DMA, IPC and the maths unit ("DS System and Built-in Peripherals"; timers and DMA work as
@@ -75,6 +77,7 @@ static void timerOverflow(struct NDS* nds, bool arm9, int index) {
 	if (t->control & 0x40) {
 		requestIrq(nds, arm9, (uint32_t) IRQ_TIMER0 << index);
 	}
+	ndmaTrigger(nds, arm9, index);
 	if (index < 3) {
 		struct Timer* next = &io->timers[index + 1];
 		if ((next->control & 0x84) == 0x84) {
@@ -179,6 +182,15 @@ void dmaTrigger(struct NDS* nds, bool arm9, int mode) {
 		uint32_t c = io->dma[i].control;
 		if ((c & 0x80000000u) && dmaMode(arm9, c) == mode) {
 			dmaRun(nds, arm9, i);
+		}
+	}
+	if (nds->dsiMode) {
+		// The same events as NDMA start modes ("DSi New DMA (NDMA)").
+		static const int modes9[8] = { -1, 0x06, 0x07, 0x08, 0x09, 0x04, -1, 0x0A };
+		static const int modes7[4] = { -1, 0x06, 0x04, 0x07 };
+		int const ndma = arm9 ? modes9[mode & 7] : modes7[mode & 3];
+		if (ndma >= 0) {
+			ndmaTrigger(nds, arm9, ndma);
 		}
 	}
 }

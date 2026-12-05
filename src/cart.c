@@ -117,15 +117,15 @@ static void key1Init(struct Key1* k, const uint8_t* bios7, uint32_t idcode, int 
 // The secure area as the BIOS leaves it in memory: decrypted, its ID "encryObj" replaced by
 // E7FFDEFFh twice, or its first 2K filled with E7FFDEFFh when the ID doesn't match. A dump that is
 // already decrypted keeps its contents.
-static void decryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area) {
+bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area) {
 	static const uint8_t id[8] = { 'e', 'n', 'c', 'r', 'y', 'O', 'b', 'j' };
 	if (!memcmp(area, id, 8)) {
 		write32(area, 0xE7FFDEFF);
 		write32(area + 4, 0xE7FFDEFF);
-		return;
+		return true;
 	}
 	if (read32(area) == 0xE7FFDEFF && read32(area + 4) == 0xE7FFDEFF) {
-		return;
+		return true;
 	}
 	struct Key1 k;
 	uint32_t words[0x800 / 4];
@@ -141,7 +141,8 @@ static void decryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* 
 	uint8_t check[8];
 	write32(check, words[0]);
 	write32(check + 4, words[1]);
-	if (!memcmp(check, id, 8)) {
+	bool const good = !memcmp(check, id, 8);
+	if (good) {
 		words[0] = words[1] = 0xE7FFDEFF;
 	} else {
 		for (int i = 0; i < 0x800 / 4; ++i) {
@@ -151,6 +152,7 @@ static void decryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* 
 	for (int i = 0; i < 0x800 / 4; ++i) {
 		write32(area + i * 4, words[i]);
 	}
+	return good;
 }
 
 bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
@@ -248,7 +250,7 @@ void cartDirectBoot(struct NDS* nds) {
 			for (int i = 0; i < 0x800; i += 4) {
 				write32(area + i, ndsRead9(nds, start + i, 4));
 			}
-			decryptSecureArea(nds->bios7, read32(h + 0xC), area);
+			cartDecryptSecureArea(nds->bios7, read32(h + 0xC), area);
 			for (int i = 0; i < 0x800; i += 4) {
 				ndsWrite9(nds, start + i, read32(area + i), 4);
 			}

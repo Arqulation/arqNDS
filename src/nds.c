@@ -5,6 +5,7 @@
 #include "nds.h"
 
 #include "cart.h"
+#include "dsi.h"
 #include "gpu3d.h"
 #include "spu.h"
 
@@ -23,7 +24,7 @@ struct NDS* ndsCreate(void) {
 	if (!nds) {
 		return NULL;
 	}
-	nds->main = calloc(1, SIZE_MAIN);
+	nds->main = calloc(1, SIZE_DSI_MAIN);
 	nds->vram = calloc(1, SIZE_VRAM);
 	nds->screenTop = calloc(NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
 	nds->screenBottom = calloc(NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
@@ -46,6 +47,10 @@ void ndsDestroy(struct NDS* nds) {
 	cartUnload(nds);
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
+	if (nds->dsi) {
+		free(nds->dsi->nand);
+		free(nds->dsi);
+	}
 	free(nds->main);
 	free(nds->vram);
 	free(nds->screenTop);
@@ -91,8 +96,12 @@ bool ndsIrqLine9(const struct NDS* nds) {
 	return (nds->io9.ime & 1) && (nds->io9.ie & nds->io9.irqFlags);
 }
 
+static bool irqPending7(const struct NDS* nds) {
+	return (nds->io7.ie & nds->io7.irqFlags) || (nds->ie2 & nds->irqFlags2);
+}
+
 bool ndsIrqLine7(const struct NDS* nds) {
-	return (nds->io7.ime & 1) && (nds->io7.ie & nds->io7.irqFlags);
+	return (nds->io7.ime & 1) && irqPending7(nds);
 }
 
 // The ARM9's CP15 wait ends on an enabled interrupt only with IME on ("DS Power Control"); the
@@ -101,7 +110,7 @@ static void wake(struct NDS* nds) {
 	if (nds->arm9.halted && ndsIrqLine9(nds)) {
 		nds->arm9.halted = false;
 	}
-	if (nds->arm7.halted && (nds->io7.ie & nds->io7.irqFlags)) {
+	if (nds->arm7.halted && irqPending7(nds)) {
 		nds->arm7.halted = false;
 	}
 }
@@ -113,6 +122,11 @@ void ndsRequestIrq9(struct NDS* nds, uint32_t flags) {
 
 void ndsRequestIrq7(struct NDS* nds, uint32_t flags) {
 	nds->io7.irqFlags |= flags;
+	wake(nds);
+}
+
+void ndsRequestIrq7Ext(struct NDS* nds, uint32_t flags2) {
+	nds->irqFlags2 |= flags2;
 	wake(nds);
 }
 
@@ -146,6 +160,7 @@ void ndsReset(struct NDS* nds) {
 	int16_t* audio = nds->audio;
 	int audioCapacity = nds->audioCapacity;
 	int64_t rtcBase = nds->rtcBase;
+	struct Dsi* dsi = nds->dsi;
 	uint8_t bios9[SIZE_BIOS9];
 	uint8_t bios7[SIZE_BIOS7];
 	memcpy(bios9, nds->bios9, sizeof(bios9));
@@ -166,13 +181,20 @@ void ndsReset(struct NDS* nds) {
 	nds->audio = audio;
 	nds->audioCapacity = audioCapacity;
 	nds->rtcBase = rtcBase;
+	nds->dsi = dsi;
 	memcpy(nds->bios9, bios9, sizeof(bios9));
 	memcpy(nds->bios7, bios7, sizeof(bios7));
 	if (firmware) {
 		memcpy(nds->firmware, firmware, SIZE_FIRMWARE);
 		free(firmware);
 	}
-	memset(nds->main, 0, SIZE_MAIN);
+	memset(nds->main, 0, SIZE_DSI_MAIN);
+	nds->mainMask = SIZE_MAIN - 1;
+	// DSi titles (unit code 03h) run in DSi mode when the DSi files are there.
+	nds->dsiMode = nds->dsi && nds->cart && nds->cart->rom[0x12] == 3;
+	if (nds->dsi) {
+		dsiReset(nds);
+	}
 	memset(nds->vram, 0, SIZE_VRAM);
 	for (int i = 0; i < EV_COUNT; ++i) {
 		nds->events[i] = INT64_MAX;
@@ -207,9 +229,15 @@ void ndsReset(struct NDS* nds) {
 		const uint8_t* h = nds->cart->rom;
 		entry9 = h[0x24] | h[0x25] << 8 | h[0x26] << 16 | (uint32_t) h[0x27] << 24;
 		entry7 = h[0x34] | h[0x35] << 8 | h[0x36] << 16 | (uint32_t) h[0x37] << 24;
-		cartDirectBoot(nds);
+		if (nds->dsiMode) {
+			dsiDirectBoot(nds);
+		} else {
+			cartDirectBoot(nds);
+		}
 	}
-	userSettings(nds);
+	if (!nds->dsiMode) {
+		userSettings(nds);
+	}
 	arm9Reset(nds, entry9);
 	arm7Reset(nds, entry7);
 
@@ -378,6 +406,9 @@ static void runEvents(struct NDS* nds) {
 			gpu3dEvent(nds);
 			break;
 		case EV_SPI:
+			break;
+		case EV_SDMMC:
+			sdmmcEvent(nds);
 			break;
 		}
 	}

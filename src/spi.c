@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "dsi.h"
+
 // The ARM7's SPI bus ("DS Serial Peripheral Interface Bus"): the power management device, the
 // firmware flash and the touchscreen controller. A transfer completes at once.
 
@@ -37,8 +39,20 @@ static uint8_t powerByte(struct NDS* nds, uint8_t value) {
 	return 0;
 }
 
-// The firmware flash, an ST serial FLASH ("DS Firmware Serial Flash Memory").
+// The firmware flash, an ST serial FLASH ("DS Firmware Serial Flash Memory"): 256K on the DS, the
+// DSi's own 128K in DSi mode.
+static uint8_t* flash(struct NDS* nds, uint32_t* mask) {
+	if (nds->dsiMode) {
+		*mask = SIZE_DSI_FIRMWARE - 1;
+		return nds->dsi->firmware;
+	}
+	*mask = SIZE_FIRMWARE - 1;
+	return nds->firmware;
+}
+
 static uint8_t firmwareByte(struct NDS* nds, uint8_t value) {
+	uint32_t mask;
+	uint8_t* memory = flash(nds, &mask);
 	if (nds->flashStep == 0) {
 		nds->flashCommand = value;
 		nds->flashAddress = 0;
@@ -64,11 +78,11 @@ static uint8_t firmwareByte(struct NDS* nds, uint8_t value) {
 		if (nds->flashCommand == 0x0B && step == 4) {
 			return 0;
 		}
-		return nds->firmware[nds->flashAddress++ & (SIZE_FIRMWARE - 1)];
+		return memory[nds->flashAddress++ & mask];
 	case 0x05:
 		return nds->flashStatus;
 	case 0x9F: {
-		static const uint8_t id[3] = { 0x20, 0x40, 0x12 };
+		uint8_t const id[3] = { 0x20, 0x40, nds->dsiMode ? 0x11 : 0x12 };
 		return step <= 3 ? id[step - 1] : 0xFF;
 	}
 	case 0x02:
@@ -80,7 +94,7 @@ static uint8_t firmwareByte(struct NDS* nds, uint8_t value) {
 		if (nds->flashStatus & 2) {
 			uint32_t page = nds->flashAddress & ~0xFFu;
 			uint32_t at = page | ((nds->flashAddress + (uint32_t) (step - 4)) & 0xFF);
-			nds->firmware[at & (SIZE_FIRMWARE - 1)] = value;
+			memory[at & mask] = value;
 		}
 		return 0;
 	case 0xDB:
@@ -89,9 +103,9 @@ static uint8_t firmwareByte(struct NDS* nds, uint8_t value) {
 			nds->flashAddress = nds->flashAddress << 8 | value;
 			if (step == 3 && (nds->flashStatus & 2)) {
 				uint32_t length = nds->flashCommand == 0xD8 ? 0x10000 : 0x100;
-				uint32_t base = nds->flashAddress & (SIZE_FIRMWARE - 1) & ~(length - 1);
-				for (uint32_t i = 0; i < length; ++i) {
-					nds->firmware[base + i] = 0xFF;
+				uint32_t base = nds->flashAddress & mask & ~(length - 1);
+				for (uint32_t i = 0; i < length && base + i <= mask; ++i) {
+					memory[base + i] = 0xFF;
 				}
 			}
 		}
@@ -124,8 +138,9 @@ static uint16_t calibrated(const uint8_t* settings, bool y, int screen) {
 // A conversion on one channel, as 12 bits.
 static uint16_t convert(struct NDS* nds, int channel) {
 	uint8_t settings[0x70];
-	for (int i = 0; i < 0x70; ++i) {
-		settings[i] = nds->main[(0x027FFC80 + i) & (SIZE_MAIN - 1)];
+	uint32_t const at = nds->dsiMode ? 0x02FFFC80 : 0x027FFC80;
+	for (uint32_t i = 0; i < 0x70; ++i) {
+		settings[i] = nds->main[(at + i) & nds->mainMask];
 	}
 	switch (channel) {
 	case 1:
@@ -164,8 +179,63 @@ static uint8_t touchByte(struct NDS* nds, uint8_t value) {
 	return out;
 }
 
+// The touchscreen controller's DSi mode ("DSi Touchscreen Access"): the first byte after chip
+// select is the index (bit1-7) and direction (bit0); bytes then go to or from TSC[page:index] with
+// the index counting up, and index 0 selects the page. Page FCh holds five X and five Y samples
+// (12 bits, state 0 pressed / 7 released in bit12-14, bit15 newly changed); page 3 index 09h
+// bit6 is the ADC ready flag, low while pressed. TSC[FFh:05h]=0 goes to NDS mode.
+static uint8_t tscDsiRead(struct NDS* nds, uint8_t page, uint8_t index) {
+	struct Dsi* dsi = nds->dsi;
+	if (page == 0xFC && index >= 1 && index <= 0x14) {
+		bool const yAxis = index >= 0x0B;
+		uint16_t value = 0x7000;
+		if (nds->touching) {
+			value = (uint16_t) (convert(nds, yAxis ? 1 : 5) & 0xFFF);
+		}
+		if (index == 1 && nds->touching != dsi->penWasDown) {
+			value |= 0x8000;
+			dsi->penWasDown = nds->touching;
+		}
+		return (index & 1) ? (uint8_t) (value >> 8) : (uint8_t) value;
+	}
+	uint8_t value = dsi->tsc[page][index & 0x7F];
+	if (page == 3 && index == 0x09) {
+		value = (uint8_t) ((value & ~0x40) | (nds->touching ? 0 : 0x40));
+	} else if (page == 3 && index == 0x0E && nds->touching) {
+		value &= ~3;
+	}
+	return value;
+}
+
+static uint8_t tscDsiByte(struct NDS* nds, uint8_t value) {
+	struct Dsi* dsi = nds->dsi;
+	if (!dsi->tscHaveIndex) {
+		dsi->tscHaveIndex = true;
+		dsi->tscIndex = value >> 1;
+		dsi->tscRead = value & 1;
+		return 0;
+	}
+	uint8_t const index = dsi->tscIndex;
+	dsi->tscIndex = (uint8_t) ((index + 1) & 0x7F);
+	if (dsi->tscRead) {
+		return index == 0 ? dsi->tscPage : tscDsiRead(nds, dsi->tscPage, index);
+	}
+	if (index == 0) {
+		dsi->tscPage = value;
+		return 0;
+	}
+	dsi->tsc[dsi->tscPage][index] = value;
+	if (dsi->tscPage == 0xFF && index == 0x05 && value == 0) {
+		dsi->tscDsiMode = false;
+	}
+	return 0;
+}
+
 void spiControlWrite(struct NDS* nds, uint16_t value) {
-	nds->spiControl = value & 0xCF03;
+	nds->spiControl = value & (nds->dsiMode ? 0xCF07 : 0xCF03);
+	if (nds->dsiMode && !(value & 0x8000)) {
+		nds->dsi->tscHaveIndex = false;
+	}
 	if (!(value & 0x8000) && nds->spiSelected) {
 		nds->spiSelected = false;
 		if (nds->spiDevice == DEV_FIRMWARE) {
@@ -187,6 +257,9 @@ void spiWrite(struct NDS* nds, uint8_t value) {
 		nds->spiSelected = true;
 		nds->spiDevice = (uint8_t) device;
 		nds->pmHaveIndex = false;
+		if (nds->dsiMode) {
+			nds->dsi->tscHaveIndex = false;
+		}
 	}
 	uint8_t out = 0;
 	switch (device) {
@@ -197,7 +270,7 @@ void spiWrite(struct NDS* nds, uint8_t value) {
 		out = firmwareByte(nds, value);
 		break;
 	case DEV_TOUCH:
-		out = touchByte(nds, value);
+		out = nds->dsiMode && nds->dsi->tscDsiMode ? tscDsiByte(nds, value) : touchByte(nds, value);
 		break;
 	}
 	nds->spiData = out;
@@ -207,6 +280,9 @@ void spiWrite(struct NDS* nds, uint8_t value) {
 			firmwareDeselect(nds);
 		}
 		nds->pmHaveIndex = false;
+		if (nds->dsiMode) {
+			nds->dsi->tscHaveIndex = false;
+		}
 	}
 	if (nds->spiControl & 0x4000) {
 		ndsRequestIrq7(nds, IRQ_SPI);

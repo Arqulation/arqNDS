@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "dsi.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -32,6 +34,9 @@ static void storeSized(uint8_t* p, uint32_t value, int size) {
 // Shared WRAM as the ARM7 sees it at 3000000h-37FFFFFh; with none given to it, ARM7 WRAM shows there
 // ("DS Memory Control - WRAM").
 static uint8_t* wram7(struct NDS* nds, uint32_t address) {
+	if (nds->dsiMode && address < 0x03800000 && dsiWram7Mapped(nds, address)) {
+		return dsiWram7(nds, address);
+	}
 	if (address >= 0x03800000) {
 		return &nds->arm7Wram[address & (SIZE_ARM7_WRAM - 1)];
 	}
@@ -51,6 +56,9 @@ static uint32_t gbaSlot7(const struct NDS* nds, uint32_t address, int size) {
 	if (!(nds->io9.exmem & 0x80)) {
 		return 0;
 	}
+	if (nds->dsiMode) {
+		return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
+	}
 	if ((address >> 24) >= 0x0A) {
 		return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
 	}
@@ -65,14 +73,23 @@ uint32_t ndsRead7(struct NDS* nds, uint32_t address, int size) {
 	address &= ~(uint32_t) (size - 1);
 	switch (address >> 24) {
 	case 0x00:
+		if (nds->dsiMode && !(nds->dsi->scfgRom & 0x200)) {
+			// The DSi BIOS, whose upper half can be switched off (SCFG_ROM bit8).
+			if (address >= SIZE_DSI_BIOS || ((address & 0x8000) && (nds->dsi->scfgRom & 0x100))) {
+				return 0;
+			}
+			return loadSized(&nds->dsi->bios7[address], size);
+		}
 		if (address < SIZE_BIOS7) {
 			return loadSized(&nds->bios7[address], size);
 		}
 		return 0;
 	case 0x02:
-		return loadSized(&nds->main[address & (SIZE_MAIN - 1)], size);
-	case 0x03:
-		return loadSized(wram7(nds, address), size);
+		return loadSized(&nds->main[address & nds->mainMask], size);
+	case 0x03: {
+		uint8_t* p = wram7(nds, address);
+		return p ? loadSized(p, size) : 0;
+	}
 	case 0x04:
 		return io7Read(nds, address, size);
 	case 0x06:
@@ -81,6 +98,12 @@ uint32_t ndsRead7(struct NDS* nds, uint32_t address, int size) {
 	case 0x09:
 	case 0x0A:
 		return gbaSlot7(nds, address, size);
+	case 0x0C:
+	case 0x0D:
+		if (nds->dsiMode && nds->mainMask == SIZE_DSI_MAIN - 1) {
+			return loadSized(&nds->main[address & nds->mainMask], size);
+		}
+		return 0;
 	}
 	return 0;
 }
@@ -94,10 +117,20 @@ void ndsWrite7(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	}
 	switch (address >> 24) {
 	case 0x02:
-		storeSized(&nds->main[address & (SIZE_MAIN - 1)], value, size);
+		storeSized(&nds->main[address & nds->mainMask], value, size);
 		return;
-	case 0x03:
-		storeSized(wram7(nds, address), value, size);
+	case 0x03: {
+		uint8_t* p = wram7(nds, address);
+		if (p) {
+			storeSized(p, value, size);
+		}
+		return;
+	}
+	case 0x0C:
+	case 0x0D:
+		if (nds->dsiMode && nds->mainMask == SIZE_DSI_MAIN - 1) {
+			storeSized(&nds->main[address & nds->mainMask], value, size);
+		}
 		return;
 	case 0x04:
 		io7Write(nds, address, value, size);
@@ -114,6 +147,8 @@ enum { R_MAIN, R_FAST, R_VRAM, R_SLOT };
 static int region(uint32_t address) {
 	switch (address >> 24) {
 	case 0x02:
+	case 0x0C:
+	case 0x0D:
 		return R_MAIN;
 	case 0x06:
 		return R_VRAM;
@@ -154,9 +189,13 @@ static uint32_t fetch(struct NDS* nds, uint32_t address, bool thumb) {
 
 // Only code in the BIOS reads the BIOS: from its protected start when the PC is below BIOSPROT,
 // from BIOSPROT up otherwise; anything else reads FFh ("DS Memory Control - BIOS").
+static uint32_t biosSize7(const struct NDS* nds) {
+	return nds->dsiMode && !(nds->dsi->scfgRom & 0x200) ? SIZE_DSI_BIOS : SIZE_BIOS7;
+}
+
 static bool biosReadable(const struct NDS* nds, uint32_t address) {
 	uint32_t pc = nds->arm7.r[15];
-	if (pc >= SIZE_BIOS7) {
+	if (pc >= biosSize7(nds)) {
 		return false;
 	}
 	return pc < nds->biosProtect || address >= nds->biosProtect;
@@ -165,7 +204,7 @@ static bool biosReadable(const struct NDS* nds, uint32_t address) {
 static uint32_t cpuRead(struct NDS* nds, uint32_t address, int size, bool seq) {
 	nds->arm7.time += 2 * dataCycles[region(address)][seq][size < 4];
 	uint32_t value;
-	if (address < SIZE_BIOS7 && !biosReadable(nds, address)) {
+	if (address < biosSize7(nds) && !biosReadable(nds, address)) {
 		value = 0xFFFFFFFF;
 	} else {
 		value = ndsRead7(nds, address, size);

@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "dsi.h"
+
 #include "cart.h"
 #include "gpu3d.h"
 
@@ -365,9 +367,9 @@ uint32_t ndsBusRead9(struct NDS* nds, uint32_t address, int size) {
 	address &= ~(uint32_t) (size - 1);
 	switch (address >> 24) {
 	case 0x02:
-		return loadSized(&nds->main[address & (SIZE_MAIN - 1)], size);
+		return loadSized(&nds->main[address & nds->mainMask], size);
 	case 0x03: {
-		uint8_t* p = sharedWram9(nds, address);
+		uint8_t* p = nds->dsiMode && dsiWram9Mapped(nds, address) ? dsiWram9(nds, address) : sharedWram9(nds, address);
 		return p ? loadSized(p, size) : 0;
 	}
 	case 0x04:
@@ -384,9 +386,27 @@ uint32_t ndsBusRead9(struct NDS* nds, uint32_t address, int size) {
 	case 0x08:
 	case 0x09:
 	case 0x0A:
+		if (nds->dsiMode) {
+			// The DSi has no GBA slot: its areas read FFh ("DSi Basic Differences to NDS").
+			return !(nds->io9.exmem & 0x80) ? (size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF) : 0;
+		}
 		return gbaSlot(address, size, !(nds->io9.exmem & 0x80));
+	case 0x0C:
+	case 0x0D:
+		// The 16MB setting mirrors main RAM here (SCFG_EXT9 bit14-15).
+		if (nds->dsiMode && nds->mainMask == SIZE_DSI_MAIN - 1) {
+			return loadSized(&nds->main[address & nds->mainMask], size);
+		}
+		return 0;
 	case 0xFF:
 		if (address >= 0xFFFF0000) {
+			if (nds->dsiMode && !(nds->dsi->scfgRom & 2)) {
+				// The DSi BIOS, whose upper half can be switched off (SCFG_A9ROM bit0).
+				if ((address & 0x8000) && (nds->dsi->scfgRom & 1)) {
+					return 0;
+				}
+				return loadSized(&nds->dsi->bios9[address & (SIZE_DSI_BIOS - 1)], size);
+			}
 			return loadSized(&nds->bios9[address & (SIZE_BIOS9 - 1)], size);
 		}
 		return 0;
@@ -403,15 +423,26 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	}
 	switch (address >> 24) {
 	case 0x02:
-		storeSized(&nds->main[address & (SIZE_MAIN - 1)], value, size);
+		storeSized(&nds->main[address & nds->mainMask], value, size);
 		return;
 	case 0x03: {
-		uint8_t* p = sharedWram9(nds, address);
+		uint8_t* p;
+		if (nds->dsiMode && dsiWram9Mapped(nds, address)) {
+			p = dsiWram9(nds, address);
+		} else {
+			p = sharedWram9(nds, address);
+		}
 		if (p) {
 			storeSized(p, value, size);
 		}
 		return;
 	}
+	case 0x0C:
+	case 0x0D:
+		if (nds->dsiMode && nds->mainMask == SIZE_DSI_MAIN - 1) {
+			storeSized(&nds->main[address & nds->mainMask], value, size);
+		}
+		return;
 	case 0x04:
 		io9Write(nds, address, value, size);
 		return;
@@ -473,6 +504,8 @@ enum { R_TCM, R_MAIN, R_FAST, R_VRAM, R_SLOT };
 static int region(uint32_t address) {
 	switch (address >> 24) {
 	case 0x02:
+	case 0x0C:
+	case 0x0D:
 		return R_MAIN;
 	case 0x05:
 	case 0x06:
@@ -502,20 +535,31 @@ int arm9BusCycles(uint32_t address, int size, bool seq) {
 	return dataCycles[region(address)][seq][size < 4];
 }
 
+// Cycles of the CPU's own clock (TCM, cache hits, internal cycles), which SCFG_CLK bit0 doubles to
+// 134 MHz in DSi mode; time is counted at 67 MHz, so the odd half cycles are carried.
+static int core(struct NDS* nds, int cycles) {
+	if (!nds->dsiMode || !(nds->dsi->scfgClock9 & 1)) {
+		return cycles;
+	}
+	int half = nds->dsi->fastHalf + cycles;
+	nds->dsi->fastHalf = half & 1;
+	return half >> 1;
+}
+
 static uint32_t fetch(struct NDS* nds, uint32_t address, bool thumb) {
 	struct ArmCpu* cpu = &nds->arm9;
 	struct Cp15* c = &nds->cp15;
 	int cost;
 	if (c->itcmOn && address < c->itcmEnd) {
-		cost = 1;
+		cost = core(nds, 1);
 	} else if ((c->control & (1u << 12)) && (c->cachable[address >> 12] & 1)) {
-		cost = icacheHit(c, address) ? 1 : ((address >> 24) == 0x02 ? 46 : 22);
+		cost = icacheHit(c, address) ? core(nds, 1) : ((address >> 24) == 0x02 ? 46 : 22);
 	} else {
 		cost = codeCycles[region(address)];
 		// Thumb code is fetched a word at a time: the second halfword of a word comes with the
 		// first.
 		if (thumb && (address & 2) && cpu->fetchSeq) {
-			cost = 1;
+			cost = core(nds, 1);
 		}
 	}
 	cpu->time += cost;
@@ -539,7 +583,7 @@ static int dataCost(struct NDS* nds, uint32_t address, int size, bool seq, bool 
 		return 0;
 	}
 	if (c->itcmOn && address < c->itcmEnd) {
-		return 1;
+		return core(nds, 1);
 	}
 	if ((c->control & (1u << 2)) && (c->cachable[address >> 12] & 2)) {
 		if (dcacheHit(c, address, !write)) {
@@ -581,7 +625,7 @@ static uint32_t codeAt(struct NDS* nds, uint32_t address, int size) {
 #define ARM_READ cpuRead
 #define ARM_WRITE cpuWrite
 #define ARM_FETCH fetch
-#define ARM_IDLE(nds) ((void) ((nds)->arm9.time += 1))
+#define ARM_IDLE(nds) ((void) ((nds)->arm9.time += core(nds, 1)))
 #define ARM_CODE16(nds, address) codeAt(nds, address, 2)
 #define ARM_CODE32(nds, address) codeAt(nds, address, 4)
 #define ARM_JUMPED(nds, pc) ((void) 0)
