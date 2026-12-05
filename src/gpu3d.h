@@ -20,6 +20,9 @@ void gpu3dVBlank(struct NDS*);
 void gpu3dRender(struct NDS*);
 // Waits for a frame still rendering: before anything it reads changes, and before its output is used.
 void gpu3dSync(struct NDS*);
+// Waits for the geometry engine's thread to run the commands sent so far: before the CPU reads what
+// they leave (registers, RAM counts, DISP3DCNT's overflow bit) and before a frame renders.
+void gpu3dSyncGeometry(struct NDS*);
 void gpu3dEvent(struct NDS*);
 void gpu3dCheckDma(struct NDS*);
 // The GXFIFO IRQ holds while its condition does.

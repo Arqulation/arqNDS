@@ -74,6 +74,26 @@ struct RenderThread {
 	pthread_cond_t bandCond;
 };
 
+// The geometry engine's thread: the CPU's side unpacks the FIFO, holds commands behind a
+// SWAP_BUFFERS and keeps the FIFO's level; whole commands (and the buffer swaps at VBlank) go to this
+// thread in order through a ring of words: a header (command, parameter count; or GEO_SWAP with
+// SWAP_BUFFERS' bits) and the parameters.
+enum { GEO_RING = 1 << 16, GEO_SWAP = 1 << 30 };
+
+struct GeometryThread {
+	bool enabled;
+	bool started;
+	struct NDS* nds;
+	uint32_t ring[GEO_RING];
+	atomic_uint produced;
+	atomic_uint consumed;
+	atomic_int sleeping;
+	atomic_bool quit;
+	pthread_t thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+};
+
 struct Gpu3D {
 	// FIFO of (command, parameter).
 	uint8_t fifoCmd[FIFO_SIZE];
@@ -88,7 +108,17 @@ struct Gpu3D {
 	int paramCount;
 	bool swapPending;
 	uint32_t swapParam;
+	// GXSTAT: the CPU's IRQ mode bits; the geometry's matrix stack error and box test result.
 	uint32_t gxstat;
+	bool stackError;
+	bool boxInside;
+	// Polygon or vertex RAM overflowed (DISP3DCNT bit 13, set when the geometry is next synced).
+	bool ramOverflow;
+	// GXSTAT's stack levels and error as the CPU side works them out from the commands it sends,
+	// so a read waits for the geometry thread only after a box test.
+	int shadowMode, shadowProjSp, shadowPosSp;
+	bool shadowError;
+	bool boxPending;
 
 	// Matrices (4x4, 20.12, row-major) and stacks.
 	int mtxMode;
@@ -156,6 +186,8 @@ struct Gpu3D {
 
 	// A frame renders on its own thread from line 214 until the next frame needs it.
 	struct RenderThread* thread;
+	// Commands run on a thread of their own (gpu3dSyncGeometry).
+	struct GeometryThread* geo;
 	bool inFlight;
 	// The polygons in the order they're drawn: opaque ones as sent, then translucent ones.
 	const struct Polygon* order[MAX_POLYGONS];
@@ -181,12 +213,15 @@ struct Gpu3D* gpu3dCreate(void) {
 	g->polys[0] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->thread = calloc(1, sizeof(struct RenderThread));
-	if (!g->polys[0] || !g->polys[1] || !g->thread) {
+	g->geo = calloc(1, sizeof(struct GeometryThread));
+	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo) {
 		gpu3dDestroy(g);
 		return NULL;
 	}
 	const char* env = getenv("NDS_3D_THREAD");
 	g->thread->enabled = !env || atoi(env) != 0;
+	const char* geo = getenv("NDS_GEOMETRY_THREAD");
+	g->geo->enabled = !geo || atoi(geo) != 0;
 	const char* bands = getenv("NDS_3D_BANDS");
 	g->thread->bands = bands ? atoi(bands) : 4;
 	g->thread->bands = g->thread->bands < 1 ? 1 : g->thread->bands > MAX_BANDS ? MAX_BANDS : g->thread->bands;
@@ -223,6 +258,15 @@ void gpu3dDestroy(struct Gpu3D* g) {
 		pthread_cond_destroy(&t->cond);
 	}
 	free(t);
+	struct GeometryThread* geo = g->geo;
+	if (geo && geo->started) {
+		pthread_mutex_lock(&geo->mutex);
+		atomic_store(&geo->quit, true);
+		pthread_cond_broadcast(&geo->cond);
+		pthread_mutex_unlock(&geo->mutex);
+		pthread_join(geo->thread, NULL);
+	}
+	free(geo);
 	free(g->polys[0]);
 	free(g->polys[1]);
 	free(g);
@@ -265,13 +309,16 @@ static const int32_t* clipMatrix(struct Gpu3D* g) {
 void gpu3dReset(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	gpu3dSync(nds);
+	gpu3dSyncGeometry(nds);
 	struct Polygon* p0 = g->polys[0];
 	struct Polygon* p1 = g->polys[1];
 	struct RenderThread* thread = g->thread;
+	struct GeometryThread* geo = g->geo;
 	memset(g, 0, sizeof(*g));
 	g->polys[0] = p0;
 	g->polys[1] = p1;
 	g->thread = thread;
+	g->geo = geo;
 	identity(g->projection);
 	identity(g->position);
 	identity(g->vector);
@@ -487,7 +534,7 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 		return;
 	}
 	if (g->polyCount[buf] >= MAX_POLYGONS || g->vertexCount[buf] + n > MAX_VERTICES) {
-		nds->disp3dcnt |= 0x2000;
+		g->ramOverflow = true;
 		return;
 	}
 	struct Polygon* p = &g->polys[buf][g->polyCount[buf]++];
@@ -652,7 +699,7 @@ static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
 		switch (cmd) {
 		case 0x11:
 			if (mode == 0 && *sp > 0) {
-				g->gxstat |= 0x8000;
+				g->stackError = true;
 			}
 			memcpy(stack, current, 16 * sizeof(int32_t));
 			*sp = (*sp + 1) & 1;
@@ -676,7 +723,7 @@ static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
 	switch (cmd) {
 	case 0x11:
 		if (g->posSp >= 31) {
-			g->gxstat |= 0x8000;
+			g->stackError = true;
 		}
 		memcpy(g->posStack[g->posSp & 31], g->position, sizeof(g->position));
 		memcpy(g->vecStack[g->posSp & 31], g->vector, sizeof(g->vector));
@@ -686,7 +733,7 @@ static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
 		int offset = (int32_t) (param << 26) >> 26;
 		g->posSp = (g->posSp - offset) & 63;
 		if (g->posSp >= 31) {
-			g->gxstat |= 0x8000;
+			g->stackError = true;
 		}
 		memcpy(g->position, g->posStack[g->posSp & 31], sizeof(g->position));
 		memcpy(g->vector, g->vecStack[g->posSp & 31], sizeof(g->vector));
@@ -696,7 +743,7 @@ static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
 	case 0x14: {
 		int at = (int) (param & 31);
 		if (at == 31) {
-			g->gxstat |= 0x8000;
+			g->stackError = true;
 		}
 		if (cmd == 0x13) {
 			memcpy(g->posStack[at], g->position, sizeof(g->position));
@@ -743,7 +790,7 @@ static void boxTest(struct Gpu3D* g, const uint32_t* p) {
 		}
 		inside = n > 0;
 	}
-	g->gxstat = (g->gxstat & ~2u) | (inside ? 2u : 0);
+	g->boxInside = inside;
 }
 
 // Runs one command with its parameters.
@@ -924,6 +971,165 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 }
 
 // Runs the FIFO until it is empty or a SWAP_BUFFERS waits for VBlank.
+// The polygon buffers change places at VBlank after a SWAP_BUFFERS; its bits apply to the polygons
+// sent after it.
+static void swapBuffers(struct Gpu3D* g, uint32_t param) {
+	g->geometry ^= 1;
+	g->polyCount[g->geometry] = 0;
+	g->vertexCount[g->geometry] = 0;
+	g->manualSort[g->geometry] = param & 1;
+	g->wBuffer[g->geometry] = param & 2;
+}
+
+static void geoRelax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+	__asm__ volatile("yield");
+#endif
+}
+
+static void* geometryThread(void* argument) {
+	struct GeometryThread* t = argument;
+	unsigned next = 0;
+	uint32_t params[32];
+	for (;;) {
+		int spins = 0;
+		while (atomic_load_explicit(&t->produced, memory_order_acquire) == next) {
+			if (atomic_load(&t->quit)) {
+				return NULL;
+			}
+			if (++spins < 4000) {
+				geoRelax();
+			} else if (spins < 6000) {
+				sched_yield();
+			} else {
+				pthread_mutex_lock(&t->mutex);
+				atomic_fetch_add(&t->sleeping, 1);
+				while (atomic_load(&t->produced) == next && !atomic_load(&t->quit)) {
+					pthread_cond_wait(&t->cond, &t->mutex);
+				}
+				atomic_fetch_sub(&t->sleeping, 1);
+				pthread_mutex_unlock(&t->mutex);
+				spins = 0;
+			}
+		}
+		uint32_t const header = t->ring[next % GEO_RING];
+		int const count = (int) ((header >> 8) & 0xFF);
+		for (int i = 0; i < count; ++i) {
+			params[i] = t->ring[(next + 1 + (unsigned) i) % GEO_RING];
+		}
+		if (header & GEO_SWAP) {
+			swapBuffers(t->nds->gpu3d, (header >> 16) & 3);
+		} else {
+			execute(t->nds, (uint8_t) header, params);
+		}
+		next += 1 + (unsigned) count;
+		atomic_store_explicit(&t->consumed, next, memory_order_release);
+	}
+}
+
+static void geoPut(struct NDS* nds, uint32_t header, const uint32_t* params, int count) {
+	struct GeometryThread* t = nds->gpu3d->geo;
+	if (!t->started) {
+		t->nds = nds;
+		pthread_mutex_init(&t->mutex, NULL);
+		pthread_cond_init(&t->cond, NULL);
+		if (pthread_create(&t->thread, NULL, geometryThread, t) != 0) {
+			t->enabled = false;
+			if (header & GEO_SWAP) {
+				swapBuffers(nds->gpu3d, (header >> 16) & 3);
+			} else {
+				execute(nds, (uint8_t) header, params);
+			}
+			return;
+		}
+		t->started = true;
+	}
+	unsigned const at = atomic_load_explicit(&t->produced, memory_order_relaxed);
+	while (at + 1 + (unsigned) count - atomic_load_explicit(&t->consumed, memory_order_acquire) > GEO_RING) {
+		geoRelax();
+	}
+	t->ring[at % GEO_RING] = header | (uint32_t) count << 8;
+	for (int i = 0; i < count; ++i) {
+		t->ring[(at + 1 + (unsigned) i) % GEO_RING] = params[i];
+	}
+	atomic_store(&t->produced, at + 1 + (unsigned) count);
+	if (atomic_load(&t->sleeping)) {
+		pthread_mutex_lock(&t->mutex);
+		pthread_cond_broadcast(&t->cond);
+		pthread_mutex_unlock(&t->mutex);
+	}
+}
+
+void gpu3dSyncGeometry(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	struct GeometryThread* t = g->geo;
+	if (t->started) {
+		unsigned const at = atomic_load_explicit(&t->produced, memory_order_relaxed);
+		int spins = 0;
+		while (atomic_load_explicit(&t->consumed, memory_order_acquire) != at) {
+			if (++spins < 4000) {
+				geoRelax();
+			} else {
+				sched_yield();
+			}
+		}
+	}
+	if (g->ramOverflow) {
+		nds->disp3dcnt |= 0x2000;
+		g->ramOverflow = false;
+	}
+}
+
+// A whole command from the FIFO: SWAP_BUFFERS is the CPU side's (it holds the FIFO), the others
+// run on the geometry thread.
+static void issue(struct NDS* nds, uint8_t cmd, const uint32_t* params) {
+	struct Gpu3D* g = nds->gpu3d;
+	if (cmd == 0x50) {
+		g->swapPending = true;
+		g->swapParam = params[0] & 3;
+		return;
+	}
+	// The stack levels and error as stackCommand leaves them.
+	switch (cmd) {
+	case 0x10:
+		g->shadowMode = (int) (params[0] & 3);
+		break;
+	case 0x11:
+		if (g->shadowMode == 0) {
+			g->shadowError |= g->shadowProjSp > 0;
+			g->shadowProjSp = (g->shadowProjSp + 1) & 1;
+		} else if (g->shadowMode != 3) {
+			g->shadowError |= g->shadowPosSp >= 31;
+			g->shadowPosSp = (g->shadowPosSp + 1) & 63;
+		}
+		break;
+	case 0x12:
+		if (g->shadowMode == 0) {
+			g->shadowProjSp = (g->shadowProjSp - 1) & 1;
+		} else if (g->shadowMode != 3) {
+			g->shadowPosSp = (g->shadowPosSp - ((int32_t) (params[0] << 26) >> 26)) & 63;
+			g->shadowError |= g->shadowPosSp >= 31;
+		}
+		break;
+	case 0x13:
+	case 0x14:
+		if (g->shadowMode == 1 || g->shadowMode == 2) {
+			g->shadowError |= (params[0] & 31) == 31;
+		}
+		break;
+	case 0x70:
+		g->boxPending = true;
+		break;
+	}
+	if (g->geo->enabled) {
+		geoPut(nds, cmd, params, paramCount(cmd));
+	} else {
+		execute(nds, cmd, params);
+	}
+}
+
 static void runFifo(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	while (g->fifoCount && !g->swapPending) {
@@ -933,7 +1139,7 @@ static void runFifo(struct NDS* nds) {
 		g->fifoCount--;
 		int need = paramCount(cmd);
 		if (need == 0) {
-			execute(nds, cmd, g->params);
+			issue(nds, cmd, g->params);
 			continue;
 		}
 		if (g->paramCount == 0) {
@@ -941,7 +1147,7 @@ static void runFifo(struct NDS* nds) {
 		}
 		g->params[g->paramCount++] = param;
 		if (g->paramCount >= need) {
-			execute(nds, g->cmd, g->params);
+			issue(nds, g->cmd, g->params);
 			g->paramCount = 0;
 		}
 	}
@@ -1000,7 +1206,7 @@ static void push(struct NDS* nds, uint8_t cmd, uint32_t param) {
 	if (!g->fifoCount && !g->swapPending) {
 		int const need = paramCount(cmd);
 		if (need == 0) {
-			execute(nds, cmd, g->params);
+			issue(nds, cmd, g->params);
 			return;
 		}
 		if (g->paramCount == 0) {
@@ -1008,7 +1214,7 @@ static void push(struct NDS* nds, uint8_t cmd, uint32_t param) {
 		}
 		g->params[g->paramCount++] = param;
 		if (g->paramCount >= need) {
-			execute(nds, g->cmd, g->params);
+			issue(nds, g->cmd, g->params);
 			g->paramCount = 0;
 		}
 		return;
@@ -1068,6 +1274,7 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	}
 	if (a == 0x600 || a == 0x602) {
+		gpu3dSyncGeometry(nds);
 		// Bits 30-31 are writable; writing bit 15 clears the error and the projection stack.
 		uint32_t word = size == 4 ? value : (a == 0x602 ? value << 16 : value);
 		uint32_t mask = size == 4 ? 0xFFFFFFFF : (a == 0x602 ? 0xFFFF0000 : 0xFFFF);
@@ -1075,9 +1282,11 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 			g->gxstat = (g->gxstat & 0x3FFFFFFF) | (word & 0xC0000000u);
 		}
 		if ((mask & 0x8000) && (word & 0x8000)) {
-			g->gxstat &= ~0x8000u;
+			g->stackError = false;
 			g->projSp = 0;
 			g->texSp = 0;
+			g->shadowError = false;
+			g->shadowProjSp = 0;
 		}
 		gpu3dCheckIrq(nds);
 		return;
@@ -1120,10 +1329,15 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint32_t const a = address & 0xFFE;
+	bool const status = a == 0x600 || a == 0x602;
+	if ((!status || g->boxPending) && a != 0x320) {
+		gpu3dSyncGeometry(nds);
+		g->boxPending = false;
+	}
 	uint32_t v = 0;
-	if (a == 0x600 || a == 0x602) {
+	if (status) {
 		unsigned const level = fifoLevel(g);
-		v = (g->gxstat & 0xC0008003u) | (uint32_t) (g->posSp & 31) << 8 | (uint32_t) (g->projSp & 1) << 13 | (level > 256 ? 256u : level) << 16;
+		v = (g->gxstat & 0xC0000001u) | (g->shadowError ? 0x8000u : 0) | (g->boxInside ? 2u : 0) | (uint32_t) (g->shadowPosSp & 31) << 8 | (uint32_t) (g->shadowProjSp & 1) << 13 | (level > 256 ? 256u : level) << 16;
 		if (level < 128) {
 			v |= 1u << 25;
 		}
@@ -1160,12 +1374,11 @@ void gpu3dVBlank(struct NDS* nds) {
 	if (!g->swapPending) {
 		return;
 	}
-	g->geometry ^= 1;
-	g->polyCount[g->geometry] = 0;
-	g->vertexCount[g->geometry] = 0;
-	// SWAP_BUFFERS' bits apply to the polygons sent after it.
-	g->manualSort[g->geometry] = g->swapParam & 1;
-	g->wBuffer[g->geometry] = g->swapParam & 2;
+	if (g->geo->enabled) {
+		geoPut(nds, GEO_SWAP | g->swapParam << 16, NULL, 0);
+	} else {
+		swapBuffers(g, g->swapParam);
+	}
 	g->swapPending = false;
 	runFifo(nds);
 	gpu3dCheckIrq(nds);
@@ -1934,6 +2147,7 @@ void gpu3dSync(struct NDS* nds) {
 void gpu3dRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	gpu3dSync(nds);
+	gpu3dSyncGeometry(nds);
 	video2dSync(nds);
 	readDebug3d();
 	if (!(nds->powcnt1 & 4)) {
