@@ -346,6 +346,13 @@ void ndsReset(struct NDS*);
 void ndsRunFrame(struct NDS*);
 void ndsSetKeys(struct NDS*, uint16_t keys, uint16_t extKeys);
 void ndsSetTouch(struct NDS*, bool touching, int x, int y);
+// Saves, as the frontend's files hold them. NDS_SAVE_GAME is the card's backup chip, a NAND card's
+// read/write region or a DSi title's public.sav; NDS_SAVE_PRIVATE is a DSi title's private.sav.
+// ndsSetSave goes after ndsLoadGame and before ndsReset, and refuses a save of a size the game
+// can't have. ndsGetSave returns a copy to free, or NULL while the game has nothing to save.
+enum { NDS_SAVE_GAME, NDS_SAVE_PRIVATE };
+bool ndsSetSave(struct NDS*, int which, const uint8_t* data, size_t size);
+uint8_t* ndsGetSave(struct NDS*, int which, size_t* size);
 
 // Inside the emulator.
 void ndsSchedule(struct NDS*, enum Event, int64_t when);

@@ -226,6 +226,8 @@ void cartUnload(struct NDS* nds) {
 		free(nds->cart->rom);
 		free(nds->cart->save);
 		free(nds->cart->nand);
+		free(nds->cart->dsiSave[0]);
+		free(nds->cart->dsiSave[1]);
 		free(nds->cart);
 		nds->cart = NULL;
 	}
@@ -522,6 +524,31 @@ static void saveSetType(struct Cart* cart, enum SaveType type) {
 	}
 }
 
+// FLASH is emulated at 512K until a game writes past that (1M and 8M chips exist), as save files
+// of unknown chips are sized by what the game uses.
+static void saveGrow(struct Cart* cart, uint32_t address) {
+	if (cart->saveType != SAVE_FLASH || cart->saveFixed || address < cart->saveSize || address >= (8u << 20)) {
+		return;
+	}
+	uint32_t size = cart->saveSize;
+	while (size <= address) {
+		size <<= 1;
+	}
+	uint8_t* bigger = realloc(cart->save, size);
+	if (!bigger) {
+		return;
+	}
+	memset(bigger + cart->saveSize, 0xFF, size - cart->saveSize);
+	cart->save = bigger;
+	cart->saveSize = size;
+}
+
+static void saveUse(struct Cart* cart, uint32_t end) {
+	if (end > cart->saveUsed) {
+		cart->saveUsed = end;
+	}
+}
+
 static int addressBytes(enum SaveType type) {
 	return type == SAVE_EEPROM_TINY ? 1 : type == SAVE_EEPROM ? 2 : 3;
 }
@@ -554,12 +581,18 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 		}
 		return 0xFF;
 	case 0x9F:
-		if (cart->saveType != SAVE_FLASH) {
+		// The 128K EEPROM has FLASH's 24-bit addresses but no ID.
+		if (cart->saveType != SAVE_FLASH || cart->saveSize < (256u << 10)) {
 			return 0xFF;
 		}
+		cart->saveAskedId = true;
 		{
-			// An ST serial FLASH of the size emulated.
-			uint8_t const id[3] = { 0x20, 0x40, (uint8_t) (cart->saveSize >= (1u << 20) ? 0x14 : cart->saveSize >= (512u << 10) ? 0x13 : 0x12) };
+			// An ST serial FLASH: 20h, 40h, then the size as a power of two (12h for 256K).
+			uint8_t sizeBits = 0;
+			while ((1u << sizeBits) < cart->saveSize) {
+				++sizeBits;
+			}
+			uint8_t const id[3] = { 0x20, 0x40, sizeBits };
 			return step <= 3 ? id[step - 1] : 0xFF;
 		}
 	case 0x03:
@@ -573,8 +606,10 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 			cart->saveAddress = cart->saveAddress << 8 | value;
 			if (step == 3 && (cart->saveStatus & 2)) {
 				uint32_t length = command == 0xD8 ? 0x10000 : 0x100;
+				saveGrow(cart, cart->saveAddress);
 				uint32_t base = cart->saveAddress & (cart->saveSize - 1) & ~(length - 1);
 				memset(cart->save + base, 0xFF, length);
+				saveUse(cart, base + length);
 				cart->saveDirty = true;
 			}
 		}
@@ -593,9 +628,13 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 	if (command == 0x0B && cart->saveType == SAVE_FLASH && step == width + 1) {
 		return 0xFF;
 	}
+	if ((command == 0x02 || command == 0x0A) && (cart->saveStatus & 2)) {
+		saveGrow(cart, cart->saveAddress);
+	}
 	uint32_t const at = cart->saveAddress & (cart->saveSize - 1);
 	if (command == 0x03 || command == 0x0B) {
 		cart->saveAddress++;
+		saveUse(cart, at + 1);
 		return cart->save[at];
 	}
 	if (cart->saveStatus & 2) {
@@ -605,6 +644,7 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 		uint32_t base = cart->saveAddress & ~(page - 1) & (cart->saveSize - 1);
 		uint32_t offset = (cart->saveAddress - (cart->saveAddress & ~(page - 1)));
 		cart->save[base + (offset & (page - 1))] = value;
+		saveUse(cart, base + (offset & (page - 1)) + 1);
 		cart->saveAddress = (cart->saveAddress & ~(page - 1)) | ((offset + 1) & (page - 1));
 		cart->saveDirty = true;
 	}
@@ -791,4 +831,63 @@ void cartWrite(struct NDS* nds, uint32_t address, uint32_t value, int size, uint
 			break;
 		}
 	}
+}
+
+bool cartSetSave(struct Cart* cart, const uint8_t* data, uint32_t size) {
+	if (cart->isNand) {
+		if (size != cart->nandSize) {
+			return false;
+		}
+		memcpy(cart->nand, data, size);
+		cart->saveFixed = true;
+		return true;
+	}
+	// The chips of "DS Cartridge Backup": 0.5K EEPROM, 8K-64K EEPROM or FRAM (16-bit addresses),
+	// the 128K EEPROM and FLASH up to 8M (24-bit addresses).
+	enum SaveType type;
+	if (size == 512) {
+		type = SAVE_EEPROM_TINY;
+	} else if (size >= (8u << 10) && size <= (64u << 10)) {
+		type = SAVE_EEPROM;
+	} else if (size >= (128u << 10) && size <= (8u << 20)) {
+		type = SAVE_FLASH;
+	} else {
+		return false;
+	}
+	if (size & (size - 1)) {
+		return false;
+	}
+	uint8_t* save = malloc(size);
+	if (!save) {
+		return false;
+	}
+	memcpy(save, data, size);
+	free(cart->save);
+	cart->save = save;
+	cart->saveType = type;
+	cart->saveSize = size;
+	cart->saveUsed = size;
+	cart->saveFixed = true;
+	return true;
+}
+
+const uint8_t* cartGetSave(const struct Cart* cart, uint32_t* size) {
+	if (cart->isNand) {
+		*size = cart->nandSize;
+		return cart->saveFixed || cart->saveDirty ? cart->nand : NULL;
+	}
+	if (!cart->save || (!cart->saveFixed && !cart->saveDirty)) {
+		return NULL;
+	}
+	if (cart->saveFixed) {
+		*size = cart->saveSize;
+		return cart->save;
+	}
+	// The smallest chip of the type that holds what the game used.
+	uint32_t n = cart->saveType == SAVE_EEPROM_TINY ? 512 : cart->saveType == SAVE_EEPROM ? 8u << 10 : cart->saveAskedId ? 256u << 10 : 128u << 10;
+	while (n < cart->saveUsed && n < cart->saveSize) {
+		n <<= 1;
+	}
+	*size = n;
+	return cart->save;
 }

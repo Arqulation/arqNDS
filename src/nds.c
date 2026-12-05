@@ -74,6 +74,51 @@ bool ndsLoadGame(struct NDS* nds, const uint8_t* rom, size_t size) {
 	return size <= 0x80000000u && cartLoad(nds, rom, (uint32_t) size);
 }
 
+static bool dsiTitle(const struct NDS* nds) {
+	return nds->cart && nds->cart->rom[0x12] == 3;
+}
+
+bool ndsSetSave(struct NDS* nds, int which, const uint8_t* data, size_t size) {
+	struct Cart* cart = nds->cart;
+	if (!cart || size > 0x10000000u || (which != NDS_SAVE_GAME && which != NDS_SAVE_PRIVATE)) {
+		return false;
+	}
+	if (dsiTitle(nds)) {
+		const uint8_t* h = cart->rom + 0x238 + which * 4;
+		if (!size || size != (uint32_t) (h[0] | h[1] << 8 | h[2] << 16 | (uint32_t) h[3] << 24)) {
+			return false;
+		}
+		uint8_t* copy = malloc(size);
+		if (!copy) {
+			return false;
+		}
+		memcpy(copy, data, size);
+		free(cart->dsiSave[which]);
+		cart->dsiSave[which] = copy;
+		return true;
+	}
+	return which == NDS_SAVE_GAME && cartSetSave(cart, data, (uint32_t) size);
+}
+
+uint8_t* ndsGetSave(struct NDS* nds, int which, size_t* size) {
+	if (!nds->cart || (which != NDS_SAVE_GAME && which != NDS_SAVE_PRIVATE)) {
+		return NULL;
+	}
+	uint32_t n = 0;
+	if (dsiTitle(nds)) {
+		uint8_t* data = nds->dsiMode ? dsiTitleSave(nds, which, &n) : NULL;
+		*size = n;
+		return data;
+	}
+	const uint8_t* save = which == NDS_SAVE_GAME ? cartGetSave(nds->cart, &n) : NULL;
+	uint8_t* copy = save ? malloc(n) : NULL;
+	if (copy) {
+		memcpy(copy, save, n);
+	}
+	*size = n;
+	return copy;
+}
+
 void ndsSchedule(struct NDS* nds, enum Event event, int64_t when) {
 	nds->events[event] = when;
 	if (when < nds->nextEvent) {

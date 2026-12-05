@@ -49,6 +49,11 @@ struct Cart {
 	uint8_t* save;
 	uint32_t saveSize;
 	bool saveDirty;
+	// For the size of the save file: the end of the highest address used, whether the game asked
+	// for the FLASH ID, and whether the size came from a loaded save file.
+	uint32_t saveUsed;
+	bool saveAskedId;
+	bool saveFixed;
 	bool selected;
 	uint8_t saveCommand;
 	uint8_t saveStatus;
@@ -77,6 +82,9 @@ struct Cart {
 	bool infrared;
 	int irMode;
 	int irStep;
+	// A DSi title's public.sav and private.sav from save files (of the header's sizes), put on the
+	// eMMC at the next boot.
+	uint8_t* dsiSave[2];
 };
 
 bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);
@@ -85,6 +93,10 @@ void cartUnload(struct NDS*);
 void cartDirectBoot(struct NDS*);
 // Decrypts a secure area (the 2K at ROM 4000h) with KEY1; false when "encryObj" doesn't come out.
 bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area);
+// The backup chip's contents, or a NAND card's read/write region. A save file's size picks the
+// chip; cartGetSave gives NULL while there is nothing to save.
+bool cartSetSave(struct Cart*, const uint8_t* data, uint32_t size);
+const uint8_t* cartGetSave(const struct Cart*, uint32_t* size);
 
 // The slot's registers, for whichever CPU EXMEMCNT gives it to.
 uint32_t cartRead(struct NDS*, uint32_t address, int size);

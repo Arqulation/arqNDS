@@ -372,6 +372,18 @@ static uint16_t ensureDir(struct Fat* f, uint16_t parent, const char name[11]) {
 	return dirAdd(f, parent, entry) ? c : 0;
 }
 
+static uint16_t findDir(struct Fat* f, uint16_t parent, const char name[11]) {
+	uint32_t length;
+	uint8_t* buffer = dirLoad(f, parent, &length);
+	if (!buffer) {
+		return 0;
+	}
+	int const at = dirFind(buffer, length, name);
+	uint16_t const c = at >= 0 && (buffer[at + 11] & 0x10) ? read16(buffer + at + 26) : 0;
+	free(buffer);
+	return c;
+}
+
 static bool findFile(struct Fat* f, uint16_t dir, const char name[11], uint16_t* cluster, uint32_t* size) {
 	uint32_t length;
 	uint8_t* buffer = dirLoad(f, dir, &length);
@@ -518,20 +530,27 @@ static void formatSave(uint8_t* image, uint32_t size, uint8_t drive) {
 	}
 }
 
+// The title's folder from its ID at header 230h, made when missing if create is set.
+static uint16_t titleDir(struct Fat* f, const uint8_t* h, bool create) {
+	uint16_t (*const step)(struct Fat*, uint16_t, const char[11]) = create ? ensureDir : findDir;
+	char name[11], hex[9];
+	name83(name, "TITLE", "");
+	uint16_t const titles = step(f, 0, name);
+	snprintf(hex, sizeof(hex), "%08X", read32(h + 0x234));
+	name83(name, hex, "");
+	uint16_t const high = titles ? step(f, titles, name) : 0;
+	snprintf(hex, sizeof(hex), "%08X", read32(h + 0x230));
+	name83(name, hex, "");
+	return high ? step(f, high, name) : 0;
+}
+
 // The title on the eMMC: TITLE\000300tt\4ggggggg\CONTENT\<app> and DATA\PUBLIC.SAV, PRIVATE.SAV
 // ("DSi SD/MMC DSiware Files on Internal eMMC Storage"). An installed title keeps its saves; the
 // .app becomes the one being run.
-static bool installTitle(struct Fat* f, const uint8_t* rom, uint32_t romSize, char appName[13]) {
-	const uint8_t* h = rom;
-	char name[11], hex[9];
-	name83(name, "TITLE", "");
-	uint16_t const titles = ensureDir(f, 0, name);
-	snprintf(hex, sizeof(hex), "%08X", read32(h + 0x234));
-	name83(name, hex, "");
-	uint16_t const high = titles ? ensureDir(f, titles, name) : 0;
-	snprintf(hex, sizeof(hex), "%08X", read32(h + 0x230));
-	name83(name, hex, "");
-	uint16_t const title = high ? ensureDir(f, high, name) : 0;
+static bool installTitle(struct Fat* f, struct Cart* cart, char appName[13]) {
+	const uint8_t* h = cart->rom;
+	char name[11];
+	uint16_t const title = titleDir(f, h, true);
 	name83(name, "CONTENT", "");
 	uint16_t const content = title ? ensureDir(f, title, name) : 0;
 	name83(name, "DATA", "");
@@ -553,7 +572,7 @@ static bool installTitle(struct Fat* f, const uint8_t* rom, uint32_t romSize, ch
 		}
 		free(listing);
 	}
-	if (!putFile(f, content, app, rom, romSize)) {
+	if (!putFile(f, content, app, cart->rom, cart->size)) {
 		return false;
 	}
 	for (int i = 0; i < 8; ++i) {
@@ -567,6 +586,16 @@ static bool installTitle(struct Fat* f, const uint8_t* rom, uint32_t romSize, ch
 			continue;
 		}
 		name83(name, saves[i], "SAV");
+		// A save file given for the title replaces the one on the eMMC, once.
+		if (cart->dsiSave[i]) {
+			bool const ok = putFile(f, data, name, cart->dsiSave[i], size);
+			free(cart->dsiSave[i]);
+			cart->dsiSave[i] = NULL;
+			if (!ok) {
+				return false;
+			}
+			continue;
+		}
 		uint16_t c;
 		uint32_t have;
 		if (findFile(f, data, name, &c, &have) && have == size) {
@@ -771,7 +800,7 @@ void dsiDirectBoot(struct NDS* nds) {
 	char appName[13] = "00000000.app";
 	struct Fat fat;
 	bool const haveFat = fatOpen(&fat, dsi, now);
-	if (haveFat && !installTitle(&fat, cart->rom, cart->size, appName)) {
+	if (haveFat && !installTitle(&fat, cart, appName)) {
 		fprintf(stderr, "arqNDS: the title couldn't be installed on the eMMC\n");
 	}
 
@@ -920,4 +949,19 @@ void dsiDirectBoot(struct NDS* nds) {
 
 	nds->io9.exmem = 0x6000;
 	nds->io7.exmem = 0x6000;
+}
+
+uint8_t* dsiTitleSave(struct NDS* nds, int which, uint32_t* size) {
+	struct Fat f;
+	if (!fatOpen(&f, nds->dsi, nds->rtcBase)) {
+		return NULL;
+	}
+	char name[11];
+	uint16_t const title = titleDir(&f, nds->cart->rom, false);
+	name83(name, "DATA", "");
+	uint16_t const data = title ? findDir(&f, title, name) : 0;
+	name83(name, which ? "PRIVATE" : "PUBLIC", "SAV");
+	uint8_t* save = data ? readFile(&f, data, name, size) : NULL;
+	free(f.table);
+	return save;
 }

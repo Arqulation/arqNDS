@@ -193,6 +193,8 @@ void dsiReset(struct NDS*);
 void dsiRemapWram(struct Dsi*);
 // Starts a DSi title as the launcher would (direct boot), in place of cartDirectBoot.
 void dsiDirectBoot(struct NDS*);
+// A DSi title's public.sav (0) or private.sav (1) on the eMMC, as a copy to free.
+uint8_t* dsiTitleSave(struct NDS*, int which, uint32_t* size);
 
 // The new memory and I/O.
 uint8_t* dsiWram9(struct NDS*, uint32_t address);

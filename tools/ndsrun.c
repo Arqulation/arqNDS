@@ -17,6 +17,8 @@
 //   --keys "F:KEYS:N,..."  hold KEYS (letters a b s S r l u d R L x y) from frame F for N frames
 //   --touch "F:X:Y:N,..."  touch X,Y from frame F for N frames
 //   --status               where both CPUs are at the end
+//   --save FILE            the save: loaded when the file is there, written at the end
+//   --save-private FILE    a DSi title's private.sav, the same way
 //   --save-nand FILE       the DSi eMMC image as the run left it (without no$gba's footer)
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
@@ -112,6 +114,7 @@ int main(int argc, char** argv) {
 	const char* touch = NULL;
 	bool hash = false, status = false;
 	const char* nandOut = NULL;
+	const char* savePaths[2] = { NULL, NULL };
 	uint32_t dumpAddress = 0, dumpLength = 0;
 	const char* dumpPath = NULL;
 	FILE* wav = NULL;
@@ -136,6 +139,10 @@ int main(int argc, char** argv) {
 				uint8_t header[44] = { 0 };
 				fwrite(header, 1, 44, wav);
 			}
+		} else if (!strcmp(argv[i], "--save") && i + 1 < argc) {
+			savePaths[NDS_SAVE_GAME] = argv[++i];
+		} else if (!strcmp(argv[i], "--save-private") && i + 1 < argc) {
+			savePaths[NDS_SAVE_PRIVATE] = argv[++i];
 		} else if (!strcmp(argv[i], "--save-nand") && i + 1 < argc) {
 			nandOut = argv[++i];
 		} else if (!strcmp(argv[i], "--status")) {
@@ -170,6 +177,15 @@ int main(int argc, char** argv) {
 	extern uint32_t ndsWatch;
 	if (getenv("NDS_WATCH")) {
 		ndsWatch = (uint32_t) strtoul(getenv("NDS_WATCH"), NULL, 16);
+	}
+	for (int which = 0; which < 2; ++which) {
+		size_t size;
+		uint8_t* save = savePaths[which] ? readFile(savePaths[which], &size) : NULL;
+		if (save && !ndsSetSave(nds, which, save, size)) {
+			fprintf(stderr, "%s isn't a save this game can use, so it is left alone\n", savePaths[which]);
+			savePaths[which] = NULL;
+		}
+		free(save);
 	}
 	ndsReset(nds);
 	for (long f = 0; f < frames; ++f) {
@@ -225,6 +241,16 @@ int main(int argc, char** argv) {
 		if (every && prefix && (f + 1) % every == 0) {
 			writePpm(nds, prefix, (unsigned) (f + 1));
 		}
+	}
+	for (int which = 0; which < 2; ++which) {
+		size_t size;
+		uint8_t* save = savePaths[which] ? ndsGetSave(nds, which, &size) : NULL;
+		FILE* f = save ? fopen(savePaths[which], "wb") : NULL;
+		if (f) {
+			fwrite(save, 1, size, f);
+			fclose(f);
+		}
+		free(save);
 	}
 	if (nandOut && nds->dsi && nds->dsi->nand) {
 		FILE* f = fopen(nandOut, "wb");
