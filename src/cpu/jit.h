@@ -57,6 +57,10 @@ void jitFlush(struct NDS*);
 // After a write to CP15 or WRAMCNT: flushes when the TCMs or shared WRAM moved.
 void jitMemoryChanged(struct NDS*);
 void jitRun(struct NDS*, int cpu, int64_t until);
+// Whether the CPU running in Fast mode has to leave compiled code for the run loop: it halted, or an
+// interrupt it takes is pending. Checked after the instructions compiled code hands to the
+// interpreter, and with the time after I/O writes; these set jitExit then.
+bool jitMustStop(struct NDS*, int core);
 // A write landed in a page blocks were compiled from (offset within the page).
 void jitInvalidate(struct NDS*, int page, uint32_t offset);
 

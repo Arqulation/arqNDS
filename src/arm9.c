@@ -735,7 +735,7 @@ static void fastWrite(struct NDS* nds, uint32_t address, uint32_t value, int siz
 	(void) seq;
 	nds->arm9.time += fastCost(nds, address);
 	ndsWrite9(nds, address, value, size);
-	if ((address >> 24) == 0x04) {
+	if ((address >> 24) == 0x04 && (nds->arm9.time >= nds->jitUntil || jitMustStop(nds, 0))) {
 		nds->jitExit = true;
 	}
 }
@@ -771,6 +771,13 @@ static uint32_t fastFetch(struct NDS* nds, uint32_t address, bool thumb) {
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "arm-step.inc"
 #pragma GCC diagnostic pop
+
+static void jitExecute(struct NDS* nds, const struct Inst* in) {
+	arm9f_stepExecute(nds, in);
+	if (jitMustStop(nds, 0)) {
+		nds->jitExit = true;
+	}
+}
 
 static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signExtend) {
 	uint32_t value = fastRead(nds, address, size, false);
@@ -832,7 +839,7 @@ void arm9JitCpu(struct JitCpu* j) {
 	j->cpu = jitCpu;
 	j->decodeArm = arm9_decodeArm;
 	j->decodeThumb = arm9_decodeThumb;
-	j->execute = arm9f_stepExecute;
+	j->execute = jitExecute;
 	j->takeIrq = arm9f_stepTakeIrq;
 	j->irqLine = ndsIrqLine9;
 	j->endsBlock = arm9_instEndsBlock;

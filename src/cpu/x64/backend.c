@@ -680,11 +680,11 @@ static void emitInterpret(struct Compiler* c, const struct Inst* in) {
 	xMovI64(e, RSI, (uint64_t) (uintptr_t) in);
 	callAbs(e, (const void*) c->jc->ops.execute);
 	xCall(e, c->jc->reload);
+	xAluI(e, X_CMP, 1, ndsField(offsetof(struct NDS, jitExit)), 0);
+	xJcc(e, CC_NE, c->jc->exitIo);
 	xAluI(e, X_CMP, 4, regSlot(c->core, 15), (int32_t) pc);
 	// A jump that may have restored the CPSR goes back to the run loop, which looks at IRQs.
 	xJcc(e, CC_NE, restoresCpsr(in) ? c->jc->exit : c->jc->dispatchCpu);
-	xAluI(e, X_CMP, 1, ndsField(offsetof(struct NDS, jitExit)), 0);
-	xJcc(e, CC_NE, c->jc->exitIo);
 	if (skip) {
 		patchHere(e, skip);
 	}
@@ -1258,14 +1258,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 	if (!ended) {
 		const struct Inst* last = &insts[count - 1].in;
 		uint32_t const next = last->address + (last->thumb ? 2 : 4);
-		// Blocks cut short by their length or the page go on; the others end in an instruction
-		// that may have halted the CPU or let an IRQ in, so they go back to the run loop.
-		if (!c->jc->ops.endsBlock(last)) {
-			goOn(c, next, last->thumb);
-		} else {
-			flush(c);
-			addStub(c, xJmp(e, NULL), next + (last->thumb ? 2 : 4), c->jc->exit);
-		}
+		// An instruction that halted the CPU or let an IRQ in has left already (jitMustStop).
+		goOn(c, next, last->thumb);
 	}
 	// Cold code: the stubs, one for each r15 and routine.
 	for (int i = 0; i < c->stubCount; ++i) {

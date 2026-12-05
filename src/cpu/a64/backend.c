@@ -683,13 +683,13 @@ static void emitInterpret(struct Compiler* c, const struct Inst* in) {
 	aMovImm64(e, 16, (uint64_t) (uintptr_t) c->jc->ops.execute);
 	aBlr(e, 16);
 	aBl(e, c->jc->reload);
+	aLdrb(e, 16, NDS_REG, JIT_EXIT);
+	addStub(c, aCbnz(e, 16, NULL), NO_R15, c->jc->exitIo);
 	aLdr(e, 16, NDS_REG, regOffset(c->core, 15));
 	aMovImm(e, 17, pc);
 	aDp(e, A_SUBS, ZR, 16, 17, S_LSL, 0);
 	// A jump that may have restored the CPSR goes back to the run loop, which looks at IRQs.
 	addStub(c, aBcond(e, C_NE, NULL), NO_R15, restoresCpsr(in) ? c->jc->exit : c->jc->dispatchCpu);
-	aLdrb(e, 16, NDS_REG, JIT_EXIT);
-	addStub(c, aCbnz(e, 16, NULL), NO_R15, c->jc->exitIo);
 	if (skip) {
 		patchHere(e, skip);
 	}
@@ -1224,14 +1224,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 	if (!ended) {
 		const struct Inst* last = &insts[count - 1].in;
 		uint32_t const next = last->address + (last->thumb ? 2 : 4);
-		// Blocks cut short by their length or the page go on; the others end in an instruction
-		// that may have halted the CPU or let an IRQ in, so they go back to the run loop.
-		if (!c->jc->ops.endsBlock(last)) {
-			goOn(c, next, last->thumb);
-		} else {
-			flush(c);
-			addStub(c, aB(e, NULL), next + (last->thumb ? 2 : 4), c->jc->exit);
-		}
+		// An instruction that halted the CPU or let an IRQ in has left already (jitMustStop).
+		goOn(c, next, last->thumb);
 	}
 	// Cold code: the stubs, one for each r15 and routine.
 	for (int i = 0; i < c->stubCount; ++i) {

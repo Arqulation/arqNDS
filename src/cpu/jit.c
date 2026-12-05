@@ -279,6 +279,7 @@ void jitMemoryChanged(struct NDS* nds) {
 	currentMap(nds, map);
 	if (memcmp(map, nds->jit->map, sizeof(map))) {
 		jitFlush(nds);
+		nds->jitExit = true;
 	}
 }
 
@@ -615,6 +616,11 @@ static bool irqLine(const struct NDS* nds, int core) {
 		return (nds->io9.ime & 1) && (nds->io9.ie & nds->io9.irqFlags);
 	}
 	return (nds->io7.ime & 1) && ((nds->io7.ie & nds->io7.irqFlags) || (nds->ie2 & nds->irqFlags2));
+}
+
+bool jitMustStop(struct NDS* nds, int core) {
+	const struct ArmCpu* cpu = core ? &nds->arm7 : &nds->arm9;
+	return cpu->halted || (!(cpu->cpsr & PSR_I) && irqLine(nds, core));
 }
 
 void jitRun(struct NDS* nds, int which, int64_t until) {
