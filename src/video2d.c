@@ -102,6 +102,36 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 	int const mv = mosaic ? ((e->mosaic >> 4) & 0xF) + 1 : 1;
 	int const ly = line - line % mv;
 	unsigned const y = (unsigned) (e->bgvofs[bg] + ly) & (height - 1);
+	if (mh == 1) {
+		// A tile at a time: its map entry and its row of pixels are read once.
+		for (int px = 0; px < 256;) {
+			unsigned const x = (unsigned) (e->bghofs[bg] + px) & (width - 1);
+			unsigned const block = (x >> 8) + (y >> 8) * (width >> 8);
+			uint16_t const entry = bgVram16(nds, b, screenBase + block * 0x800 + ((y & 255) >> 3) * 64 + ((x & 255) >> 3) * 2);
+			unsigned const ty = (entry & 0x800) ? 7 - (y & 7) : y & 7;
+			unsigned const tile = entry & 0x3FF;
+			const uint8_t* row = bgVram(nds, b, color256 ? charBase + tile * 64 + ty * 8 : charBase + tile * 32 + ty * 4);
+			unsigned const flip = (entry & 0x400) ? 7 : 0;
+			uint32_t const paletteBase = (entry >> 12) * 16;
+			int const n = 8 - (int) (x & 7) < 256 - px ? 8 - (int) (x & 7) : 256 - px;
+			for (int i = 0; i < n; ++i) {
+				unsigned const tx = ((x & 7) + (unsigned) i) ^ flip;
+				unsigned index = 0;
+				if (row) {
+					index = color256 ? row[tx] : (row[tx / 2] >> ((tx & 1) * 4)) & 0xF;
+				}
+				if (!index) {
+					out[px + i] = 0;
+				} else if (color256) {
+					out[px + i] = paletteColor(nds, b, index, entry >> 12, extended, slot);
+				} else {
+					out[px + i] = PX_OPAQUE | rgb6(standardColor(nds, b, false, paletteBase + index));
+				}
+			}
+			px += n;
+		}
+		return;
+	}
 	for (int px = 0; px < 256; ++px) {
 		int sx = px - px % mh;
 		unsigned x = (unsigned) (e->bghofs[bg] + sx) & (width - 1);
@@ -408,54 +438,6 @@ void video2dWindowLine(struct NDS* nds, int line) {
 	}
 }
 
-static uint8_t windowMask(const struct Engine2D* e, bool b, int x, const struct Line* l) {
-	uint32_t const dispcnt = e->dispcnt;
-	if (!(dispcnt & 0xE000)) {
-		return 0x3F;
-	}
-	for (int w = 0; w < 2; ++w) {
-		if (!(dispcnt & (0x2000u << w)) || !winVertical[b][w]) {
-			continue;
-		}
-		int x1 = e->winh[w] >> 8, x2 = e->winh[w] & 0xFF;
-		// X2=0 means 256; X1=X2=0 shows no window.
-		if (x1 == 0 && x2 == 0) {
-			continue;
-		}
-		if (x2 == 0) {
-			x2 = 256;
-		}
-		bool inside = x1 <= x2 ? (x >= x1 && x < x2) : (x >= x1 || x < x2);
-		if (inside) {
-			return (uint8_t) ((e->winin >> (8 * w)) & 0x3F);
-		}
-	}
-	if ((dispcnt & 0x8000) && l->objWindow[x]) {
-		return (uint8_t) ((e->winout >> 8) & 0x3F);
-	}
-	return (uint8_t) (e->winout & 0x3F);
-}
-
-static uint32_t blend(uint32_t a, uint32_t b, int eva, int evb) {
-	uint32_t out = 0;
-	for (int s = 0; s < 18; s += 6) {
-		int ca = (int) ((a >> s) & 63), cb = (int) ((b >> s) & 63);
-		int c = (ca * eva + cb * evb) / 16;
-		out |= (uint32_t) (c > 63 ? 63 : c) << s;
-	}
-	return out;
-}
-
-static uint32_t brighten(uint32_t a, int evy, bool up) {
-	uint32_t out = 0;
-	for (int s = 0; s < 18; s += 6) {
-		int c = (int) ((a >> s) & 63);
-		c = up ? c + (63 - c) * evy / 16 : c - c * evy / 16;
-		out |= (uint32_t) c << s;
-	}
-	return out;
-}
-
 static void layers(struct NDS* nds, bool b, struct Engine2D* e, int line, struct Line* l) {
 	uint32_t const dispcnt = e->dispcnt;
 	int const mode = dispcnt & 7;
@@ -500,6 +482,91 @@ static void layers(struct NDS* nds, bool b, struct Engine2D* e, int line, struct
 	objects(nds, b, e, line, l);
 }
 
+// Four pixels at a time: GCC's vector types, which become NEON on ARM and SSE2 on x86-64. All of it
+// is integer arithmetic, so every host gets the same pixels.
+typedef uint32_t u32x4 __attribute__((vector_size(16)));
+
+static inline u32x4 pick(u32x4 mask, u32x4 a, u32x4 b) {
+	return (a & mask) | (b & ~mask);
+}
+
+// Comparisons give all-ones lanes where they hold.
+static inline u32x4 nonzero(u32x4 v) {
+	return (u32x4) (v != 0);
+}
+
+static inline u32x4 equal(u32x4 v, uint32_t n) {
+	return (u32x4) (v == n);
+}
+
+static inline u32x4 load4(const uint32_t* p) {
+	u32x4 v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline u32x4 widen4(const uint8_t* p) {
+	return (u32x4) { p[0], p[1], p[2], p[3] };
+}
+
+static inline u32x4 blend4(u32x4 a, u32x4 b, u32x4 fa, u32x4 fb) {
+	u32x4 out = { 0, 0, 0, 0 };
+	for (int s = 0; s < 18; s += 6) {
+		u32x4 c = (((a >> s) & 63) * fa + ((b >> s) & 63) * fb) >> 4;
+		out |= pick((u32x4) (c > 63), (u32x4) { 63, 63, 63, 63 }, c) << s;
+	}
+	return out;
+}
+
+static inline u32x4 brighten4(u32x4 a, uint32_t evy, bool up) {
+	u32x4 out = { 0, 0, 0, 0 };
+	for (int s = 0; s < 18; s += 6) {
+		u32x4 c = (a >> s) & 63;
+		c = up ? c + (((63 - c) * evy) >> 4) : c - ((c * evy) >> 4);
+		out |= c << s;
+	}
+	return out;
+}
+
+// Which layers each pixel shows (WININ/WINOUT bits): window 0 over window 1 over the OBJ window
+// over the outside.
+static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, uint8_t* win) {
+	uint32_t const dispcnt = e->dispcnt;
+	if (!(dispcnt & 0xE000)) {
+		memset(win, 0x3F, 256);
+		return;
+	}
+	memset(win, e->winout & 0x3F, 256);
+	if (dispcnt & 0x8000) {
+		uint8_t const inObj = (uint8_t) ((e->winout >> 8) & 0x3F);
+		for (int x = 0; x < 256; ++x) {
+			if (l->objWindow[x]) {
+				win[x] = inObj;
+			}
+		}
+	}
+	for (int w = 1; w >= 0; --w) {
+		if (!(dispcnt & (0x2000u << w)) || !winVertical[b][w]) {
+			continue;
+		}
+		int x1 = e->winh[w] >> 8, x2 = e->winh[w] & 0xFF;
+		// X2=0 means 256; X1=X2=0 shows no window.
+		if (x1 == 0 && x2 == 0) {
+			continue;
+		}
+		if (x2 == 0) {
+			x2 = 256;
+		}
+		uint8_t const inside = (uint8_t) ((e->winin >> (8 * w)) & 0x3F);
+		if (x1 <= x2) {
+			memset(win + x1, inside, (size_t) (x2 - x1));
+		} else {
+			memset(win, inside, (size_t) x2);
+			memset(win + x1, inside, (size_t) (256 - x1));
+		}
+	}
+}
+
 // One engine's graphics line, before master brightness.
 static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out) {
 	struct Line* l = &lines[b];
@@ -508,95 +575,101 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 	uint32_t const backdrop = PX_OPAQUE | rgb6(standardColor(nds, b, false, 0));
 	uint16_t const bldcnt = e->bldcnt;
 	int const effect = (bldcnt >> 6) & 3;
-	int eva = e->bldalpha & 0x1F, evb = (e->bldalpha >> 8) & 0x1F, evy = e->bldy & 0x1F;
+	uint32_t eva = e->bldalpha & 0x1F, evb = (e->bldalpha >> 8) & 0x1F, evy = e->bldy & 0x1F;
 	eva = eva > 16 ? 16 : eva;
 	evb = evb > 16 ? 16 : evb;
 	evy = evy > 16 ? 16 : evy;
-	for (int x = 0; x < 256; ++x) {
-		uint8_t win = windowMask(e, b, x, l);
+	uint8_t win[256];
+	windowLine(e, b, l, win);
+	// Per priority, the BGs that show at it, lower BGs first.
+	int order[4][4], count[4] = { 0, 0, 0, 0 };
+	for (int bg = 0; bg < 4; ++bg) {
+		if (l->bgOn[bg]) {
+			int const p = e->bgcnt[bg] & 3;
+			order[p][count[p]++] = bg;
+		}
+	}
+	bool const objOn = dispcnt & 0x1000;
+	u32x4 const zero = { 0, 0, 0, 0 };
+	for (int x = 0; x < 256; x += 4) {
+		u32x4 const w = widen4(win + x);
 		// The top two layers: by priority, OBJ before BGs and lower BGs first at equal priority.
-		uint32_t top = backdrop, second = backdrop;
-		int topLayer = 5, secondLayer = 5;
-		int found = 0;
-		for (int p = 0; p < 4 && found < 2; ++p) {
-			if ((dispcnt & 0x1000) && (win & 0x10) && l->objPriority[x] == p && (l->obj[x] & PX_OPAQUE)) {
-				if (found == 0) {
-					top = l->obj[x];
-					topLayer = 4;
+		u32x4 top = zero + backdrop, second = top;
+		u32x4 topLayer = zero + 5, secondLayer = topLayer;
+		u32x4 found0 = zero, found1 = zero;
+		u32x4 const obj = load4(l->obj + x);
+		u32x4 const objPriority = widen4(l->objPriority + x);
+		u32x4 const objShown = objOn ? nonzero(w & 0x10) & nonzero(obj & (uint32_t) PX_OPAQUE) : zero;
+		for (uint32_t p = 0; p < 4; ++p) {
+			for (int i = -1; i < count[p]; ++i) {
+				u32x4 candidate, there;
+				uint32_t layer;
+				if (i < 0) {
+					candidate = obj;
+					there = objShown & equal(objPriority, p);
+					layer = 4;
 				} else {
-					second = l->obj[x];
-					secondLayer = 4;
+					int const bg = order[p][i];
+					candidate = load4(l->bg[bg] + x);
+					there = nonzero(w & (1u << bg)) & nonzero(candidate & (uint32_t) PX_OPAQUE);
+					layer = (uint32_t) bg;
 				}
-				++found;
-			}
-			for (int bg = 0; bg < 4 && found < 2; ++bg) {
-				if (!l->bgOn[bg] || !(win & (1u << bg)) || (e->bgcnt[bg] & 3) != p || !(l->bg[bg][x] & PX_OPAQUE)) {
-					continue;
-				}
-				if (found == 0) {
-					top = l->bg[bg][x];
-					topLayer = bg;
-				} else {
-					second = l->bg[bg][x];
-					secondLayer = bg;
-				}
-				++found;
+				u32x4 const asTop = there & ~found0;
+				u32x4 const asSecond = there & found0 & ~found1;
+				top = pick(asTop, candidate, top);
+				topLayer = pick(asTop, zero + layer, topLayer);
+				second = pick(asSecond, candidate, second);
+				secondLayer = pick(asSecond, zero + layer, secondLayer);
+				found1 |= asSecond;
+				found0 |= asTop;
 			}
 		}
-		uint32_t color = top & PX_RGB;
-		bool const effects = win & 0x20;
-		bool const secondTarget = bldcnt & (0x100u << secondLayer);
-		if (effects && topLayer == 4 && (top & (PX_SEMI | PX_BITMAP)) && secondTarget) {
-			// Semi-transparent and bitmap OBJs blend whatever the effect selected.
-			if (top & PX_BITMAP) {
-				int alpha = (int) ((top >> PX_ALPHA_SHIFT) & 0xF) + 1;
-				color = blend(top, second, alpha, 16 - alpha);
-			} else {
-				color = blend(top, second, eva, evb);
-			}
-		} else if (effects && (top & PX_3D) && secondTarget) {
-			// 3D over a 2nd target blends by its own alpha, EVA=A/2 and EVB=16-A/2 (GBATEK "DS 3D
-			// Final 2D Output", which gives this as probable).
-			int a = (int) ((top >> PX_ALPHA_SHIFT) & 0x1F);
-			color = blend(top, second, a / 2, 16 - a / 2);
-		} else if (effects && (bldcnt & (1u << topLayer))) {
-			switch (effect) {
-			case 1:
-				if (secondTarget) {
-					color = blend(top, second, eva, evb);
-				}
-				break;
-			case 2:
-				color = brighten(top, evy, true);
-				break;
-			case 3:
-				color = brighten(top, evy, false);
-				break;
-			}
+		u32x4 const effects = nonzero(w & 0x20);
+		u32x4 const secondTarget = nonzero(((zero + bldcnt) >> (secondLayer + 8)) & 1);
+		u32x4 const topTarget = nonzero(((zero + bldcnt) >> topLayer) & 1);
+		// Semi-transparent and bitmap OBJs blend whatever the effect selected.
+		u32x4 const objBlend = effects & equal(topLayer, 4) & nonzero(top & (uint32_t) (PX_SEMI | PX_BITMAP)) & secondTarget;
+		// 3D over a 2nd target blends by its own alpha, EVA=A/2 and EVB=16-A/2 (GBATEK "DS 3D Final
+		// 2D Output", which gives this as probable).
+		u32x4 const blend3d = effects & ~objBlend & nonzero(top & (uint32_t) PX_3D) & secondTarget;
+		u32x4 const special = effects & ~objBlend & ~blend3d & topTarget;
+		u32x4 const bitmap = objBlend & nonzero(top & (uint32_t) PX_BITMAP);
+		u32x4 fa = zero + eva, fb = zero + evb;
+		fa = pick(bitmap, ((top >> PX_ALPHA_SHIFT) & 0xF) + 1, fa);
+		fa = pick(blend3d, ((top >> PX_ALPHA_SHIFT) & 0x1F) >> 1, fa);
+		fb = pick(bitmap | blend3d, 16 - fa, fb);
+		u32x4 color = top & (uint32_t) PX_RGB;
+		u32x4 const blended = objBlend | blend3d | (effect == 1 ? special & secondTarget : zero);
+		color = pick(blended, blend4(top, second, fa, fb), color);
+		if (effect >= 2) {
+			color = pick(special, brighten4(top, evy, effect == 2), color);
 		}
-		out[x] = color;
+		memcpy(out + x, &color, sizeof(color));
 	}
 }
 
-static uint32_t toRgb888(uint32_t c) {
-	uint32_t r = c & 63, g = (c >> 6) & 63, b = (c >> 12) & 63;
-	r = r << 2 | r >> 4;
-	g = g << 2 | g >> 4;
-	b = b << 2 | b >> 4;
-	return 0xFF000000u | r << 16 | g << 8 | b;
+// The 18-bit line as 0xFFRRGGBB, each 6-bit channel widened to 8 bits.
+static void toRgb888(const uint32_t* line, uint32_t* out) {
+	for (int x = 0; x < 256; x += 4) {
+		u32x4 const c = load4(line + x);
+		u32x4 const r = c & 63, g = (c >> 6) & 63, b = (c >> 12) & 63;
+		u32x4 const v = 0xFF000000u | (r << 2 | r >> 4) << 16 | (g << 2 | g >> 4) << 8 | (b << 2 | b >> 4);
+		memcpy(out + x, &v, sizeof(v));
+	}
 }
 
 static void masterBright(const struct Engine2D* e, uint32_t* line) {
 	int mode = e->masterBright >> 14;
-	int factor = e->masterBright & 0x1F;
+	uint32_t factor = e->masterBright & 0x1F;
 	if (factor > 16) {
 		factor = 16;
 	}
 	if ((mode != 1 && mode != 2) || !factor) {
 		return;
 	}
-	for (int x = 0; x < 256; ++x) {
-		line[x] = brighten(line[x], factor, mode == 1);
+	for (int x = 0; x < 256; x += 4) {
+		u32x4 const v = brighten4(load4(line + x), factor, mode == 1);
+		memcpy(line + x, &v, sizeof(v));
 	}
 }
 
@@ -714,9 +787,7 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		}
 	}
 	masterBright(e, a);
-	for (int x = 0; x < 256; ++x) {
-		outA[x] = toRgb888(a[x]);
-	}
+	toRgb888(a, outA);
 	// Engine B.
 	e = &nds->engineB;
 	uint32_t bl[256];
@@ -728,9 +799,7 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		}
 	}
 	masterBright(e, bl);
-	for (int x = 0; x < 256; ++x) {
-		outB[x] = toRgb888(bl[x]);
-	}
+	toRgb888(bl, outB);
 	// The affine reference points move on by PB and PD each line.
 	for (int b = 0; b < 2; ++b) {
 		struct Engine2D* en = b ? &nds->engineB : &nds->engineA;
