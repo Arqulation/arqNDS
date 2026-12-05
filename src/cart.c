@@ -275,6 +275,9 @@ static void startTransfer(struct NDS* nds, struct Cart* cart) {
 		cart->kind = CART_ZERO;
 		break;
 	}
+	if (getenv("NDS_CARTLOG")) {
+		fprintf(stderr, "cart cmd %02x %02x%02x%02x%02x len %x romctrl %08x frame %u now %lld\n", cart->command[0], cart->command[1], cart->command[2], cart->command[3], cart->command[4], cart->left, cart->romControl, nds->frame, (long long) nds->now);
+	}
 	uint32_t const gap1 = cart->romControl & 0x1FFF;
 	if (!cart->left) {
 		ndsSchedule(nds, EV_CART, nds->now + (8 + gap1) * clockCycles(cart));

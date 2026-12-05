@@ -6,6 +6,7 @@
 
 #include "nds.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -346,24 +347,30 @@ static int clipPlane(const struct Vertex* in, int n, struct Vertex* out, int c, 
 	return count;
 }
 
+static unsigned debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps;
+
 static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	struct Gpu3D* g = nds->gpu3d;
 	int const buf = g->geometry;
 	uint32_t const attr = g->polyAttr;
-	// Facing, from the clip coordinates (its sign holds for w > 0 without dividing).
+	// Facing: anticlockwise on screen (Y up) is the front ("DS 3D Polygon Definitions by
+	// Vertices"). The determinant of the clip coordinates (x, y, w) has the sign of the screen area
+	// for w > 0, without dividing.
 	int64_t ax = in[1].x - in[0].x, ay = in[1].y - in[0].y, aw = in[1].w - in[0].w;
 	int64_t bx = in[2].x - in[0].x, by = in[2].y - in[0].y, bw = in[2].w - in[0].w;
 	int64_t cx = ay * bw - aw * by, cy = aw * bx - ax * bw, cw = ax * by - ay * bx;
 	int64_t dot = cx * in[0].x + cy * in[0].y + cw * in[0].w;
-	bool front = dot <= 0;
+	bool front = dot > 0;
 	// Line segments (a vertex twice) have no sides and always render.
 	if (dot != 0 && !(front ? (attr & 0x80) : (attr & 0x40))) {
+		debugCulled++;
 		return;
 	}
 	// Far-plane intersecting polygons are hidden unless asked for.
 	if (!(attr & 0x1000)) {
 		for (int i = 0; i < count; ++i) {
 			if (in[i].z > in[i].w) {
+				debugFar++;
 				return;
 			}
 		}
@@ -376,6 +383,7 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 		n = clipPlane(b, n, a, c, -1);
 	}
 	if (n < 3) {
+		debugClipped++;
 		return;
 	}
 	if (g->polyCount[buf] >= MAX_POLYGONS || g->vertexCount[buf] + n > MAX_VERTICES) {
@@ -641,6 +649,13 @@ static void boxTest(struct Gpu3D* g, const uint32_t* p) {
 // Runs one command with its parameters.
 static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 	struct Gpu3D* g = nds->gpu3d;
+	debugCommands++;
+	if (cmd >= 0x23 && cmd <= 0x28) {
+		debugVertices++;
+	}
+	if (cmd == 0x50) {
+		debugSwaps++;
+	}
 	switch (cmd) {
 	case 0x10:
 		g->mtxMode = p[0] & 3;
@@ -1424,6 +1439,14 @@ void gpu3dRender(struct NDS* nds) {
 	}
 	int const count = g->polyCount[buf];
 	struct Polygon* polys = g->polys[buf];
+	if (getenv("NDS_3DLOG")) {
+		int opaque = 0, shadows = 0;
+		for (int i = 0; i < count; ++i) {
+			opaque += !polys[i].translucent;
+			shadows += ((polys[i].attr >> 4) & 3) == 3;
+		}
+		fprintf(stderr, "3d frame %u: %d polygons (%d opaque, %d shadow), clear %08x depth %04x, disp3dcnt %04x, viewport %08x | commands %u vertices %u culled %u far %u clipped %u swaps %u fifo %d swapPending %d\n", nds->frame, count, opaque, shadows, g->clearColor, g->clearDepth, d3, g->viewport, debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps, g->fifoCount, g->swapPending);
+	}
 	// Opaque polygons in order, then the translucent ones.
 	static const struct Polygon* translucent[MAX_POLYGONS];
 	int nt = 0;
