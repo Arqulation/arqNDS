@@ -279,6 +279,9 @@ struct NDS {
 	uint64_t sqrtParam;
 	uint32_t sqrtResult;
 	int64_t sqrtDone;
+	// Results not yet worked out since the operands were written (mathsFinish, sqrtFinish).
+	bool divStale;
+	bool sqrtStale;
 
 	// The two 2D engines, and the display capture and FIFO registers.
 	struct Engine2D engineA;
@@ -480,7 +483,9 @@ uint32_t ipcFifoReceive(struct NDS*, bool arm9);
 uint16_t ipcFifoControlRead(const struct NDS*, bool arm9);
 
 void mathsWrite(struct NDS*);
+void mathsFinish(struct NDS*);
 void sqrtWrite(struct NDS*);
+void sqrtFinish(struct NDS*);
 
 void videoLine(struct NDS*);
 void video2dRenderLine(struct NDS*, int line);

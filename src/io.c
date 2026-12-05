@@ -237,16 +237,19 @@ static uint16_t read9(struct NDS* nds, uint32_t a) {
 	case 0x2A2:
 	case 0x2A4:
 	case 0x2A6:
+		mathsFinish(nds);
 		return half64(nds->divResult, a);
 	case 0x2A8:
 	case 0x2AA:
 	case 0x2AC:
 	case 0x2AE:
+		mathsFinish(nds);
 		return half64(nds->divRemainder, a);
 	case 0x2B0:
 		return (uint16_t) (nds->sqrtControl | (nds->arm9.time < nds->sqrtDone ? 0x8000 : 0));
 	case 0x2B4:
 	case 0x2B6:
+		sqrtFinish(nds);
 		return half32(nds->sqrtResult, a);
 	case 0x2B8:
 	case 0x2BA:

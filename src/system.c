@@ -408,11 +408,20 @@ uint32_t ipcFifoReceive(struct NDS* nds, bool arm9) {
 // The maths unit ("DS Maths").
 
 void mathsWrite(struct NDS* nds) {
+	nds->divControl = (uint16_t) ((nds->divControl & 3) | (nds->divDenom == 0 ? 0x4000 : 0));
+	nds->divDone = cpuTime(nds, true) + ((nds->divControl & 3) == 0 ? 36 : 68);
+	nds->divStale = true;
+}
+
+// The results are worked out when they're read, once for all the writes that set the operands.
+void mathsFinish(struct NDS* nds) {
+	if (!nds->divStale) {
+		return;
+	}
+	nds->divStale = false;
 	int mode = nds->divControl & 3;
 	int64_t numer = nds->divNumer;
 	int64_t denom = nds->divDenom;
-	nds->divControl = (uint16_t) ((nds->divControl & 3) | (denom == 0 ? 0x4000 : 0));
-	nds->divDone = cpuTime(nds, true) + (mode == 0 ? 36 : 68);
 	if (mode == 0) {
 		int32_t n = (int32_t) numer;
 		int32_t dv = (int32_t) denom;
@@ -455,6 +464,15 @@ void mathsWrite(struct NDS* nds) {
 }
 
 void sqrtWrite(struct NDS* nds) {
+	nds->sqrtDone = cpuTime(nds, true) + 26;
+	nds->sqrtStale = true;
+}
+
+void sqrtFinish(struct NDS* nds) {
+	if (!nds->sqrtStale) {
+		return;
+	}
+	nds->sqrtStale = false;
 	uint64_t v = (nds->sqrtControl & 1) ? nds->sqrtParam : (uint32_t) nds->sqrtParam;
 	uint64_t r = 0;
 	for (uint64_t bit = 1ull << 62; bit; bit >>= 2) {
@@ -466,5 +484,4 @@ void sqrtWrite(struct NDS* nds) {
 		}
 	}
 	nds->sqrtResult = (uint32_t) r;
-	nds->sqrtDone = cpuTime(nds, true) + 26;
 }
