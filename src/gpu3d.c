@@ -1230,6 +1230,36 @@ static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct
 static int debugPolygon;
 static int16_t debugWriter[192][256];
 
+// The debugging switches, read once: NDS_3DPIX=x,y reports one pixel, NDS_3DDUMP=frame lists a
+// frame's polygons, NDS_3DLOG logs each frame, NDS_NO_EDGE turns edge marking off.
+static struct {
+	bool read;
+	bool pixel;
+	int pixelX, pixelY;
+	bool dump;
+	uint32_t dumpFrame;
+	bool log;
+	bool noEdge;
+} debug3d;
+
+static void readDebug3d(void) {
+	if (debug3d.read) {
+		return;
+	}
+	debug3d.read = true;
+	const char* pixel = getenv("NDS_3DPIX");
+	if (pixel && strchr(pixel, ',')) {
+		debug3d.pixel = true;
+		debug3d.pixelX = atoi(pixel);
+		debug3d.pixelY = atoi(strchr(pixel, ',') + 1);
+	}
+	const char* dump = getenv("NDS_3DDUMP");
+	debug3d.dump = dump != NULL;
+	debug3d.dumpFrame = dump ? (uint32_t) atoi(dump) : 0;
+	debug3d.log = getenv("NDS_3DLOG") != NULL;
+	debug3d.noEdge = getenv("NDS_NO_EDGE") != NULL;
+}
+
 static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint16_t const d3 = nds->disp3dcnt;
@@ -1369,9 +1399,8 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 				int ts = (int) ((left.s + (right.s - left.s) * f) / iw) >> 4;
 				int tt = (int) ((left.t + (right.t - left.t) * f) / iw) >> 4;
 				texel(nds, p->texParam, p->palette, ts, tt, &tr, &tg, &tb, &ta);
-				if (getenv("NDS_3DPIX") && debugPolygon >= 0) {
-					int px = atoi(getenv("NDS_3DPIX")), py = atoi(strchr(getenv("NDS_3DPIX"), ',') + 1);
-					if (px == x && py == y) {
+				if (debug3d.pixel && debugPolygon >= 0) {
+					if (debug3d.pixelX == x && debug3d.pixelY == y) {
 						fprintf(stderr, "pixel %d,%d poly %d s %d t %d (12.4 %.2f %.2f) rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", x, y, debugPolygon, ts, tt, (left.s + (right.s - left.s) * f) / iw, (left.t + (right.t - left.t) * f) / iw, tr, tg, tb, ta, f, left.x, right.x);
 					}
 				}
@@ -1463,6 +1492,7 @@ static int compareTranslucent(const void* a, const void* b) {
 
 void gpu3dRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
+	readDebug3d();
 	int const buf = g->geometry ^ 1;
 	uint16_t const d3 = nds->disp3dcnt;
 	if (!(nds->powcnt1 & 4)) {
@@ -1500,7 +1530,7 @@ void gpu3dRender(struct NDS* nds) {
 	}
 	int const count = g->polyCount[buf];
 	struct Polygon* polys = g->polys[buf];
-	if (getenv("NDS_3DDUMP") && (uint32_t) atoi(getenv("NDS_3DDUMP")) == nds->frame) {
+	if (debug3d.dump && debug3d.dumpFrame == nds->frame) {
 		for (int i = 0; i < count; ++i) {
 			const struct Polygon* pp = &polys[i];
 			fprintf(stderr, "poly %d attr %08x tex %08x pal %04x n %d:", i, pp->attr, pp->texParam, pp->palette, pp->count);
@@ -1511,7 +1541,7 @@ void gpu3dRender(struct NDS* nds) {
 			fprintf(stderr, "\n");
 		}
 	}
-	if (getenv("NDS_3DLOG")) {
+	if (debug3d.log) {
 		int opaque = 0, shadows = 0;
 		for (int i = 0; i < count; ++i) {
 			opaque += !polys[i].translucent;
@@ -1536,7 +1566,7 @@ void gpu3dRender(struct NDS* nds) {
 	for (int i = 0; i < nt; ++i) {
 		renderPolygon(nds, translucent[i]);
 	}
-	if (getenv("NDS_3DDUMP") && (uint32_t) atoi(getenv("NDS_3DDUMP")) == nds->frame) {
+	if (debug3d.dump && debug3d.dumpFrame == nds->frame) {
 		FILE* f = fopen("writers.txt", "w");
 		for (int y = 0; y < 192; ++y) {
 			for (int x = 0; x < 256; ++x) {
@@ -1547,7 +1577,7 @@ void gpu3dRender(struct NDS* nds) {
 	}
 	// Edge marking: opaque polygon edges next to a pixel of another ID further away; at the screen
 	// edges, against the rear plane's ID.
-	if ((d3 & 0x20) && !getenv("NDS_NO_EDGE")) {
+	if ((d3 & 0x20) && !debug3d.noEdge) {
 		static const int dx[4] = { -1, 1, 0, 0 }, dy[4] = { 0, 0, -1, 1 };
 		for (int y = 0; y < 192; ++y) {
 			for (int x = 0; x < 256; ++x) {
@@ -1567,7 +1597,7 @@ void gpu3dRender(struct NDS* nds) {
 					}
 					mark = nid != id && dep < ndep;
 				}
-				if (getenv("NDS_3DPIX") && atoi(getenv("NDS_3DPIX")) == x && atoi(strchr(getenv("NDS_3DPIX"), ',') + 1) == y) {
+				if (debug3d.pixel && debug3d.pixelX == x && debug3d.pixelY == y) {
 					fprintf(stderr, "edge %d,%d id %d depth %06x mark %d |", x, y, id, dep, mark);
 					for (int k = 0; k < 4; ++k) {
 						int nx = x + dx[k], ny = y + dy[k];
