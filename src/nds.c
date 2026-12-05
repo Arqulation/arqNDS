@@ -62,6 +62,7 @@ void ndsDestroy(struct NDS* nds) {
 	}
 	video2dSync(nds);
 	video2dStop();
+	jitDestroy(nds);
 	cartUnload(nds);
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
@@ -230,6 +231,8 @@ void ndsReset(struct NDS* nds) {
 	struct Dsi* dsi = nds->dsi;
 	struct Inst* decoded9 = nds->decoded9;
 	struct Inst* decoded7 = nds->decoded7;
+	struct Jit* jit = nds->jit;
+	bool fast = nds->fast;
 	uint8_t bios9[SIZE_BIOS9];
 	uint8_t bios7[SIZE_BIOS7];
 	memcpy(bios9, nds->bios9, sizeof(bios9));
@@ -253,6 +256,16 @@ void ndsReset(struct NDS* nds) {
 	nds->dsi = dsi;
 	nds->decoded9 = decoded9;
 	nds->decoded7 = decoded7;
+	nds->jit = jit;
+	nds->fast = fast;
+	if (nds->fast && !nds->jit) {
+		jitCreate(nds);
+	} else if (!nds->fast && nds->jit) {
+		jitDestroy(nds);
+	}
+	if (nds->jit) {
+		jitFlush(nds);
+	}
 	memcpy(nds->bios9, bios9, sizeof(bios9));
 	memcpy(nds->bios7, bios7, sizeof(bios7));
 	if (firmware) {
@@ -317,6 +330,10 @@ void ndsReset(struct NDS* nds) {
 	ndsSchedule(nds, EV_HBLANK9, NDS_HBLANK9);
 	ndsSchedule(nds, EV_HBLANK7, NDS_HBLANK7);
 	spuStart(nds);
+}
+
+void ndsSetFast(struct NDS* nds, bool fast) {
+	nds->fast = fast;
 }
 
 void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {

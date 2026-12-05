@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "jit.h"
+
 // The Nintendo DS: an ARM946E-S (the ARM9) at twice the 33.513982 MHz bus clock and an ARM7TDMI
 // (the ARM7) at the bus clock, as GBATEK describes them. Every time in this emulator is counted in
 // ARM9 cycles, half a bus cycle.
@@ -326,6 +328,13 @@ struct NDS {
 	// decoded again.
 	struct Inst* decoded9;
 	struct Inst* decoded7;
+
+	// Fast mode (jit.h): the recompiler, whether a block should stop after an I/O write, and which
+	// code pages blocks were compiled from.
+	bool fast;
+	bool jitExit;
+	struct Jit* jit;
+	uint8_t codePages[CODE_PAGES];
 };
 
 enum Event {
@@ -371,6 +380,16 @@ void ndsRequestIrq9(struct NDS*, uint32_t flags);
 void ndsRequestIrq7(struct NDS*, uint32_t flags);
 bool ndsIrqLine9(const struct NDS*);
 bool ndsIrqLine7(const struct NDS*);
+
+// A write to a code page: the blocks compiled from it go (Fast mode).
+static inline void ndsCodeWritten(struct NDS* nds, int page, uint32_t offset) {
+	if (nds->codePages[page]) {
+		jitInvalidate(nds, page, offset);
+	}
+}
+
+// Fast mode runs the CPUs through the recompiler (jit.h); set before ndsReset.
+void ndsSetFast(struct NDS*, bool fast);
 
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the
 // time, from frame NDS_TRACE_FRAME on, for NDS_TRACE_COUNT instructions.

@@ -140,7 +140,7 @@ static uint16_t keyBits(const char* s, uint16_t* ext) {
 
 int main(int argc, char** argv) {
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast]\n", argv[0]);
 		return 1;
 	}
 	size_t n9, n7, nf, nr;
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
 	const char* prefix = NULL;
 	const char* keys = NULL;
 	const char* touch = NULL;
-	bool hash = false, status = false;
+	bool hash = false, status = false, fast = false;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
 	const char* cameraPaths[2] = { NULL, NULL };
@@ -192,6 +192,8 @@ int main(int argc, char** argv) {
 			nandOut = argv[++i];
 		} else if (!strcmp(argv[i], "--status")) {
 			status = true;
+		} else if (!strcmp(argv[i], "--fast")) {
+			fast = true;
 		}
 	}
 	if (!bios9 || !bios7 || !firmware || !rom) {
@@ -199,6 +201,9 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	struct NDS* nds = ndsCreate();
+	if (nds) {
+		ndsSetFast(nds, fast);
+	}
 	if (!nds || !ndsLoadSystem(nds, bios9, bios7, firmware, nf) || !ndsLoadGame(nds, rom, nr)) {
 		fprintf(stderr, "can't load\n");
 		return 1;

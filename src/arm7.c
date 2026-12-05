@@ -52,6 +52,19 @@ static uint8_t* wram7(struct NDS* nds, uint32_t address) {
 	}
 }
 
+// The code page of a WRAM byte and its offset there, or CODE_NONE for the DSi's NWRAM.
+static int wramPage(const struct NDS* nds, const uint8_t* p, uint32_t* offset) {
+	if (p >= nds->arm7Wram && p < nds->arm7Wram + SIZE_ARM7_WRAM) {
+		*offset = (uint32_t) (p - nds->arm7Wram) & 0xFFF;
+		return CODE_WRAM7 + (int) ((p - nds->arm7Wram) >> 12);
+	}
+	if (p >= nds->sharedWram && p < nds->sharedWram + SIZE_SHARED_WRAM) {
+		*offset = (uint32_t) (p - nds->sharedWram) & 0xFFF;
+		return CODE_SHARED + (int) ((p - nds->sharedWram) >> 12);
+	}
+	return CODE_NONE;
+}
+
 static uint32_t gbaSlot7(const struct NDS* nds, uint32_t address, int size) {
 	if (!(nds->io9.exmem & 0x80)) {
 		return 0;
@@ -118,11 +131,17 @@ void ndsWrite7(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	switch (address >> 24) {
 	case 0x02:
 		storeSized(&nds->main[address & nds->mainMask], value, size);
+		ndsCodeWritten(nds, CODE_MAIN + (int) ((address & nds->mainMask) >> 12), address & 0xFFF);
 		return;
 	case 0x03: {
 		uint8_t* p = wram7(nds, address);
 		if (p) {
 			storeSized(p, value, size);
+			uint32_t offset;
+			int const page = wramPage(nds, p, &offset);
+			if (page >= 0) {
+				ndsCodeWritten(nds, page, offset);
+			}
 		}
 		return;
 	}
@@ -130,6 +149,7 @@ void ndsWrite7(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	case 0x0D:
 		if (nds->dsiMode && nds->mainMask == SIZE_DSI_MAIN - 1) {
 			storeSized(&nds->main[address & nds->mainMask], value, size);
+			ndsCodeWritten(nds, CODE_MAIN + (int) ((address & nds->mainMask) >> 12), address & 0xFFF);
 		}
 		return;
 	case 0x04:
@@ -201,8 +221,7 @@ static bool biosReadable(const struct NDS* nds, uint32_t address) {
 	return pc < nds->biosProtect || address >= nds->biosProtect;
 }
 
-static uint32_t cpuRead(struct NDS* nds, uint32_t address, int size, bool seq) {
-	nds->arm7.time += 2 * dataCycles[region(address)][seq][size < 4];
+static uint32_t readValue(struct NDS* nds, uint32_t address, int size) {
 	uint32_t value;
 	if (address < biosSize7(nds) && !biosReadable(nds, address)) {
 		value = 0xFFFFFFFF;
@@ -221,6 +240,11 @@ static uint32_t cpuRead(struct NDS* nds, uint32_t address, int size, bool seq) {
 		value &= 0xFFFF;
 	}
 	return value;
+}
+
+static uint32_t cpuRead(struct NDS* nds, uint32_t address, int size, bool seq) {
+	nds->arm7.time += 2 * dataCycles[region(address)][seq][size < 4];
+	return readValue(nds, address, size);
 }
 
 static void cpuWrite(struct NDS* nds, uint32_t address, uint32_t value, int size, bool seq) {
@@ -295,6 +319,10 @@ void arm7Reset(struct NDS* nds, uint32_t entry) {
 }
 
 void arm7Run(struct NDS* nds, int64_t until) {
+	if (nds->jit) {
+		jitRun(nds, 7, until);
+		return;
+	}
 	struct ArmCpu* cpu = &nds->arm7;
 	if (cpu->time < nds->now) {
 		cpu->time = nds->now;
@@ -306,4 +334,99 @@ void arm7Run(struct NDS* nds, int64_t until) {
 		}
 		arm7_stepInstruction(nds);
 	}
+}
+
+// Fast mode (jit.h): the same instructions, run by the recompiler's blocks, with a fixed cost per
+// data access by region: one bus cycle below 4000000h, the nonsequential cost above.
+
+static int fastCost(uint32_t address) {
+	return address < 0x04000000 ? 2 : 2 * dataCycles[region(address)][0][0];
+}
+
+static uint32_t fastRead(struct NDS* nds, uint32_t address, int size, bool seq) {
+	(void) seq;
+	nds->arm7.time += fastCost(address);
+	return readValue(nds, address, size);
+}
+
+static void fastWrite(struct NDS* nds, uint32_t address, uint32_t value, int size, bool seq) {
+	(void) seq;
+	nds->arm7.time += fastCost(address);
+	ndsWrite7(nds, address, value, size);
+	if ((address >> 24) == 0x04) {
+		nds->jitExit = true;
+	}
+}
+
+static uint32_t fastFetch(struct NDS* nds, uint32_t address, bool thumb) {
+	(void) nds;
+	(void) address;
+	(void) thumb;
+	return 0;
+}
+
+#undef ARM
+#undef ARM_READ
+#undef ARM_WRITE
+#undef ARM_FETCH
+#undef ARM_IDLE
+#undef ARM_FETCH_NEEDED
+#define ARM(name) arm7f_##name
+#define ARM_READ fastRead
+#define ARM_WRITE fastWrite
+#define ARM_FETCH fastFetch
+#define ARM_IDLE(nds) ((void) 0)
+#define ARM_FETCH_NEEDED(nds, pc, thumb) false
+// The status register helpers are the exact instance's.
+#define arm7f_cpuModeHasSpsr arm7_cpuModeHasSpsr
+#define arm7f_cpuSetPrivilegeMode arm7_cpuSetPrivilegeMode
+#define arm7f_cpuWriteCpsr arm7_cpuWriteCpsr
+#define arm7f_cpuMsr arm7_cpuMsr
+#define arm7f_cpuMultiplyCarryFull arm7_cpuMultiplyCarryFull
+#define arm7f_cpuMultiplyCarryLow arm7_cpuMultiplyCarryLow
+#define arm7f_cpuMultiplyCarryHigh arm7_cpuMultiplyCarryHigh
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "arm-step.inc"
+#pragma GCC diagnostic pop
+
+static struct ArmCpu* jitCpu(struct NDS* nds) {
+	return &nds->arm7;
+}
+
+static uint32_t jitCode(struct NDS* nds, uint32_t address, bool thumb) {
+	return ndsRead7(nds, address, thumb ? 2 : 4);
+}
+
+static int jitCodeCost(struct NDS* nds, uint32_t address, bool thumb) {
+	(void) nds;
+	return 2 * codeCycles[region(address)][1][thumb];
+}
+
+static int jitCodePage(struct NDS* nds, uint32_t address) {
+	switch (address >> 24) {
+	case 0x00:
+		return address < biosSize7(nds) ? CODE_FIXED : CODE_NONE;
+	case 0x02:
+		return CODE_MAIN + (int) ((address & nds->mainMask) >> 12);
+	case 0x03: {
+		uint32_t offset;
+		uint8_t* p = wram7(nds, address);
+		return p ? wramPage(nds, p, &offset) : CODE_NONE;
+	}
+	}
+	return CODE_NONE;
+}
+
+void arm7JitCpu(struct JitCpu* j) {
+	j->cpu = jitCpu;
+	j->decodeArm = arm7_decodeArm;
+	j->decodeThumb = arm7_decodeThumb;
+	j->execute = arm7f_stepExecute;
+	j->takeIrq = arm7f_stepTakeIrq;
+	j->irqLine = ndsIrqLine7;
+	j->endsBlock = arm7_instEndsBlock;
+	j->code = jitCode;
+	j->codeCost = jitCodeCost;
+	j->codePage = jitCodePage;
 }

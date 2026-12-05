@@ -55,6 +55,9 @@ static void storeSized(uint8_t* p, uint32_t value, int size) {
 
 static void cp15Update(struct NDS* nds) {
 	struct Cp15* c = &nds->cp15;
+	if (nds->jit) {
+		jitFlush(nds);
+	}
 	uint32_t const dsize = 512u << ((c->dtcmSetting >> 1) & 0x1F);
 	c->dtcmMask = ~(dsize - 1);
 	c->dtcmBase = c->dtcmSetting & 0xFFFFF000 & c->dtcmMask;
@@ -426,16 +429,21 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	switch (address >> 24) {
 	case 0x02:
 		storeSized(&nds->main[address & nds->mainMask], value, size);
+		ndsCodeWritten(nds, CODE_MAIN + (int) ((address & nds->mainMask) >> 12), address & 0xFFF);
 		return;
 	case 0x03: {
-		uint8_t* p;
 		if (nds->dsiMode && dsiWram9Mapped(nds, address)) {
-			p = dsiWram9(nds, address);
-		} else {
-			p = sharedWram9(nds, address);
+			uint8_t* p = dsiWram9(nds, address);
+			if (p) {
+				storeSized(p, value, size);
+			}
+			return;
 		}
+		uint8_t* p = sharedWram9(nds, address);
 		if (p) {
 			storeSized(p, value, size);
+			uint32_t const at = (uint32_t) (p - nds->sharedWram);
+			ndsCodeWritten(nds, CODE_SHARED + (int) (at >> 12), at & 0xFFF);
 		}
 		return;
 	}
@@ -443,6 +451,7 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	case 0x0D:
 		if (nds->dsiMode && nds->mainMask == SIZE_DSI_MAIN - 1) {
 			storeSized(&nds->main[address & nds->mainMask], value, size);
+			ndsCodeWritten(nds, CODE_MAIN + (int) ((address & nds->mainMask) >> 12), address & 0xFFF);
 		}
 		return;
 	case 0x04:
@@ -491,6 +500,7 @@ void ndsWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	address &= ~(uint32_t) (size - 1);
 	if (c->itcmOn && address < c->itcmEnd) {
 		storeSized(&nds->itcm[address & (SIZE_ITCM - 1)], value, size);
+		ndsCodeWritten(nds, CODE_ITCM + (int) ((address & (SIZE_ITCM - 1)) >> 12), address & 0xFFF);
 		return;
 	}
 	if (c->dtcmOn && (address & c->dtcmMask) == c->dtcmBase) {
@@ -671,6 +681,10 @@ void arm9Reset(struct NDS* nds, uint32_t entry) {
 }
 
 void arm9Run(struct NDS* nds, int64_t until) {
+	if (nds->jit) {
+		jitRun(nds, 9, until);
+		return;
+	}
 	struct ArmCpu* cpu = &nds->arm9;
 	if (cpu->time < nds->now) {
 		cpu->time = nds->now;
@@ -682,4 +696,124 @@ void arm9Run(struct NDS* nds, int64_t until) {
 		}
 		arm9_stepInstruction(nds);
 	}
+}
+
+// Fast mode (jit.h): the same instructions, run by the recompiler's blocks, with a fixed cost per
+// data access by region: one cycle below 4000000h and in DTCM, the bus's nonsequential cost above.
+
+static int fastCost(struct NDS* nds, uint32_t address) {
+	struct Cp15* c = &nds->cp15;
+	if (address < 0x04000000 || (c->dtcmOn && (address & c->dtcmMask) == c->dtcmBase)) {
+		return 1;
+	}
+	return dataCycles[region(address)][0][0];
+}
+
+static uint32_t fastRead(struct NDS* nds, uint32_t address, int size, bool seq) {
+	(void) seq;
+	nds->arm9.time += fastCost(nds, address);
+	uint32_t value = ndsRead9(nds, address, size);
+	if (size == 4 && (address & 3)) {
+		unsigned rotate = (address & 3) * 8;
+		value = value >> rotate | value << (32 - rotate);
+	}
+	return value;
+}
+
+static void fastWrite(struct NDS* nds, uint32_t address, uint32_t value, int size, bool seq) {
+	(void) seq;
+	nds->arm9.time += fastCost(nds, address);
+	ndsWrite9(nds, address, value, size);
+	if ((address >> 24) == 0x04) {
+		nds->jitExit = true;
+	}
+}
+
+static uint32_t fastFetch(struct NDS* nds, uint32_t address, bool thumb) {
+	(void) nds;
+	(void) address;
+	(void) thumb;
+	return 0;
+}
+
+#undef ARM
+#undef ARM_READ
+#undef ARM_WRITE
+#undef ARM_FETCH
+#undef ARM_IDLE
+#undef ARM_FETCH_NEEDED
+#define ARM(name) arm9f_##name
+#define ARM_READ fastRead
+#define ARM_WRITE fastWrite
+#define ARM_FETCH fastFetch
+#define ARM_IDLE(nds) ((void) 0)
+#define ARM_FETCH_NEEDED(nds, pc, thumb) false
+// The status register helpers are the exact instance's.
+#define arm9f_cpuModeHasSpsr arm9_cpuModeHasSpsr
+#define arm9f_cpuSetPrivilegeMode arm9_cpuSetPrivilegeMode
+#define arm9f_cpuWriteCpsr arm9_cpuWriteCpsr
+#define arm9f_cpuMsr arm9_cpuMsr
+#define arm9f_cpuMultiplyCarryFull arm9_cpuMultiplyCarryFull
+#define arm9f_cpuMultiplyCarryLow arm9_cpuMultiplyCarryLow
+#define arm9f_cpuMultiplyCarryHigh arm9_cpuMultiplyCarryHigh
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "arm-step.inc"
+#pragma GCC diagnostic pop
+
+static struct ArmCpu* jitCpu(struct NDS* nds) {
+	return &nds->arm9;
+}
+
+static uint32_t jitCode(struct NDS* nds, uint32_t address, bool thumb) {
+	struct Cp15* c = &nds->cp15;
+	int const size = thumb ? 2 : 4;
+	address &= ~(uint32_t) (size - 1);
+	if (c->itcmOn && address < c->itcmEnd) {
+		return loadSized(&nds->itcm[address & (SIZE_ITCM - 1)], size);
+	}
+	return ndsBusRead9(nds, address, size);
+}
+
+static int jitCodeCost(struct NDS* nds, uint32_t address, bool thumb) {
+	(void) thumb;
+	struct Cp15* c = &nds->cp15;
+	if ((c->itcmOn && address < c->itcmEnd) || ((c->control & (1u << 12)) && (c->cachable[address >> 12] & 1))) {
+		return 1;
+	}
+	return codeCycles[region(address)];
+}
+
+static int jitCodePage(struct NDS* nds, uint32_t address) {
+	struct Cp15* c = &nds->cp15;
+	if (c->itcmOn && address < c->itcmEnd) {
+		return CODE_ITCM + (int) ((address & (SIZE_ITCM - 1)) >> 12);
+	}
+	switch (address >> 24) {
+	case 0x02:
+		return CODE_MAIN + (int) ((address & nds->mainMask) >> 12);
+	case 0x03: {
+		if (nds->dsiMode && dsiWram9Mapped(nds, address)) {
+			return CODE_NONE;
+		}
+		uint8_t* p = sharedWram9(nds, address);
+		return p ? CODE_SHARED + (int) ((p - nds->sharedWram) >> 12) : CODE_NONE;
+	}
+	case 0xFF:
+		return address >= 0xFFFF0000 ? CODE_FIXED : CODE_NONE;
+	}
+	return CODE_NONE;
+}
+
+void arm9JitCpu(struct JitCpu* j) {
+	j->cpu = jitCpu;
+	j->decodeArm = arm9_decodeArm;
+	j->decodeThumb = arm9_decodeThumb;
+	j->execute = arm9f_stepExecute;
+	j->takeIrq = arm9f_stepTakeIrq;
+	j->irqLine = ndsIrqLine9;
+	j->endsBlock = arm9_instEndsBlock;
+	j->code = jitCode;
+	j->codeCost = jitCodeCost;
+	j->codePage = jitCodePage;
 }

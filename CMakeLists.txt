@@ -23,6 +23,7 @@ add_library(arq_nds STATIC
 	src/dsiboot.c
 	src/gpu3d.c
 	src/io.c
+	src/jit.c
 	src/ndma.c
 	src/nds.c
 	src/rtc.c
