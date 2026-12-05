@@ -64,12 +64,26 @@ static bool capturing;
 // (VRAM, palette, OAM) and the VRAM mapping don't change while lines wait (see video2dSync).
 struct LineJob {
 	int line;
+	// An engine whose line would come out as it already is on the screen isn't drawn.
+	bool skip[2];
 	bool capturing;
 	bool winVertical[2][2];
 	uint16_t powcnt1;
 	uint32_t dispcapcnt;
 	struct Engine2D a, b;
 };
+
+// What each engine's lines were last drawn from: the registers, the screen it went to and the
+// engine's memory generation (video2dGen).
+struct LineKey {
+	bool valid;
+	bool winVertical[2];
+	uint16_t power;
+	uint32_t gen;
+	struct Engine2D e;
+};
+
+static struct LineKey lineKeys[2][192];
 
 // The window states of the line being drawn.
 static _Thread_local bool drawWinVertical[2][2];
@@ -930,8 +944,29 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 }
 
 static void drawLine(struct NDS* nds, const struct LineJob* job) {
-	drawEngineA(nds, job);
-	drawEngineB(nds, job);
+	if (!job->skip[0]) {
+		drawEngineA(nds, job);
+	}
+	if (!job->skip[1]) {
+		drawEngineB(nds, job);
+	}
+}
+
+// Whether an engine's line has the same inputs as when it was last drawn; if not, they're kept.
+static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* job) {
+	struct LineKey key;
+	memset(&key, 0, sizeof(key));
+	key.valid = true;
+	memcpy(key.winVertical, job->winVertical[engine], sizeof(key.winVertical));
+	key.power = job->powcnt1 & 0x8202;
+	key.gen = nds->video2dGen[engine];
+	key.e = engine ? job->b : job->a;
+	struct LineKey* last = &lineKeys[engine][job->line];
+	if (!memcmp(last, &key, sizeof(key))) {
+		return true;
+	}
+	*last = key;
+	return false;
 }
 
 static void* drawThread(void* argument) {
@@ -961,7 +996,7 @@ static void* drawThread(void* argument) {
 			}
 		}
 		const struct LineJob* job = &queue.jobs[next % QUEUE];
-		if (parity < 0 || (job->line & 1) == parity) {
+		if ((parity < 0 || (job->line & 1) == parity) && !job->skip[engine]) {
 			if (engine) {
 				drawEngineB(queue.nds, job);
 			} else {
@@ -986,6 +1021,7 @@ void video2dSync(struct NDS* nds) {
 
 void video2dReset(struct NDS* nds) {
 	video2dSync(nds);
+	memset(lineKeys, 0, sizeof(lineKeys));
 	memset(lines, 0, sizeof(lines));
 	memset(winVertical, 0, sizeof(winVertical));
 	capturing = false;
@@ -1035,6 +1071,14 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	job.dispcapcnt = nds->dispcapcnt;
 	job.a = nds->engineA;
 	job.b = nds->engineB;
+	// Lines with 3D, a capture or VRAM display are always drawn.
+	uint32_t const dispA = job.a.dispcnt;
+	bool const fixedA = ((dispA >> 16) & 3) == 1 && !job.capturing && !((dispA & 0x100) && (dispA & 8));
+	job.skip[0] = fixedA && unchanged(nds, 0, &job);
+	if (!fixedA) {
+		lineKeys[0][line].valid = false;
+	}
+	job.skip[1] = unchanged(nds, 1, &job);
 	if (capturing && line == 191) {
 		capturing = false;
 		nds->dispcapcnt &= ~0x80000000u;

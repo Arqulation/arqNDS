@@ -463,8 +463,12 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		// Palette, VRAM and OAM ignore 8-bit writes.
 		if (size > 1) {
 			video2dSync(nds);
-			storeSized(&nds->palette[address & (SIZE_PALETTE - 1)], value, size);
-			video2dPaletteWritten(nds, address & (SIZE_PALETTE - 1), size);
+			uint32_t const at = address & (SIZE_PALETTE - 1);
+			if (loadSized(&nds->palette[at], size) != (size == 4 ? value : value & 0xFFFF)) {
+				nds->video2dGen[at >= 0x400]++;
+			}
+			storeSized(&nds->palette[at], value, size);
+			video2dPaletteWritten(nds, at, size);
 		}
 		return;
 	case 0x06: {
@@ -481,7 +485,11 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	case 0x07:
 		if (size > 1) {
 			video2dSync(nds);
-			storeSized(&nds->oam[address & (SIZE_OAM - 1)], value, size);
+			uint32_t const at = address & (SIZE_OAM - 1);
+			if (loadSized(&nds->oam[at], size) != (size == 4 ? value : value & 0xFFFF)) {
+				nds->video2dGen[at >= 0x400]++;
+			}
+			storeSized(&nds->oam[at], value, size);
 		}
 		return;
 	}

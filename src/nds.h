@@ -214,6 +214,9 @@ struct NDS {
 	uint8_t palette[SIZE_PALETTE];
 	// Palette RAM as the 2D engines use it: each color in 18-bit RGB, kept up to date by writes.
 	uint32_t palette6[SIZE_PALETTE / 2];
+	// Per 2D engine, counted up whenever its VRAM, palette or OAM changes (a write of a different
+	// value, or a new VRAM mapping): a line drawn with the same registers since is drawn the same.
+	uint32_t video2dGen[2];
 	uint8_t oam[SIZE_OAM];
 	uint8_t* vram;
 	uint8_t wramControl;

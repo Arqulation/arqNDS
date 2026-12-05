@@ -49,6 +49,8 @@ static void pagePointers(const struct NDS* nds, const uint16_t* pages, int count
 void vramRemap(struct NDS* nds) {
 	gpu3dSync(nds);
 	video2dSync(nds);
+	nds->video2dGen[0]++;
+	nds->video2dGen[1]++;
 	memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
 	memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
 	memset(nds->vramObjA, 0, sizeof(nds->vramObjA));
@@ -220,11 +222,15 @@ uint32_t vramRead(const struct NDS* nds, const uint16_t* pages, uint32_t offset,
 
 void vramWrite(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t value, int size) {
 	video2dSync(nds);
+	int const engine = pages == nds->vramBgA || pages == nds->vramObjA ? 0 : pages == nds->vramBgB || pages == nds->vramObjB ? 1 : -1;
 	uint16_t mask = pages[offset >> 14];
 	while (mask) {
 		int bank = __builtin_ctz(mask);
 		mask &= mask - 1;
 		uint8_t* p = &nds->vram[bankOffset(nds, bank, offset)];
+		if (engine >= 0 && loadSized(p, size) != (size == 4 ? value : value & (size == 2 ? 0xFFFFu : 0xFFu))) {
+			nds->video2dGen[engine]++;
+		}
 		p[0] = (uint8_t) value;
 		if (size > 1) {
 			p[1] = (uint8_t) (value >> 8);
