@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "spu.h"
+#include "dsi.h"
 
 #include "nds.h"
 
@@ -359,9 +360,22 @@ void spuEvent(struct NDS* nds, int64_t when) {
 		v += s->bias & 0x3FF;
 		outs[side] = v < 0 ? 0 : v > 0x3FF ? 0x3FF : v;
 	}
+	int32_t left16 = (int32_t) (outs[0] - 0x200) << 6;
+	int32_t right16 = (int32_t) (outs[1] - 0x200) << 6;
+	// On the DSi, SNDEXCNT mixes this sound with the DSP's (not emulated) in eighths, and mutes or
+	// stops the output ("DSi Microphone and SoundExt").
+	if (nds->dsiMode) {
+		uint16_t const ext = nds->dsi->soundExt;
+		int32_t ratio = (ext & 0xF) > 8 ? 8 : ext & 0xF;
+		if (!(ext & 0x8000) || (ext & 0x4000)) {
+			ratio = 0;
+		}
+		left16 = left16 * ratio / 8;
+		right16 = right16 * ratio / 8;
+	}
 	if (nds->audioCount < nds->audioCapacity) {
-		nds->audio[nds->audioCount * 2] = (int16_t) ((outs[0] - 0x200) << 6);
-		nds->audio[nds->audioCount * 2 + 1] = (int16_t) ((outs[1] - 0x200) << 6);
+		nds->audio[nds->audioCount * 2] = (int16_t) left16;
+		nds->audio[nds->audioCount * 2 + 1] = (int16_t) right16;
 		nds->audioCount++;
 	}
 }
