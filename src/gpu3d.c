@@ -1200,6 +1200,7 @@ static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, 
 // perspective (depth is linear in screen space).
 struct Span {
 	int32_t x;
+	bool vertical;
 	double iw, r, g, b, s, t, depth;
 };
 
@@ -1208,6 +1209,7 @@ static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct
 	double const f = dy != 0 ? (double) (y - a->sy) / dy : 0.0;
 	double const iwa = 1.0 / (a->w ? (double) a->w : 1.0), iwb = 1.0 / (b->w ? (double) b->w : 1.0);
 	out->x = (int32_t) (a->sx + (b->sx - a->sx) * f + 0.5);
+	out->vertical = a != b && a->sx == b->sx;
 	out->iw = iwa + (iwb - iwa) * f;
 	out->r = a->r * iwa + (b->r * iwb - a->r * iwa) * f;
 	out->g = a->g * iwa + (b->g * iwb - a->g * iwa) * f;
@@ -1233,8 +1235,22 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 	bool const updateDepth = attr & (1u << 11);
 	bool const fog = attr & (1u << 15);
 	int const n = p->count;
+	// "Polygon Size": opaque polygons (but wire-frames) without edge marking and anti-aliasing, and
+	// translucent ones without alpha blending, leave out their lower and right edges; every polygon
+	// leaves out vertical right edges, but line segments.
+	int64_t area = 0;
+	for (int i = 0; i < n; ++i) {
+		const struct Vertex* a = &p->v[i];
+		const struct Vertex* b = &p->v[(i + 1) % n];
+		area += (int64_t) a->sx * b->sy - (int64_t) b->sx * a->sy;
+	}
+	bool const line = area == 0;
+	bool const small = !line && ((!p->translucent && !wire && !(d3 & 0x30)) || (p->translucent && !(d3 & 8)));
 	int const top = p->minY < 0 ? 0 : p->minY;
-	int const bottom = p->maxY > 191 ? 191 : p->maxY;
+	int bottom = p->maxY > 191 ? 191 : p->maxY;
+	if (small && p->maxY <= 191 && p->maxY > p->minY) {
+		bottom = p->maxY - 1;
+	}
 	for (int y = top; y <= bottom; ++y) {
 		// The polygon's extent on this line, from where its edges cross it. An edge that moves more
 		// than a pixel per line (x-major) covers every pixel it passes on the line, so polygons that
@@ -1286,6 +1302,9 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 		}
 		if (coverMax > rx) {
 			rx = coverMax;
+		}
+		if (!line && (small || (right.vertical && rx == right.x)) && rx > lx) {
+			--rx;
 		}
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
