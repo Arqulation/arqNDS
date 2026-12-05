@@ -31,9 +31,14 @@ static struct Inst* ndsDecodeSlots(void) {
 }
 
 bool ndsTracing;
+struct NdsDebug ndsDebug;
 
 struct NDS* ndsCreate(void) {
 	ndsTracing = getenv("NDS_TRACE9") || getenv("NDS_TRACE7");
+	ndsDebug.cartLog = getenv("NDS_CARTLOG");
+	ndsDebug.saveLog = getenv("NDS_SAVELOG");
+	ndsDebug.dsiLog = getenv("NDS_DSILOG");
+	ndsDebug.noObj = getenv("NDS_NO_OBJ");
 	struct NDS* nds = calloc(1, sizeof(*nds));
 	if (!nds) {
 		return NULL;

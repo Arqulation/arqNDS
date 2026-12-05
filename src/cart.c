@@ -381,7 +381,7 @@ static void startTransfer(struct NDS* nds, struct Cart* cart) {
 		}
 		break;
 	}
-	if (getenv("NDS_CARTLOG")) {
+	if (ndsDebug.cartLog) {
 		fprintf(stderr, "cart cmd %02x %02x%02x%02x%02x len %x romctrl %08x frame %u pc9 %08x\n", cart->command[0], cart->command[1], cart->command[2], cart->command[3], cart->command[4], cart->left, cart->romControl, nds->frame, nds->arm9.r[15]);
 	}
 	uint32_t const gap1 = cart->romControl & 0x1FFF;
@@ -740,7 +740,7 @@ static void auxSpiWrite(struct NDS* nds, struct Cart* cart, uint8_t value, uint3
 		return;
 	}
 	cart->auxSpiData = cart->infrared ? infraredByte(cart, value, pc) : saveTransfer(cart, value, pc);
-	if (getenv("NDS_SAVELOG")) {
+	if (ndsDebug.saveLog) {
 		fprintf(stderr, "save %08x: out %02x in %02x hold %d type %d\n", pc, value, cart->auxSpiData, !!(cart->auxSpiControl & 0x40), cart->saveType);
 	}
 	if (!(cart->auxSpiControl & (1u << 6))) {
@@ -764,6 +764,14 @@ uint32_t cartRead(struct NDS* nds, uint32_t address, int size) {
 	struct Cart* cart = nds->cart;
 	if (!cart) {
 		return 0;
+	}
+	// ROMCTRL and AUXSPICNT, which games poll, straight from their registers.
+	uint32_t const at = address & 0xFFF;
+	if (at == 0x1A4 && size == 4) {
+		return cart->romControl;
+	}
+	if (at == 0x1A0 && size == 2) {
+		return cart->auxSpiControl;
 	}
 	uint8_t regs[0x1C];
 	write32(regs + 0x00, cart->auxSpiControl | (uint32_t) cart->auxSpiData << 16);

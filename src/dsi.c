@@ -547,7 +547,7 @@ bool dsiIo7Read(struct NDS* nds, uint32_t address, int size, uint32_t* value) {
 	if (size < 4) {
 		*value &= size == 2 ? 0xFFFF : 0xFF;
 	}
-	if (getenv("NDS_DSILOG")) {
+	if (ndsDebug.dsiLog) {
 		fprintf(stderr, "dsi7 read  %08x (%d) = %08x pc %08x frame %u\n", address, size, *value, nds->arm7.r[15], nds->frame);
 	}
 	return true;
@@ -555,7 +555,7 @@ bool dsiIo7Read(struct NDS* nds, uint32_t address, int size, uint32_t* value) {
 
 bool dsiIo7Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	struct Dsi* dsi = nds->dsi;
-	if (getenv("NDS_DSILOG")) {
+	if (ndsDebug.dsiLog) {
 		fprintf(stderr, "dsi7 write %08x (%d) = %08x pc %08x frame %u\n", address, size, value, nds->arm7.r[15], nds->frame);
 	}
 	uint32_t const a = address & 0xFFF & ~(uint32_t) (size - 1);

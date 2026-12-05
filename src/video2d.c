@@ -317,7 +317,7 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 	memset(l->obj, 0, sizeof(l->obj));
 	memset(l->objPriority, 4, sizeof(l->objPriority));
 	memset(l->objWindow, 0, sizeof(l->objWindow));
-	if (!(e->dispcnt & 0x1000) || getenv("NDS_NO_OBJ")) {
+	if (!(e->dispcnt & 0x1000) || ndsDebug.noObj) {
 		return;
 	}
 	const uint8_t* oam = nds->oam + (b ? 0x400 : 0);

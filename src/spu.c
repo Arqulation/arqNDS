@@ -129,6 +129,15 @@ static int32_t loopSamples(const struct Channel* c) {
 }
 
 // Moves a channel on by one sample.
+// Sample data, from main RAM directly (where it nearly always is), else through the ARM7's bus.
+static uint32_t sampleData(struct NDS* nds, uint32_t address, int size) {
+	if ((address >> 24) == 0x02) {
+		const uint8_t* p = &nds->main[address & nds->mainMask & ~(uint32_t) (size - 1)];
+		return size == 1 ? p[0] : size == 2 ? (uint32_t) (p[0] | p[1] << 8) : p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+	}
+	return ndsRead7(nds, address, size);
+}
+
 static void nextSample(struct NDS* nds, int i) {
 	struct Spu* s = nds->spu;
 	struct Channel* c = &s->ch[i];
@@ -158,7 +167,7 @@ static void nextSample(struct NDS* nds, int i) {
 	}
 	c->position++;
 	if (fmt == 2 && c->position == 0) {
-		uint32_t header = ndsRead7(nds, c->source, 4);
+		uint32_t header = sampleData(nds, c->source, 4);
 		c->adpcmValue = (int16_t) header;
 		c->adpcmIndex = (int32_t) ((header >> 16) & 0x7F);
 		if (c->adpcmIndex > 88) {
@@ -189,10 +198,10 @@ static void nextSample(struct NDS* nds, int i) {
 	}
 	switch (fmt) {
 	case 0:
-		c->sample = (int8_t) ndsRead7(nds, c->source + (uint32_t) c->position, 1) << 8;
+		c->sample = (int8_t) sampleData(nds, c->source + (uint32_t) c->position, 1) << 8;
 		break;
 	case 1:
-		c->sample = (int16_t) ndsRead7(nds, c->source + (uint32_t) c->position * 2, 2);
+		c->sample = (int16_t) sampleData(nds, c->source + (uint32_t) c->position * 2, 2);
 		break;
 	case 2: {
 		if (repeat == 1 && c->position == loopSamples(c) && !c->loopSaved) {
@@ -200,7 +209,7 @@ static void nextSample(struct NDS* nds, int i) {
 			c->loopIndex = c->adpcmIndex;
 			c->loopSaved = true;
 		}
-		uint8_t byte = (uint8_t) ndsRead7(nds, c->source + 4 + (uint32_t) c->position / 2, 1);
+		uint8_t byte = (uint8_t) sampleData(nds, c->source + 4 + (uint32_t) c->position / 2, 1);
 		int data = (c->position & 1) ? byte >> 4 : byte & 0xF;
 		int32_t t = adpcmTable[c->adpcmIndex];
 		int32_t diff = t / 8;
