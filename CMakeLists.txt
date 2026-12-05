@@ -42,6 +42,10 @@ target_compile_options(arq_nds PRIVATE -Wall -Wextra -Wno-unused-parameter)
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 	target_compile_options(arq_nds PRIVATE -falign-loops=32 -falign-jumps=32)
 endif()
+# No fused multiply-adds, so the 3D rasterizer's interpolation rounds the same on every host.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+	target_compile_options(arq_nds PRIVATE -ffp-contract=off)
+endif()
 
 add_executable(ndsrun tools/ndsrun.c)
 target_link_libraries(ndsrun arq_nds)
