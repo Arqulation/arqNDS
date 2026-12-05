@@ -10,6 +10,8 @@
 #include "spu.h"
 #include "video.h"
 
+#include <string.h>
+
 // Both CPUs' I/O maps ("DS I/O Maps"). Most registers are handled a halfword at a time with a mask
 // of the bits written, so 8- and 32-bit accesses do what the hardware would; the FIFOs, the card's
 // data port, and the 3D and sound ports take their accesses whole.
@@ -204,9 +206,15 @@ static uint16_t read9(struct NDS* nds, uint32_t a) {
 	if (a >= 0x0E0 && a < 0x0F0) {
 		return half32(nds->io9.dmaFill[(a - 0x0E0) / 4], a);
 	}
-	if (a == 0x246) {
-		// VRAMCNT is write-only; WRAMCNT (247h) reads back.
-		return (uint16_t) (nds->wramControl << 8);
+	if (a >= 0x240 && a < 0x24A) {
+		// VRAMCNT A-I and WRAMCNT read back: GBATEK lists VRAMCNT as write-only, but games save a
+		// bank's setting by reading it and restore it after mapping the bank to the LCDC.
+		uint8_t bytes[10];
+		memcpy(bytes, nds->vramControl, 7);
+		bytes[7] = nds->wramControl;
+		bytes[8] = nds->vramControl[7];
+		bytes[9] = nds->vramControl[8];
+		return (uint16_t) (bytes[a - 0x240] | bytes[a - 0x240 + 1] << 8);
 	}
 	switch (a) {
 	case 0x204:
