@@ -265,6 +265,7 @@ static bool cp14Write(struct NDS* nds, uint32_t opcode, uint32_t value) {
 #define ARM_IRQ_LINE(nds) ndsIrqLine7(nds)
 #define ARM_IRQ_TAKEN(nds, pc) ((void) 0)
 #define ARM_STEP_HOOK(nds) ndsTrace(nds, &(nds)->arm7, 7)
+#define ARM_DECODED(nds, address) (&(nds)->decoded7[((address) >> 1) & (DECODE_SLOTS - 1)])
 #define ARM_STEP_TRAP(nds, pc) ((void) 0)
 #define ARM_CP_READ cp14Read
 #define ARM_CP_WRITE cp14Write

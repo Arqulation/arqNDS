@@ -28,6 +28,10 @@ enum {
 };
 
 enum {
+	DECODE_SLOTS = 1 << 14,
+};
+
+enum {
 	SIZE_MAIN = 4 << 20,
 	SIZE_SHARED_WRAM = 32 << 10,
 	SIZE_ARM7_WRAM = 64 << 10,
@@ -172,6 +176,7 @@ struct Engine2D {
 
 struct Cart;
 struct Dsi;
+struct Inst;
 struct Gpu3D;
 struct Spu;
 
@@ -317,6 +322,10 @@ struct NDS {
 	uint32_t mainMask;
 	uint32_t ie2;
 	uint32_t irqFlags2;
+	// Each CPU's decoded instructions, by address (DECODE_SLOTS each), so code that runs again isn't
+	// decoded again.
+	struct Inst* decoded9;
+	struct Inst* decoded7;
 };
 
 enum Event {

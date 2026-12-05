@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "arm.h"
+
 #include "cart.h"
 #include "dsi.h"
 #include "gpu3d.h"
@@ -19,6 +21,15 @@
 // How far one CPU may run ahead of the other: 32 bus cycles.
 enum { SLICE = 64 };
 
+// Slots start with an address no instruction has, so the first use of each decodes.
+static struct Inst* ndsDecodeSlots(void) {
+	struct Inst* slots = calloc(DECODE_SLOTS, sizeof(struct Inst));
+	for (int i = 0; slots && i < DECODE_SLOTS; ++i) {
+		slots[i].address = 1;
+	}
+	return slots;
+}
+
 struct NDS* ndsCreate(void) {
 	struct NDS* nds = calloc(1, sizeof(*nds));
 	if (!nds) {
@@ -31,9 +42,11 @@ struct NDS* ndsCreate(void) {
 	nds->cp15.cachable = calloc(1, 1 << 20);
 	nds->gpu3d = gpu3dCreate();
 	nds->spu = spuCreate();
+	nds->decoded9 = ndsDecodeSlots();
+	nds->decoded7 = ndsDecodeSlots();
 	nds->audioCapacity = 4096;
 	nds->audio = calloc((size_t) nds->audioCapacity * 2, sizeof(int16_t));
-	if (!nds->main || !nds->vram || !nds->screenTop || !nds->screenBottom || !nds->cp15.cachable || !nds->gpu3d || !nds->spu || !nds->audio) {
+	if (!nds->decoded9 || !nds->decoded7 || !nds->main || !nds->vram || !nds->screenTop || !nds->screenBottom || !nds->cp15.cachable || !nds->gpu3d || !nds->spu || !nds->audio) {
 		ndsDestroy(nds);
 		return NULL;
 	}
@@ -53,6 +66,8 @@ void ndsDestroy(struct NDS* nds) {
 		free(nds->dsi->cameraImage[1]);
 		free(nds->dsi);
 	}
+	free(nds->decoded9);
+	free(nds->decoded7);
 	free(nds->main);
 	free(nds->vram);
 	free(nds->screenTop);
@@ -208,6 +223,8 @@ void ndsReset(struct NDS* nds) {
 	int audioCapacity = nds->audioCapacity;
 	int64_t rtcBase = nds->rtcBase;
 	struct Dsi* dsi = nds->dsi;
+	struct Inst* decoded9 = nds->decoded9;
+	struct Inst* decoded7 = nds->decoded7;
 	uint8_t bios9[SIZE_BIOS9];
 	uint8_t bios7[SIZE_BIOS7];
 	memcpy(bios9, nds->bios9, sizeof(bios9));
@@ -229,6 +246,8 @@ void ndsReset(struct NDS* nds) {
 	nds->audioCapacity = audioCapacity;
 	nds->rtcBase = rtcBase;
 	nds->dsi = dsi;
+	nds->decoded9 = decoded9;
+	nds->decoded7 = decoded7;
 	memcpy(nds->bios9, bios9, sizeof(bios9));
 	memcpy(nds->bios7, bios7, sizeof(bios7));
 	if (firmware) {
