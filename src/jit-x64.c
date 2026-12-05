@@ -90,6 +90,8 @@ struct Gen {
 	uint8_t* indirects[64 + 8];
 	int indirectCount;
 	struct JitEntry* entries;
+	// Where a reading loop goes round again, past its entry's reset.
+	uint8_t* loop;
 };
 
 // movzx eax, ah: AH is register 4 only without a REX prefix.
@@ -767,6 +769,57 @@ static void goOn(struct Gen* g, uint32_t target, bool thumb) {
 	g->exits[g->exitCount++] = link->site;
 }
 
+// A reading loop's branch back: when the registers it writes are as the last pass left them, the
+// time goes to the end of the slice; otherwise they're kept for the next pass, which runs while
+// there's time.
+static void idleLoop(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	struct JitIdle* idle = g->block->idle;
+	uint32_t const pcAt = (in->target & ~1u) + (in->thumb ? 2 : 4);
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) idle);
+	xAluI(e, X_CMP, 1, M(RAX, (int32_t) offsetof(struct JitIdle, valid)), 0);
+	uint8_t* keeps[18];
+	int keepCount = 0;
+	keeps[keepCount++] = xJcc(e, CC_E, NULL);
+	for (int r = 0; r < 15; ++r) {
+		if (idle->written >> r & 1) {
+			xLoad(e, 4, RCX, reg(r));
+			xAluRM(e, X_CMP, 4, RCX, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 4 * (size_t) r)));
+			keeps[keepCount++] = xJcc(e, CC_NE, NULL);
+		}
+	}
+	if (idle->written >> 16 & 1) {
+		xLoad(e, 4, RCX, cpsr());
+		xAluRM(e, X_CMP, 4, RCX, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 64)));
+		keeps[keepCount++] = xJcc(e, CC_NE, NULL);
+	}
+	struct Opnd const time = M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time));
+	xLoad(e, 8, RCX, M(NDS_REG, (int32_t) offsetof(struct NDS, jitUntil)));
+	xAluRM(e, X_CMP, 8, RCX, time);
+	uint8_t* later = xJcc(e, CC_LE, NULL);
+	xStore(e, 8, time, RCX);
+	patchHere(e, later);
+	xStoreI(e, 4, reg(15), pcAt);
+	exitJump(g);
+	for (int i = 0; i < keepCount; ++i) {
+		patchHere(e, keeps[i]);
+	}
+	for (int r = 0; r < 15; ++r) {
+		if (idle->written >> r & 1) {
+			xLoad(e, 4, RCX, reg(r));
+			xStore(e, 4, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 4 * (size_t) r)), RCX);
+		}
+	}
+	xLoad(e, 4, RCX, cpsr());
+	xStore(e, 4, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 64)), RCX);
+	xStoreI(e, 1, M(RAX, (int32_t) offsetof(struct JitIdle, valid)), 1);
+	xStoreI(e, 4, reg(15), pcAt);
+	xLoad(e, 8, RAX, M(NDS_REG, (int32_t) offsetof(struct NDS, jitUntil)));
+	xAluRM(e, X_CMP, 8, RAX, time);
+	g->exits[g->exitCount++] = xJcc(e, CC_LE, NULL);
+	xJmp(e, g->loop);
+}
+
 static void branch(struct Gen* g, const struct Inst* in, const struct Inst* bl1) {
 	struct Emitter* e = &g->e;
 	uint32_t const pc = in->address + (in->thumb ? 4 : 8);
@@ -776,6 +829,10 @@ static void branch(struct Gen* g, const struct Inst* in, const struct Inst* bl1)
 	case I_B:
 		if (in->link) {
 			xStoreI(e, 4, reg(14), in->address + 4);
+		}
+		if (g->block->idle && !in->link && (in->target & ~1u) == g->block->address) {
+			idleLoop(g, in);
+			break;
 		}
 		goOn(g, in->target, in->thumb);
 		break;
@@ -827,8 +884,14 @@ bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* o
 	xMovI64(e, PAGES_REG, (uint64_t) (uintptr_t) pages);
 	xLea(e, 8, CPU_REG, M(RDI, (int32_t) (core ? offsetof(struct NDS, arm7) : offsetof(struct NDS, arm9))));
 	xMovI64(e, TABLE_REG, (uint64_t) (uintptr_t) x->flagsTable);
-	// Coming from another block: leave if this one no longer holds.
+	// Coming from another block: leave if this one no longer holds. A reading loop starts its
+	// passes again.
 	block->linked = e->p;
+	if (block->idle) {
+		xMovI64(e, RAX, (uint64_t) (uintptr_t) block->idle);
+		xStoreI(e, 1, M(RAX, (int32_t) offsetof(struct JitIdle, valid)), 0);
+	}
+	g->loop = e->p;
 	xMovI64(e, RAX, (uint64_t) (uintptr_t) block->valid);
 	xAluI(e, X_CMP, 1, M(RAX, 0), 0);
 	uint8_t* invalid = xJcc(e, CC_E, NULL);

@@ -768,6 +768,20 @@ uint32_t cartRead(struct NDS* nds, uint32_t address, int size) {
 	// ROMCTRL and AUXSPICNT, which games poll, straight from their registers.
 	uint32_t const at = address & 0xFFF;
 	if (at == 0x1A4 && size == 4) {
+		// In Fast mode, a read while the next word is on its way waits for it, as a bus stall
+		// would, and the word comes then, instead of the CPU going round its loop until the
+		// event does.
+		if (nds->fast && (cart->romControl & (1u << 31)) && !(cart->romControl & (1u << 23))) {
+			struct ArmCpu* cpu = cartOwner9(nds) ? &nds->arm9 : &nds->arm7;
+			int64_t const ready = nds->events[EV_CART];
+			if (ready != INT64_MAX) {
+				if (cpu->time < ready) {
+					cpu->time = ready;
+				}
+				ndsUnschedule(nds, EV_CART);
+				cartEvent(nds);
+			}
+		}
 		return cart->romControl;
 	}
 	if (at == 0x1A0 && size == 2) {

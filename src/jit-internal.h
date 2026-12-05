@@ -28,6 +28,16 @@ struct JitLink {
 
 enum { MAX_LINKS = 4 };
 
+// A loop that only reads: a block ending in a branch back to its start, with loads and register
+// operations alone. When the registers it writes (and the flags) come out of a pass as they came
+// out of the one before, nothing changes until the slice ends, so the CPU's time goes there.
+struct JitIdle {
+	// Registers written (bit 16 for the CPSR), and the values after the last pass.
+	uint32_t written;
+	bool valid;
+	uint32_t regs[17];
+};
+
 // What a block's code is compiled from and for.
 struct JitBlockCode {
 	const struct JitInst* insts;
@@ -35,6 +45,8 @@ struct JitBlockCode {
 	// The block's address and whether it still holds (the code leaves when it doesn't).
 	uint32_t address;
 	const bool* valid;
+	// Not NULL for a reading loop.
+	struct JitIdle* idle;
 	// Out: the entry, the entry from another block, and where it may go on.
 	JitCode entry;
 	uint8_t* linked;
