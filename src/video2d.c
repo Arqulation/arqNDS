@@ -161,6 +161,72 @@ static uint32_t paletteColor(struct NDS* nds, bool b, unsigned index, unsigned p
 	return PX_OPAQUE | paletteRgb(nds, b, false, index);
 }
 
+typedef uint32_t u32x4 __attribute__((vector_size(16)));
+
+static inline u32x4 pick(u32x4 mask, u32x4 a, u32x4 b) {
+	return (a & mask) | (b & ~mask);
+}
+
+// Comparisons give all-ones lanes where they hold.
+static inline u32x4 nonzero(u32x4 v) {
+	return (u32x4) (v != 0);
+}
+
+static inline u32x4 equal(u32x4 v, uint32_t n) {
+	return (u32x4) (v == n);
+}
+
+static inline u32x4 load4(const uint32_t* p) {
+	u32x4 v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline u32x4 widen4(const uint8_t* p) {
+	return (u32x4) { p[0], p[1], p[2], p[3] };
+}
+
+typedef uint16_t u16x8 __attribute__((vector_size(16)));
+typedef int32_t i32x4 __attribute__((vector_size(16)));
+
+// Lanes below 64 times factors up to 16 fit in 16 bits, so the multiply can be the 16-bit one
+// (SSE2 and NEON have it; SSE2 has no 32-bit one): the lanes' upper halves are 0 times 0.
+static inline u32x4 mul16(u32x4 a, u32x4 b) {
+	return (u32x4) ((u16x8) a * (u16x8) b);
+}
+
+static inline u32x4 blend4(u32x4 a, u32x4 b, u32x4 fa, u32x4 fb) {
+	u32x4 out = { 0, 0, 0, 0 };
+	for (int s = 0; s < 18; s += 6) {
+		u32x4 c = (mul16((a >> s) & 63, fa) + mul16((b >> s) & 63, fb)) >> 4;
+		out |= pick((u32x4) ((i32x4) c > 63), (u32x4) { 63, 63, 63, 63 }, c) << s;
+	}
+	return out;
+}
+
+static inline u32x4 brighten4(u32x4 a, uint32_t evy, bool up) {
+	u32x4 out = { 0, 0, 0, 0 };
+	u32x4 const y = { evy, evy, evy, evy };
+	for (int s = 0; s < 18; s += 6) {
+		u32x4 c = (a >> s) & 63;
+		c = up ? c + (mul16(63 - c, y) >> 4) : c - (mul16(c, y) >> 4);
+		out |= c << s;
+	}
+	return out;
+}
+
+static inline void fill4(uint32_t* line, uint32_t value) {
+	u32x4 const v = { value, value, value, value };
+	for (int x = 0; x < 256; x += 4) {
+		memcpy(line + x, &v, sizeof(v));
+	}
+}
+
+// Whether every lane is set.
+static inline bool all4(u32x4 v) {
+	return (v[0] & v[1] & v[2] & v[3]) == ~0u;
+}
+
 static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line, uint32_t* out) {
 	uint16_t const control = e->bgcnt[bg];
 	unsigned const width = (control & 0x4000) ? 512 : 256;
@@ -290,6 +356,31 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 	const uint8_t* slot = (kind == AFFINE_EXT && extended) ? bgExtSlot(nds, b, bg, control) : NULL;
 	bool const mosaic = control & 0x40;
 	int const mh = mosaic ? (e->mosaic & 0xF) + 1 : 1;
+	// A direct color bitmap at 1:1 without rotation: a row of VRAM, its colors four at a time.
+	if (kind == BITMAP_DIRECT && pa == 256 && pc == 0 && mh == 1) {
+		int32_t const iy0 = e->bgyNow[i] >> 8;
+		int32_t const ix0 = e->bgxNow[i] >> 8;
+		uint32_t c[256];
+		for (int px = 0; px < 256; ++px) {
+			int32_t ix = ix0 + px, iy = iy0;
+			if (wrap) {
+				ix &= (int32_t) width - 1;
+				iy &= (int32_t) height - 1;
+			} else if (ix < 0 || iy < 0 || ix >= (int32_t) width || iy >= (int32_t) height) {
+				c[px] = 0;
+				continue;
+			}
+			c[px] = bgVram16(nds, b, bitmapBase + ((unsigned) iy * width + (unsigned) ix) * 2);
+		}
+		for (int px = 0; px < 256; px += 4) {
+			u32x4 const v = load4(c + px);
+			u32x4 const rgb = (v & 31) << 1 | ((v >> 5) & 31) << 7 | ((v >> 10) & 31) << 13;
+			u32x4 const shown = nonzero(v & 0x8000);
+			u32x4 const result = (rgb | (uint32_t) PX_OPAQUE) & shown;
+			memcpy(out + px, &result, sizeof(result));
+		}
+		return;
+	}
 	for (int px = 0; px < 256; ++px) {
 		int sx = mh == 1 ? px : px - px % mh;
 		int32_t cx = e->bgxNow[i] + pa * sx;
@@ -585,72 +676,6 @@ static void layers(struct NDS* nds, bool b, struct Engine2D* e, int line, struct
 
 // Four pixels at a time: GCC's vector types, which become NEON on ARM and SSE2 on x86-64. All of it
 // is integer arithmetic, so every host gets the same pixels.
-typedef uint32_t u32x4 __attribute__((vector_size(16)));
-
-static inline u32x4 pick(u32x4 mask, u32x4 a, u32x4 b) {
-	return (a & mask) | (b & ~mask);
-}
-
-// Comparisons give all-ones lanes where they hold.
-static inline u32x4 nonzero(u32x4 v) {
-	return (u32x4) (v != 0);
-}
-
-static inline u32x4 equal(u32x4 v, uint32_t n) {
-	return (u32x4) (v == n);
-}
-
-static inline u32x4 load4(const uint32_t* p) {
-	u32x4 v;
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline u32x4 widen4(const uint8_t* p) {
-	return (u32x4) { p[0], p[1], p[2], p[3] };
-}
-
-typedef uint16_t u16x8 __attribute__((vector_size(16)));
-typedef int32_t i32x4 __attribute__((vector_size(16)));
-
-// Lanes below 64 times factors up to 16 fit in 16 bits, so the multiply can be the 16-bit one
-// (SSE2 and NEON have it; SSE2 has no 32-bit one): the lanes' upper halves are 0 times 0.
-static inline u32x4 mul16(u32x4 a, u32x4 b) {
-	return (u32x4) ((u16x8) a * (u16x8) b);
-}
-
-static inline u32x4 blend4(u32x4 a, u32x4 b, u32x4 fa, u32x4 fb) {
-	u32x4 out = { 0, 0, 0, 0 };
-	for (int s = 0; s < 18; s += 6) {
-		u32x4 c = (mul16((a >> s) & 63, fa) + mul16((b >> s) & 63, fb)) >> 4;
-		out |= pick((u32x4) ((i32x4) c > 63), (u32x4) { 63, 63, 63, 63 }, c) << s;
-	}
-	return out;
-}
-
-static inline u32x4 brighten4(u32x4 a, uint32_t evy, bool up) {
-	u32x4 out = { 0, 0, 0, 0 };
-	u32x4 const y = { evy, evy, evy, evy };
-	for (int s = 0; s < 18; s += 6) {
-		u32x4 c = (a >> s) & 63;
-		c = up ? c + (mul16(63 - c, y) >> 4) : c - (mul16(c, y) >> 4);
-		out |= c << s;
-	}
-	return out;
-}
-
-static inline void fill4(uint32_t* line, uint32_t value) {
-	u32x4 const v = { value, value, value, value };
-	for (int x = 0; x < 256; x += 4) {
-		memcpy(line + x, &v, sizeof(v));
-	}
-}
-
-// Whether every lane is set.
-static inline bool all4(u32x4 v) {
-	return (v[0] & v[1] & v[2] & v[3]) == ~0u;
-}
-
 // Which layers each pixel shows (WININ/WINOUT bits): window 0 over window 1 over the OBJ window
 // over the outside.
 static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, uint8_t* win) {
