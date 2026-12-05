@@ -172,6 +172,25 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 			unsigned const flip = (entry & 0x400) ? 7 : 0;
 			uint32_t const paletteBase = (entry >> 12) * 16;
 			int const n = 8 - (int) (x & 7) < 256 - px ? 8 - (int) (x & 7) : 256 - px;
+			// A whole tile row from the standard palette: its indices at once.
+			if (n == 8 && row && !extended) {
+				const uint32_t* pal = &nds->palette6[b ? 0x200 : 0];
+				if (color256) {
+					for (int i = 0; i < 8; ++i) {
+						unsigned const index = row[(unsigned) i ^ flip];
+						out[px + i] = index ? PX_OPAQUE | pal[index] : 0;
+					}
+				} else {
+					uint32_t const w = row[0] | (uint32_t) row[1] << 8 | (uint32_t) row[2] << 16 | (uint32_t) row[3] << 24;
+					pal += paletteBase;
+					for (int i = 0; i < 8; ++i) {
+						unsigned const index = (w >> (4 * ((unsigned) i ^ flip))) & 15;
+						out[px + i] = index ? PX_OPAQUE | pal[index] : 0;
+					}
+				}
+				px += 8;
+				continue;
+			}
 			for (int i = 0; i < n; ++i) {
 				unsigned const tx = ((x & 7) + (unsigned) i) ^ flip;
 				unsigned index = 0;
