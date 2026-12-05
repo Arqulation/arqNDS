@@ -285,7 +285,11 @@ void arm7Reset(struct NDS* nds, uint32_t entry) {
 	cpu->r[13] = 0x0380FD80;
 	cpu->r[12] = entry;
 	cpu->r[14] = entry;
-	cpu->r[15] = entry;
+	// Entered by BX: bit0 of the header's entry point selects THUMB ("BIOS Reset Functions").
+	if (entry & 1) {
+		cpu->cpsr |= 0x20;
+	}
+	cpu->r[15] = entry & ~1u;
 	arm7_stepReload(nds);
 }
 

@@ -93,9 +93,11 @@ void cp15Reset(struct NDS* nds) {
 	uint8_t* table = c->cachable;
 	memset(c, 0, sizeof(*c));
 	c->cachable = table;
-	// As SWI SoftReset sets it ("BIOS Reset Functions"): DTCM on at 0800000h, high vectors.
+	// DTCM on, high vectors. At cartridge boot the ARM9's stacks are at 3002F7Ch, 3003F80h and
+	// 3003FC0h ("BIOS RAM Usage") while the shared WRAM belongs to the ARM7, so the firmware leaves
+	// the 16K DTCM at 3000000h.
 	c->control = 0x00012078;
-	c->dtcmSetting = 0x0080000A;
+	c->dtcmSetting = 0x0300000A;
 	c->itcmSetting = 0x00000020;
 	cp15Update(nds);
 }
@@ -657,7 +659,11 @@ void arm9Reset(struct NDS* nds, uint32_t entry) {
 	cpu->r[13] = 0x03002F7C;
 	cpu->r[12] = entry;
 	cpu->r[14] = entry;
-	cpu->r[15] = entry;
+	// Entered by BX: bit0 of the header's entry point selects THUMB ("BIOS Reset Functions").
+	if (entry & 1) {
+		cpu->cpsr |= 0x20;
+	}
+	cpu->r[15] = entry & ~1u;
 	arm9_stepReload(nds);
 }
 
