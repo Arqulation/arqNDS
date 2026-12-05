@@ -14,6 +14,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "the drawing code copies little-endian VRAM halfwords as they are"
+#endif
+
 // The two 2D engines, a line at a time ("DS Video" and the GBA's LCD chapters it builds on): BGs in
 // text, affine, extended and bitmap modes, 3D as engine A's BG0, OBJs, windows, mosaic, color
 // special effects, master brightness, VRAM display mode and display capture.
@@ -106,6 +110,17 @@ static uint8_t bgVram8(struct NDS* nds, bool b, uint32_t offset) {
 	return p ? *p : 0;
 }
 
+void video2dPaletteWritten(struct NDS* nds, uint32_t offset, int size) {
+	for (uint32_t at = offset & ~1u; at < offset + (uint32_t) size; at += 2) {
+		nds->palette6[at / 2] = rgb6(read16(nds->palette + at));
+	}
+}
+
+// A standard palette color in 18-bit RGB.
+static inline uint32_t paletteRgb(const struct NDS* nds, bool b, bool obj, unsigned index) {
+	return nds->palette6[(b ? 0x200 : 0) + (obj ? 0x100 : 0) + (index & 0xFF)];
+}
+
 static uint16_t standardColor(struct NDS* nds, bool b, bool obj, unsigned index) {
 	const uint8_t* pal = nds->palette + (b ? 0x400 : 0) + (obj ? 0x200 : 0);
 	return read16(pal + (index & 0xFF) * 2);
@@ -128,7 +143,7 @@ static uint32_t paletteColor(struct NDS* nds, bool b, unsigned index, unsigned p
 		}
 		return PX_OPAQUE | rgb6(read16(slot + (palette * 256 + index) * 2));
 	}
-	return PX_OPAQUE | rgb6(standardColor(nds, b, false, index));
+	return PX_OPAQUE | paletteRgb(nds, b, false, index);
 }
 
 static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line, uint32_t* out) {
@@ -168,7 +183,7 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 				} else if (color256) {
 					out[px + i] = paletteColor(nds, b, index, entry >> 12, extended, slot);
 				} else {
-					out[px + i] = PX_OPAQUE | rgb6(standardColor(nds, b, false, paletteBase + index));
+					out[px + i] = PX_OPAQUE | paletteRgb(nds, b, false, paletteBase + index);
 				}
 			}
 			px += n;
@@ -203,7 +218,7 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 		if (color256) {
 			out[px] = paletteColor(nds, b, index, entry >> 12, extended, slot);
 		} else {
-			out[px] = PX_OPAQUE | rgb6(standardColor(nds, b, false, (entry >> 12) * 16 + index));
+			out[px] = PX_OPAQUE | paletteRgb(nds, b, false, (entry >> 12) * 16 + index);
 		}
 	}
 }
@@ -258,7 +273,7 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 		case AFFINE: {
 			uint8_t tile = bgVram8(nds, b, screenBase + (uy >> 3) * (width >> 3) + (ux >> 3));
 			uint8_t index = bgVram8(nds, b, charBase + tile * 64u + (uy & 7) * 8 + (ux & 7));
-			out[px] = index ? PX_OPAQUE | rgb6(standardColor(nds, b, false, index)) : 0;
+			out[px] = index ? PX_OPAQUE | paletteRgb(nds, b, false, index) : 0;
 			break;
 		}
 		case AFFINE_EXT: {
@@ -276,7 +291,7 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 		}
 		case BITMAP256: {
 			uint8_t index = bgVram8(nds, b, bitmapBase + uy * width + ux);
-			out[px] = index ? PX_OPAQUE | rgb6(standardColor(nds, b, false, index)) : 0;
+			out[px] = index ? PX_OPAQUE | paletteRgb(nds, b, false, index) : 0;
 			break;
 		}
 		case BITMAP_DIRECT: {
@@ -286,7 +301,7 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 		}
 		case BITMAP_LARGE: {
 			uint8_t index = bgVram8(nds, b, uy * width + ux);
-			out[px] = index ? PX_OPAQUE | rgb6(standardColor(nds, b, false, index)) : 0;
+			out[px] = index ? PX_OPAQUE | paletteRgb(nds, b, false, index) : 0;
 			break;
 		}
 		}
@@ -585,6 +600,13 @@ static inline u32x4 brighten4(u32x4 a, uint32_t evy, bool up) {
 	return out;
 }
 
+static inline void fill4(uint32_t* line, uint32_t value) {
+	u32x4 const v = { value, value, value, value };
+	for (int x = 0; x < 256; x += 4) {
+		memcpy(line + x, &v, sizeof(v));
+	}
+}
+
 // Whether every lane is set.
 static inline bool all4(u32x4 v) {
 	return (v[0] & v[1] & v[2] & v[3]) == ~0u;
@@ -634,7 +656,7 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 	struct Line* l = &lines[b];
 	layers(nds, b, e, line, l);
 	uint32_t const dispcnt = e->dispcnt;
-	uint32_t const backdrop = PX_OPAQUE | rgb6(standardColor(nds, b, false, 0));
+	uint32_t const backdrop = PX_OPAQUE | paletteRgb(nds, b, false, 0);
 	uint16_t const bldcnt = e->bldcnt;
 	int const effect = (bldcnt >> 6) & 3;
 	uint32_t eva = e->bldalpha & 0x1F, evb = (e->bldalpha >> 8) & 0x1F, evy = e->bldy & 0x1F;
@@ -833,32 +855,37 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 	int const displayMode = (e.dispcnt >> 16) & 3;
 	int const readBank = (e.dispcnt >> 18) & 3;
 	uint32_t const readOffset = displayMode == 2 ? 0 : ((job->dispcapcnt >> 26) & 3) * 0x8000;
-	for (int x = 0; x < 256; ++x) {
-		vramLine[x] = read16(nds->vram + readBank * 0x20000 + ((readOffset + (uint32_t) (line * 256 + x) * 2) & 0x1FFFF));
+	// The VRAM line, for VRAM display and capture source B: 512 bytes, wrapping in the bank.
+	if (displayMode == 2 || job->capturing) {
+		uint32_t const at = (readOffset + (uint32_t) line * 512) & 0x1FFFF;
+		uint32_t const first = at + 512 <= 0x20000 ? 512 : 0x20000 - at;
+		const uint8_t* bank = nds->vram + readBank * 0x20000;
+		memcpy(vramLine, bank + at, first);
+		memcpy((uint8_t*) vramLine + first, bank, 512 - first);
 	}
 	if ((displayMode == 1 || job->capturing) && (job->powcnt1 & 2)) {
 		compose(nds, false, &e, line, graphics);
 	} else {
-		for (int x = 0; x < 256; ++x) {
-			graphics[x] = 0x3FFFF;
-		}
+		fill4(graphics, 0x3FFFF);
 	}
 	uint32_t a[256];
-	for (int x = 0; x < 256; ++x) {
-		switch (displayMode) {
-		case 0:
-			a[x] = 0x3FFFF;
-			break;
-		case 1:
-			a[x] = graphics[x];
-			break;
-		case 2:
-			a[x] = rgb6(vramLine[x]);
-			break;
-		default:
-			a[x] = 0;
-			break;
+	switch (displayMode) {
+	case 0:
+		fill4(a, 0x3FFFF);
+		break;
+	case 1:
+		memcpy(a, graphics, sizeof(a));
+		break;
+	case 2:
+		for (int x = 0; x < 256; x += 4) {
+			u32x4 const c = { vramLine[x], vramLine[x + 1], vramLine[x + 2], vramLine[x + 3] };
+			u32x4 const v = (c & 31) << 1 | ((c >> 5) & 31) << 7 | ((c >> 10) & 31) << 13;
+			memcpy(a + x, &v, sizeof(v));
 		}
+		break;
+	default:
+		fill4(a, 0);
+		break;
 	}
 	if (job->capturing) {
 		capture(nds, job->dispcapcnt, line, graphics, vramLine);
@@ -877,9 +904,7 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 	if (((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200)) {
 		compose(nds, true, &e, line, bl);
 	} else {
-		for (int x = 0; x < 256; ++x) {
-			bl[x] = 0x3FFFF;
-		}
+		fill4(bl, 0x3FFFF);
 	}
 	masterBright(&e, bl);
 	toRgb888(bl, outB);

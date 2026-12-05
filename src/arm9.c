@@ -464,6 +464,7 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		if (size > 1) {
 			video2dSync(nds);
 			storeSized(&nds->palette[address & (SIZE_PALETTE - 1)], value, size);
+			video2dPaletteWritten(nds, address & (SIZE_PALETTE - 1), size);
 		}
 		return;
 	case 0x06: {

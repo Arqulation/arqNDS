@@ -1544,6 +1544,9 @@ struct Span {
 	double iw, r, g, b, s, t, depth;
 };
 
+// Four 32-bit lanes (SSE2, NEON).
+typedef uint32_t u32x4 __attribute__((vector_size(16)));
+
 // Two doubles at a time (SSE2 on x86-64, NEON on AArch64): each lane rounds as the same scalar
 // operation would.
 typedef double f64x2 __attribute__((vector_size(16)));
@@ -1809,7 +1812,9 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 					g->depthBuf[y][x] = depth;
 				}
 			} else {
-				debugWriter[y][x] = (int16_t) debugPolygon;
+				if (debug3d.dump) {
+					debugWriter[y][x] = (int16_t) debugPolygon;
+				}
 				g->frame[y][x] = pack(r, gr, b, 31);
 				g->depthBuf[y][x] = depth;
 				g->attrId[y][x] = (uint8_t) id;
@@ -1849,27 +1854,34 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 	uint32_t const clearDepth = rearDepth(g);
 	if (phase == 0) {
 		// The rear plane: CLEAR_COLOR and CLEAR_DEPTH, or bitmaps in texture slots 2 and 3.
-	for (int y = top; y <= bottom; ++y) {
-			for (int x = 0; x < 256; ++x) {
-				debugWriter[y][x] = -1;
-				if (d3 & 0x4000) {
-					int bx = (x + (g->r.clearOffset & 0xFF)) & 255;
-					int by = (y + ((g->r.clearOffset >> 8) & 0xFF)) & 255;
-					uint32_t off = (uint32_t) (by * 256 + bx) * 2;
-					uint16_t c = texWord16(nds, 0x40000 + off);
-					uint16_t dd = texWord16(nds, 0x60000 + off);
-					uint32_t d = dd & 0x7FFFu;
-					g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
-					g->depthBuf[y][x] = d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
-					g->flags[y][x] = (dd & 0x8000) ? F_FOG : 0;
-				} else {
-					g->frame[y][x] = pack(expand(cc & 0x1F), expand((cc >> 5) & 0x1F), expand((cc >> 10) & 0x1F), clearAlpha);
-					g->depthBuf[y][x] = clearDepth;
-					g->flags[y][x] = (cc & 0x8000) ? F_FOG : 0;
+		uint32_t const plain = pack(expand(cc & 0x1F), expand((cc >> 5) & 0x1F), expand((cc >> 10) & 0x1F), clearAlpha);
+		for (int y = top; y <= bottom; ++y) {
+			if (debug3d.dump) {
+				memset(debugWriter[y], 0xFF, sizeof(debugWriter[y]));
+			}
+			memset(g->attrId[y], clearId, sizeof(g->attrId[y]));
+			memset(g->transId[y], 0xFF, sizeof(g->transId[y]));
+			memset(g->stencil[y], 0, sizeof(g->stencil[y]));
+			if (!(d3 & 0x4000)) {
+				u32x4 const color = { plain, plain, plain, plain };
+				u32x4 const depth = { clearDepth, clearDepth, clearDepth, clearDepth };
+				for (int x = 0; x < 256; x += 4) {
+					memcpy(&g->frame[y][x], &color, sizeof(color));
+					memcpy(&g->depthBuf[y][x], &depth, sizeof(depth));
 				}
-				g->attrId[y][x] = (uint8_t) clearId;
-				g->transId[y][x] = 0xFF;
-				g->stencil[y][x] = 0;
+				memset(g->flags[y], (cc & 0x8000) ? F_FOG : 0, sizeof(g->flags[y]));
+				continue;
+			}
+			for (int x = 0; x < 256; ++x) {
+				int bx = (x + (g->r.clearOffset & 0xFF)) & 255;
+				int by = (y + ((g->r.clearOffset >> 8) & 0xFF)) & 255;
+				uint32_t off = (uint32_t) (by * 256 + bx) * 2;
+				uint16_t c = texWord16(nds, 0x40000 + off);
+				uint16_t dd = texWord16(nds, 0x60000 + off);
+				uint32_t d = dd & 0x7FFFu;
+				g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
+				g->depthBuf[y][x] = d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
+				g->flags[y][x] = (dd & 0x8000) ? F_FOG : 0;
 			}
 		}
 		for (int i = 0; i < g->orderCount; ++i) {
