@@ -261,28 +261,31 @@ static int32_t factor7(uint32_t v) {
 	return v == 127 ? 128 : (int32_t) v;
 }
 
-void spuEvent(struct NDS* nds, int64_t when) {
+// One sample: the channels on by 1024 bus cycles, mixed, captured and output.
+static void mixSample(struct NDS* nds) {
 	struct Spu* s = nds->spu;
-	ndsSchedule(nds, EV_SPU, when + SAMPLE_PERIOD);
 	// Half the bus clock over 1024 bus cycles.
 	for (int i = 0; i < 16; ++i) {
-		runChannel(nds, i, 512);
+		if (s->ch[i].active) {
+			runChannel(nds, i, 512);
+		}
 	}
 	// Each channel through its volume, divider and panning, to 16.8 bits ("Channel/Mixer
-	// Bit-Widths").
+	// Bit-Widths"); a stopped channel without Hold gives nothing.
 	static const int shifts[4] = { 0, 1, 2, 4 };
 	int64_t left[16], right[16];
 	for (int i = 0; i < 16; ++i) {
 		struct Channel* c = &s->ch[i];
+		if (!c->active && !(c->control & 0x8000)) {
+			left[i] = right[i] = 0;
+			continue;
+		}
 		// 16.4 after the divider, 16.11 after the volume, 16.18 after panning, 16.8 kept.
 		int64_t v = ((int64_t) c->sample << 4) >> shifts[(c->control >> 8) & 3];
 		v *= factor7(c->control);
 		int32_t const pan = factor7(c->control >> 16);
 		left[i] = (v * (128 - pan)) >> 10;
 		right[i] = (v * pan) >> 10;
-		if (!c->active && !(c->control & 0x8000)) {
-			left[i] = right[i] = 0;
-		}
 	}
 	// Channels 1 and 3 can be left out of the mixer.
 	bool const skip1 = s->soundcnt & 0x1000, skip3 = s->soundcnt & 0x2000;
@@ -386,6 +389,17 @@ void spuEvent(struct NDS* nds, int64_t when) {
 		nds->audio[nds->audioCount * 2] = (int16_t) left16;
 		nds->audio[nds->audioCount * 2 + 1] = (int16_t) right16;
 		nds->audioCount++;
+	}
+}
+
+// Fast mode makes its samples eight at a time.
+enum { FAST_SAMPLES = 8 };
+
+void spuEvent(struct NDS* nds, int64_t when) {
+	int const samples = nds->fast ? FAST_SAMPLES : 1;
+	ndsSchedule(nds, EV_SPU, when + (int64_t) samples * SAMPLE_PERIOD);
+	for (int i = 0; i < samples; ++i) {
+		mixSample(nds);
 	}
 }
 
