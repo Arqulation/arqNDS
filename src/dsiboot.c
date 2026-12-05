@@ -455,6 +455,69 @@ static void name83(char out[11], const char* base, const char* extension) {
 	}
 }
 
+// A new save file comes formatted, as the DSi software formats one (FAT12, the layout the
+// titles' own formatter writes): 512-byte sectors and clusters, two FATs, 32 root entries, and a
+// CHS geometry around the cube root of the sector count that sets the volume size. The drive
+// number is the device's letter (G for private.sav, H for public.sav) counted from A.
+static void formatSave(uint8_t* image, uint32_t size, uint8_t drive) {
+	memset(image, 0, size);
+	uint32_t const sectors = size / 0x200;
+	if (sectors < 8) {
+		return;
+	}
+	uint32_t c = 1;
+	while ((c + 1) * (c + 1) * (c + 1) <= sectors) {
+		++c;
+	}
+	uint32_t perTrack = c, heads = c;
+	if (c * c * (c + 1) <= sectors) {
+		perTrack = c + 1;
+	}
+	if (c * (c + 1) * (c + 1) <= sectors) {
+		heads = c + 1;
+	}
+	uint32_t const total = c * heads * perTrack;
+	uint32_t perCluster = 1;
+	uint32_t fatSectors = 1;
+	for (;;) {
+		uint32_t const clusters = (total - 1 - 2 * fatSectors - 2) / perCluster;
+		if (clusters > 4084 && perCluster < 128) {
+			perCluster *= 2;
+			continue;
+		}
+		uint32_t const need = ((clusters + 2) * 3 / 2 + 0x1FF) / 0x200;
+		if (need <= fatSectors) {
+			break;
+		}
+		fatSectors = need;
+	}
+	static const uint8_t start[3] = { 0xE9, 0x00, 0x00 };
+	memcpy(image, start, 3);
+	memcpy(image + 3, "E       ", 8);
+	write16(image + 0x0B, 0x200);
+	image[0x0D] = (uint8_t) perCluster;
+	write16(image + 0x0E, 1);
+	image[0x10] = 2;
+	write16(image + 0x11, 32);
+	write16(image + 0x13, (uint16_t) total);
+	image[0x15] = 0xF8;
+	write16(image + 0x16, (uint16_t) fatSectors);
+	write16(image + 0x18, (uint16_t) perTrack);
+	write16(image + 0x1A, (uint16_t) heads);
+	image[0x24] = drive;
+	image[0x26] = 0x29;
+	write32(image + 0x27, 0x12345678);
+	memcpy(image + 0x2B, "V          ", 11);
+	image[0x1FE] = 0x55;
+	image[0x1FF] = 0xAA;
+	for (uint32_t f = 0; f < 2; ++f) {
+		uint8_t* fat = image + 0x200 * (1 + f * fatSectors);
+		fat[0] = 0xF8;
+		fat[1] = 0xFF;
+		fat[2] = 0xFF;
+	}
+}
+
 // The title on the eMMC: TITLE\000300tt\4ggggggg\CONTENT\<app> and DATA\PUBLIC.SAV, PRIVATE.SAV
 // ("DSi SD/MMC DSiware Files on Internal eMMC Storage"). An installed title keeps its saves; the
 // .app becomes the one being run.
@@ -509,7 +572,14 @@ static bool installTitle(struct Fat* f, const uint8_t* rom, uint32_t romSize, ch
 		if (findFile(f, data, name, &c, &have) && have == size) {
 			continue;
 		}
-		if (!putFile(f, data, name, NULL, size)) {
+		uint8_t* image = malloc(size);
+		if (!image) {
+			return false;
+		}
+		formatSave(image, size, i == 0 ? 7 : 6);
+		bool const ok = putFile(f, data, name, image, size);
+		free(image);
+		if (!ok) {
 			return false;
 		}
 	}
