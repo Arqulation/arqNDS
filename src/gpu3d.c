@@ -9,6 +9,8 @@
 #include "nds.h"
 
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,6 +50,8 @@ struct Polygon {
 	int minY, maxY;
 };
 
+enum { MAX_BANDS = 8, SPINS = 4000, YIELDS = 2000 };
+
 struct RenderThread {
 	struct NDS* nds;
 	bool enabled;
@@ -57,6 +61,17 @@ struct RenderThread {
 	pthread_t thread;
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
+	// Bands of lines drawn at once: the rendering thread draws the first, helpers the others.
+	int bands;
+	int helpers;
+	pthread_t helper[MAX_BANDS];
+	int phase;
+	atomic_uint generation;
+	atomic_uint finished;
+	atomic_int sleeping;
+	atomic_bool stop;
+	pthread_mutex_t bandMutex;
+	pthread_cond_t bandCond;
 };
 
 struct Gpu3D {
@@ -141,6 +156,9 @@ struct Gpu3D {
 	// A frame renders on its own thread from line 214 until the next frame needs it.
 	struct RenderThread* thread;
 	bool inFlight;
+	// The polygons in the order they're drawn: opaque ones as sent, then translucent ones.
+	const struct Polygon* order[MAX_POLYGONS];
+	int orderCount;
 
 	// The rendered frame: RGB666 with alpha in bits 24-28.
 	uint32_t frame[192][256];
@@ -168,6 +186,9 @@ struct Gpu3D* gpu3dCreate(void) {
 	}
 	const char* env = getenv("NDS_3D_THREAD");
 	g->thread->enabled = !env || atoi(env) != 0;
+	const char* bands = getenv("NDS_3D_BANDS");
+	g->thread->bands = bands ? atoi(bands) : 4;
+	g->thread->bands = g->thread->bands < 1 ? 1 : g->thread->bands > MAX_BANDS ? MAX_BANDS : g->thread->bands;
 	return g;
 }
 
@@ -176,6 +197,18 @@ void gpu3dDestroy(struct Gpu3D* g) {
 		return;
 	}
 	struct RenderThread* t = g->thread;
+	if (t && t->helpers) {
+		pthread_mutex_lock(&t->bandMutex);
+		atomic_store(&t->stop, true);
+		atomic_fetch_add(&t->generation, 1);
+		pthread_cond_broadcast(&t->bandCond);
+		pthread_mutex_unlock(&t->bandMutex);
+		for (int i = 0; i < t->helpers; ++i) {
+			pthread_join(t->helper[i], NULL);
+		}
+		pthread_mutex_destroy(&t->bandMutex);
+		pthread_cond_destroy(&t->bandCond);
+	}
 	if (t && t->started) {
 		pthread_mutex_lock(&t->mutex);
 		while (t->pending) {
@@ -1320,7 +1353,7 @@ static void readDebug3d(void) {
 	debug3d.noEdge = getenv("NDS_NO_EDGE") != NULL;
 }
 
-static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
+static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint16_t const d3 = g->r.disp3dcnt;
 	uint32_t const attr = p->attr;
@@ -1349,7 +1382,9 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 	if (small && p->maxY <= 191 && p->maxY > p->minY) {
 		bottom = p->maxY - 1;
 	}
-	for (int y = top; y <= bottom; ++y) {
+	int const first = top > bandTop ? top : bandTop;
+	int const last = bottom < bandBottom ? bottom : bandBottom;
+	for (int y = first; y <= last; ++y) {
 		// The polygon's extent on this line, from where its edges cross it. An edge that moves more
 		// than a pixel per line (x-major) covers every pixel it passes on the line, so polygons that
 		// meet along such edges leave no gaps.
@@ -1554,91 +1589,60 @@ static int compareTranslucent(const void* a, const void* b) {
 	return pa < pb ? -1 : pa > pb;
 }
 
-static void renderFrame(struct NDS* nds) {
+// The rear plane's depth and ID, which edge marking also compares against at the screen edges.
+static uint32_t rearDepth(const struct Gpu3D* g) {
+	uint32_t const cd = g->r.clearDepth & 0x7FFF;
+	return cd * 0x200 + ((cd + 1) / 0x8000) * 0x1FF;
+}
+
+// Draws the lines from top to bottom: the rear plane, then the polygons in order (phase 0), or
+// edge marking and fog once every band has its polygons (phase 1).
+static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 	struct Gpu3D* g = nds->gpu3d;
-	int const buf = g->r.buffer;
 	uint16_t const d3 = g->r.disp3dcnt;
-	// The rear plane: CLEAR_COLOR and CLEAR_DEPTH, or bitmaps in texture slots 2 and 3.
 	uint32_t const cc = g->r.clearColor;
 	int const clearAlpha = (int) ((cc >> 16) & 0x1F);
 	int const clearId = (int) ((cc >> 24) & 0x3F);
-	uint32_t const cd = g->r.clearDepth & 0x7FFF;
-	uint32_t const clearDepth = cd * 0x200 + ((cd + 1) / 0x8000) * 0x1FF;
-	for (int y = 0; y < 192; ++y) {
-		for (int x = 0; x < 256; ++x) {
-			debugWriter[y][x] = -1;
-			if (d3 & 0x4000) {
-				int bx = (x + (g->r.clearOffset & 0xFF)) & 255;
-				int by = (y + ((g->r.clearOffset >> 8) & 0xFF)) & 255;
-				uint32_t off = (uint32_t) (by * 256 + bx) * 2;
-				uint16_t c = texWord16(nds, 0x40000 + off);
-				uint16_t dd = texWord16(nds, 0x60000 + off);
-				uint32_t d = dd & 0x7FFFu;
-				g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
-				g->depthBuf[y][x] = d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
-				g->flags[y][x] = (dd & 0x8000) ? F_FOG : 0;
-			} else {
-				g->frame[y][x] = pack(expand(cc & 0x1F), expand((cc >> 5) & 0x1F), expand((cc >> 10) & 0x1F), clearAlpha);
-				g->depthBuf[y][x] = clearDepth;
-				g->flags[y][x] = (cc & 0x8000) ? F_FOG : 0;
-			}
-			g->attrId[y][x] = (uint8_t) clearId;
-			g->transId[y][x] = 0xFF;
-			g->stencil[y][x] = 0;
-		}
-	}
-	int const count = g->polyCount[buf];
-	struct Polygon* polys = g->polys[buf];
-	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
-		for (int i = 0; i < count; ++i) {
-			const struct Polygon* pp = &polys[i];
-			fprintf(stderr, "poly %d attr %08x tex %08x pal %04x n %d:", i, pp->attr, pp->texParam, pp->palette, pp->count);
-			for (int k = 0; k < pp->count; ++k) {
-				const struct Vertex* v = &pp->v[k];
-				fprintf(stderr, " [%d,%d d%06x | %d %d %d %d | c%d,%d,%d st%d,%d]", v->sx, v->sy, v->depth, v->x, v->y, v->z, v->w, v->r, v->g, v->b, v->s, v->t);
-			}
-			fprintf(stderr, "\n");
-		}
-	}
-	if (debug3d.log) {
-		int opaque = 0, shadows = 0;
-		for (int i = 0; i < count; ++i) {
-			opaque += !polys[i].translucent;
-			shadows += ((polys[i].attr >> 4) & 3) == 3;
-		}
-		fprintf(stderr, "3d frame %u: %d polygons (%d opaque, %d shadow), clear %08x depth %04x, disp3dcnt %04x, viewport %08x | commands %u vertices %u culled %u far %u clipped %u swaps %u fifo %d swapPending %d\n", g->r.frame, count, opaque, shadows, g->r.clearColor, g->r.clearDepth, d3, g->viewport, debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps, g->fifoCount, g->swapPending);
-	}
-	// Opaque polygons in order, then the translucent ones.
-	static const struct Polygon* translucent[MAX_POLYGONS];
-	int nt = 0;
-	for (int i = 0; i < count; ++i) {
-		if (polys[i].translucent || ((polys[i].attr >> 4) & 3) == 3) {
-			translucent[nt++] = &polys[i];
-		} else {
-			debugPolygon = i;
-			renderPolygon(nds, &polys[i]);
-		}
-	}
-	if (!g->manualSort[buf]) {
-		qsort(translucent, (size_t) nt, sizeof(translucent[0]), compareTranslucent);
-	}
-	for (int i = 0; i < nt; ++i) {
-		renderPolygon(nds, translucent[i]);
-	}
-	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
-		FILE* f = fopen("writers.txt", "w");
-		for (int y = 0; y < 192; ++y) {
+	uint32_t const clearDepth = rearDepth(g);
+	if (phase == 0) {
+		// The rear plane: CLEAR_COLOR and CLEAR_DEPTH, or bitmaps in texture slots 2 and 3.
+	for (int y = top; y <= bottom; ++y) {
 			for (int x = 0; x < 256; ++x) {
-				fprintf(f, "%d %d %d %06x id %d d %06x fl %d\n", x, y, debugWriter[y][x], g->frame[y][x] & 0x3FFFF, g->attrId[y][x], g->depthBuf[y][x], g->flags[y][x]);
+				debugWriter[y][x] = -1;
+				if (d3 & 0x4000) {
+					int bx = (x + (g->r.clearOffset & 0xFF)) & 255;
+					int by = (y + ((g->r.clearOffset >> 8) & 0xFF)) & 255;
+					uint32_t off = (uint32_t) (by * 256 + bx) * 2;
+					uint16_t c = texWord16(nds, 0x40000 + off);
+					uint16_t dd = texWord16(nds, 0x60000 + off);
+					uint32_t d = dd & 0x7FFFu;
+					g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
+					g->depthBuf[y][x] = d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
+					g->flags[y][x] = (dd & 0x8000) ? F_FOG : 0;
+				} else {
+					g->frame[y][x] = pack(expand(cc & 0x1F), expand((cc >> 5) & 0x1F), expand((cc >> 10) & 0x1F), clearAlpha);
+					g->depthBuf[y][x] = clearDepth;
+					g->flags[y][x] = (cc & 0x8000) ? F_FOG : 0;
+				}
+				g->attrId[y][x] = (uint8_t) clearId;
+				g->transId[y][x] = 0xFF;
+				g->stencil[y][x] = 0;
 			}
 		}
-		fclose(f);
+		for (int i = 0; i < g->orderCount; ++i) {
+			const struct Polygon* poly = g->order[i];
+			if (poly->maxY >= top && poly->minY <= bottom) {
+				debugPolygon = (int) (poly - g->polys[g->r.buffer]);
+				renderPolygon(nds, poly, top, bottom);
+			}
+		}
+		return;
 	}
 	// Edge marking: opaque polygon edges next to a pixel of another ID further away; at the screen
 	// edges, against the rear plane's ID.
 	if ((d3 & 0x20) && !debug3d.noEdge) {
 		static const int dx[4] = { -1, 1, 0, 0 }, dy[4] = { 0, 0, -1, 1 };
-		for (int y = 0; y < 192; ++y) {
+		for (int y = top; y <= bottom; ++y) {
 			for (int x = 0; x < 256; ++x) {
 				if (!(g->flags[y][x] & F_EDGE)) {
 					continue;
@@ -1681,7 +1685,7 @@ static void renderFrame(struct NDS* nds) {
 		uint32_t const fc = g->r.fogColor;
 		int const fr = expand(fc & 0x1F), fg = expand((fc >> 5) & 0x1F), fb = expand((fc >> 10) & 0x1F);
 		int const fa = (int) ((fc >> 16) & 0x1F);
-		for (int y = 0; y < 192; ++y) {
+		for (int y = top; y <= bottom; ++y) {
 			for (int x = 0; x < 256; ++x) {
 				if (!(g->flags[y][x] & F_FOG)) {
 					continue;
@@ -1712,6 +1716,155 @@ static void renderFrame(struct NDS* nds) {
 			}
 		}
 	}
+}
+
+static void relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+	__asm__ volatile("yield");
+#endif
+}
+
+static void bandLines(int band, int bands, int* top, int* bottom) {
+	*top = 192 * band / bands;
+	*bottom = 192 * (band + 1) / bands - 1;
+}
+
+struct Helper {
+	struct RenderThread* t;
+	int band;
+};
+
+static struct Helper helperArgs[MAX_BANDS];
+
+static void* bandHelper(void* argument) {
+	struct Helper* h = argument;
+	struct RenderThread* t = h->t;
+	unsigned seen = 0;
+	for (;;) {
+		unsigned now;
+		int spins = 0;
+		while ((now = atomic_load_explicit(&t->generation, memory_order_acquire)) == seen) {
+			if (++spins < SPINS) {
+				relax();
+			} else if (spins < SPINS + YIELDS) {
+				sched_yield();
+			} else {
+				pthread_mutex_lock(&t->bandMutex);
+				atomic_fetch_add(&t->sleeping, 1);
+				while (atomic_load(&t->generation) == seen) {
+					pthread_cond_wait(&t->bandCond, &t->bandMutex);
+				}
+				atomic_fetch_sub(&t->sleeping, 1);
+				pthread_mutex_unlock(&t->bandMutex);
+			}
+		}
+		seen = now;
+		if (atomic_load(&t->stop)) {
+			return NULL;
+		}
+		int top, bottom;
+		bandLines(h->band, t->bands, &top, &bottom);
+		renderBand(t->nds, top, bottom, t->phase);
+		atomic_fetch_add_explicit(&t->finished, 1, memory_order_release);
+	}
+}
+
+// Runs a phase over all the bands, and returns when every band has done it.
+static void bandsRun(struct NDS* nds, int phase) {
+	struct RenderThread* t = nds->gpu3d->thread;
+	if (t->bands > 1 && !t->helpers) {
+		t->nds = nds;
+		pthread_mutex_init(&t->bandMutex, NULL);
+		pthread_cond_init(&t->bandCond, NULL);
+		for (int i = 1; i < t->bands; ++i) {
+			helperArgs[i] = (struct Helper) { t, i };
+			if (pthread_create(&t->helper[t->helpers], NULL, bandHelper, &helperArgs[i]) != 0) {
+				break;
+			}
+			++t->helpers;
+		}
+		t->bands = t->helpers + 1;
+	}
+	if (t->bands <= 1) {
+		renderBand(nds, 0, 191, phase);
+		return;
+	}
+	t->phase = phase;
+	atomic_store(&t->finished, 0);
+	atomic_fetch_add(&t->generation, 1);
+	if (atomic_load(&t->sleeping)) {
+		pthread_mutex_lock(&t->bandMutex);
+		pthread_cond_broadcast(&t->bandCond);
+		pthread_mutex_unlock(&t->bandMutex);
+	}
+	int top, bottom;
+	bandLines(0, t->bands, &top, &bottom);
+	renderBand(nds, top, bottom, phase);
+	int spins = 0;
+	while (atomic_load_explicit(&t->finished, memory_order_acquire) != (unsigned) t->helpers) {
+		if (++spins < SPINS) {
+			relax();
+		} else {
+			sched_yield();
+		}
+	}
+}
+
+static void renderFrame(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	int const buf = g->r.buffer;
+	uint16_t const d3 = g->r.disp3dcnt;
+	int const count = g->polyCount[buf];
+	struct Polygon* polys = g->polys[buf];
+	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
+		for (int i = 0; i < count; ++i) {
+			const struct Polygon* pp = &polys[i];
+			fprintf(stderr, "poly %d attr %08x tex %08x pal %04x n %d:", i, pp->attr, pp->texParam, pp->palette, pp->count);
+			for (int k = 0; k < pp->count; ++k) {
+				const struct Vertex* v = &pp->v[k];
+				fprintf(stderr, " [%d,%d d%06x | %d %d %d %d | c%d,%d,%d st%d,%d]", v->sx, v->sy, v->depth, v->x, v->y, v->z, v->w, v->r, v->g, v->b, v->s, v->t);
+			}
+			fprintf(stderr, "\n");
+		}
+	}
+	if (debug3d.log) {
+		int opaque = 0, shadows = 0;
+		for (int i = 0; i < count; ++i) {
+			opaque += !polys[i].translucent;
+			shadows += ((polys[i].attr >> 4) & 3) == 3;
+		}
+		fprintf(stderr, "3d frame %u: %d polygons (%d opaque, %d shadow), clear %08x depth %04x, disp3dcnt %04x, viewport %08x | commands %u vertices %u culled %u far %u clipped %u swaps %u fifo %d swapPending %d\n", g->r.frame, count, opaque, shadows, g->r.clearColor, g->r.clearDepth, d3, g->viewport, debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps, g->fifoCount, g->swapPending);
+	}
+	// Opaque polygons in order, then the translucent ones.
+	static const struct Polygon* translucent[MAX_POLYGONS];
+	int nt = 0;
+	g->orderCount = 0;
+	for (int i = 0; i < count; ++i) {
+		if (polys[i].translucent || ((polys[i].attr >> 4) & 3) == 3) {
+			translucent[nt++] = &polys[i];
+		} else {
+			g->order[g->orderCount++] = &polys[i];
+		}
+	}
+	if (!g->manualSort[buf]) {
+		qsort(translucent, (size_t) nt, sizeof(translucent[0]), compareTranslucent);
+	}
+	for (int i = 0; i < nt; ++i) {
+		g->order[g->orderCount++] = translucent[i];
+	}
+	bandsRun(nds, 0);
+	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
+		FILE* f = fopen("writers.txt", "w");
+		for (int y = 0; y < 192; ++y) {
+			for (int x = 0; x < 256; ++x) {
+				fprintf(f, "%d %d %d %06x id %d d %06x fl %d\n", x, y, debugWriter[y][x], g->frame[y][x] & 0x3FFFF, g->attrId[y][x], g->depthBuf[y][x], g->flags[y][x]);
+			}
+		}
+		fclose(f);
+	}
+	bandsRun(nds, 1);
 }
 
 static void* renderThread(void* argument) {

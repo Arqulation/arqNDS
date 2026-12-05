@@ -49,12 +49,26 @@ enum { PAGE_ENTRIES = 1 << 20 };
 // The cost of each such access (jit.h): ARM9 cycles for the ARM9, two for a bus cycle on the ARM7.
 enum { FAST_COST9 = 1, FAST_COST7 = 2 };
 
+// For compiled code's indirect jumps: per core, by the dispatcher's hash of the key, the key and
+// where its block's code takes over from another block (NULL for none).
+struct JitEntry {
+	uint32_t key;
+	uint32_t unused;
+	uint8_t* linked;
+};
+
+enum { JIT_TABLE_BITS = 16 };
+
+static inline uint32_t jitSlot(uint32_t key) {
+	return ((key >> 1) ^ (key >> (JIT_TABLE_BITS + 1))) & ((1u << JIT_TABLE_BITS) - 1);
+}
+
 struct X64;
 struct X64* x64Create(void);
 void x64Destroy(struct X64*);
 void x64Flush(struct X64*);
 // False when the code buffer is full.
-bool x64Compile(struct X64*, struct NDS*, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages);
+bool x64Compile(struct X64*, struct NDS*, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages, struct JitEntry* entries);
 void x64Link(uint8_t* site, uint8_t* target);
 
 #endif

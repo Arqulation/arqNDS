@@ -68,16 +68,17 @@ static bool drawWinVertical[2][2];
 
 // Lines are drawn on a thread of their own, in the order they were queued.
 enum { QUEUE = 256, SPINS = 4000, YIELDS = 2000 };
+// Each engine has a thread of its own.
 static struct {
 	bool enabled;
 	bool started;
 	struct NDS* nds;
 	struct LineJob jobs[QUEUE];
 	atomic_uint queued;
-	atomic_uint drawn;
-	atomic_bool sleeping;
+	atomic_uint drawn[2];
+	atomic_int sleeping;
 	atomic_bool quit;
-	pthread_t thread;
+	pthread_t thread[2];
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
 } queue;
@@ -762,15 +763,22 @@ static void relax(void) {
 #endif
 }
 
-static void drawLine(struct NDS* nds, const struct LineJob* job) {
+// Waiting for the drawing threads: spinning first, then giving the core away.
+static void wait(int* spins) {
+	if (++*spins < SPINS) {
+		relax();
+	} else {
+		sched_yield();
+	}
+}
+
+static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 	int const line = job->line;
-	memcpy(drawWinVertical, job->winVertical, sizeof(drawWinVertical));
+	memcpy(drawWinVertical[0], job->winVertical[0], sizeof(drawWinVertical[0]));
 	bool const swap = job->powcnt1 & 0x8000;
 	uint32_t* outA = (swap ? nds->screenTop : nds->screenBottom) + line * NDS_WIDTH;
-	uint32_t* outB = (swap ? nds->screenBottom : nds->screenTop) + line * NDS_WIDTH;
 	uint32_t graphics[256];
 	uint16_t vramLine[256];
-	// Engine A.
 	struct Engine2D e = job->a;
 	int const displayMode = (e.dispcnt >> 16) & 3;
 	int const readBank = (e.dispcnt >> 18) & 3;
@@ -807,8 +815,14 @@ static void drawLine(struct NDS* nds, const struct LineJob* job) {
 	}
 	masterBright(&e, a);
 	toRgb888(a, outA);
-	// Engine B.
-	e = job->b;
+}
+
+static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
+	int const line = job->line;
+	memcpy(drawWinVertical[1], job->winVertical[1], sizeof(drawWinVertical[1]));
+	bool const swap = job->powcnt1 & 0x8000;
+	uint32_t* outB = (swap ? nds->screenBottom : nds->screenTop) + line * NDS_WIDTH;
+	struct Engine2D e = job->b;
 	uint32_t bl[256];
 	if (((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200)) {
 		compose(nds, true, &e, line, bl);
@@ -821,8 +835,13 @@ static void drawLine(struct NDS* nds, const struct LineJob* job) {
 	toRgb888(bl, outB);
 }
 
+static void drawLine(struct NDS* nds, const struct LineJob* job) {
+	drawEngineA(nds, job);
+	drawEngineB(nds, job);
+}
+
 static void* drawThread(void* argument) {
-	(void) argument;
+	int const engine = (int) (intptr_t) argument;
 	unsigned next = 0;
 	for (;;) {
 		int spins = 0;
@@ -836,26 +855,32 @@ static void* drawThread(void* argument) {
 				sched_yield();
 			} else {
 				pthread_mutex_lock(&queue.mutex);
-				atomic_store(&queue.sleeping, true);
+				atomic_fetch_add(&queue.sleeping, 1);
 				while (atomic_load(&queue.queued) == next && !atomic_load(&queue.quit)) {
 					pthread_cond_wait(&queue.cond, &queue.mutex);
 				}
-				atomic_store(&queue.sleeping, false);
+				atomic_fetch_sub(&queue.sleeping, 1);
 				pthread_mutex_unlock(&queue.mutex);
 				spins = 0;
 			}
 		}
-		drawLine(queue.nds, &queue.jobs[next % QUEUE]);
+		const struct LineJob* job = &queue.jobs[next % QUEUE];
+		if (engine) {
+			drawEngineB(queue.nds, job);
+		} else {
+			drawEngineA(queue.nds, job);
+		}
 		++next;
-		atomic_store_explicit(&queue.drawn, next, memory_order_release);
+		atomic_store_explicit(&queue.drawn[engine], next, memory_order_release);
 	}
 }
 
 void video2dSync(struct NDS* nds) {
 	(void) nds;
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
-	while (atomic_load_explicit(&queue.drawn, memory_order_acquire) != queued) {
-		relax();
+	int spins = 0;
+	while (atomic_load_explicit(&queue.drawn[0], memory_order_acquire) != queued || atomic_load_explicit(&queue.drawn[1], memory_order_acquire) != queued) {
+		wait(&spins);
 	}
 }
 
@@ -879,7 +904,8 @@ void video2dStop(void) {
 	atomic_store(&queue.quit, true);
 	pthread_cond_broadcast(&queue.cond);
 	pthread_mutex_unlock(&queue.mutex);
-	pthread_join(queue.thread, NULL);
+	pthread_join(queue.thread[0], NULL);
+	pthread_join(queue.thread[1], NULL);
 	queue.started = false;
 	atomic_store(&queue.quit, false);
 }
@@ -927,7 +953,15 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	if (!queue.started) {
 		pthread_mutex_init(&queue.mutex, NULL);
 		pthread_cond_init(&queue.cond, NULL);
-		if (pthread_create(&queue.thread, NULL, drawThread, NULL) != 0) {
+		if (pthread_create(&queue.thread[0], NULL, drawThread, (void*) 0) != 0) {
+			queue.enabled = false;
+			drawLine(nds, &job);
+			return;
+		}
+		if (pthread_create(&queue.thread[1], NULL, drawThread, (void*) 1) != 0) {
+			atomic_store(&queue.quit, true);
+			pthread_join(queue.thread[0], NULL);
+			atomic_store(&queue.quit, false);
 			queue.enabled = false;
 			drawLine(nds, &job);
 			return;
@@ -935,11 +969,12 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		queue.started = true;
 	}
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
-	while (queued - atomic_load_explicit(&queue.drawn, memory_order_acquire) >= QUEUE) {
-		relax();
+	int spins = 0;
+	while (queued - atomic_load_explicit(&queue.drawn[0], memory_order_acquire) >= QUEUE || queued - atomic_load_explicit(&queue.drawn[1], memory_order_acquire) >= QUEUE) {
+		wait(&spins);
 	}
 	queue.jobs[queued % QUEUE] = job;
-	atomic_store_explicit(&queue.queued, queued + 1, memory_order_release);
+	atomic_store(&queue.queued, queued + 1);
 	if (atomic_load(&queue.sleeping)) {
 		pthread_mutex_lock(&queue.mutex);
 		pthread_cond_broadcast(&queue.cond);

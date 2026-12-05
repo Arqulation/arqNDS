@@ -84,9 +84,12 @@ struct Gen {
 	int fastCost;
 	// Cycles not yet added to the CPU's time.
 	int pending;
-	// Jumps to the epilogue.
+	// Jumps to the epilogue, and to the indirect jump's lookup.
 	uint8_t* exits[4 * 64 + 8];
 	int exitCount;
+	uint8_t* indirects[64 + 8];
+	int indirectCount;
+	struct JitEntry* entries;
 };
 
 // movzx eax, ah: AH is register 4 only without a REX prefix.
@@ -196,12 +199,42 @@ static void shifter(struct Gen* g, const struct Inst* in, bool wantCarry, int* c
 	}
 }
 
+// Goes to the block at r15 through the lookup (the time must be up to date).
+static void indirect(struct Gen* g) {
+	g->indirects[g->indirectCount++] = xJmp(&g->e, NULL);
+}
+
+// r15 = eax with bit 0 clear, plus the width of the instruction set in the CPSR.
+static void reloadFromEax(struct Gen* g) {
+	struct Emitter* e = &g->e;
+	xAluI(e, X_AND, 4, R(RAX), ~1);
+	xLoad(e, 4, RCX, cpsr());
+	xAluI(e, X_AND, 4, R(RCX), PSR_T);
+	xShiftI(e, X_SHR, 4, R(RCX), 4);
+	// ecx = 2 in Thumb, 0 in ARM: the width is 4 - ecx.
+	xLea(e, 4, RAX, M(RAX, 4));
+	xAluRR(e, X_SUB, 4, R(RAX), RCX);
+	xStore(e, 4, reg(15), RAX);
+}
+
+// Bit 0 of eax into the T flag (interworking).
+static void interworkFromEax(struct Gen* g) {
+	struct Emitter* e = &g->e;
+	xMovRR(e, 4, RDX, RAX);
+	xAluI(e, X_AND, 4, R(RDX), 1);
+	xShiftI(e, X_SHL, 4, R(RDX), 5);
+	xLoad(e, 4, RCX, cpsr());
+	xAluI(e, X_AND, 4, R(RCX), ~PSR_T);
+	xAluRR(e, X_OR, 4, R(RCX), RDX);
+	xStore(e, 4, cpsr(), RCX);
+}
+
 static bool isTest(int op) {
 	return op >= ALU_TST && op <= ALU_CMN;
 }
 
 static bool aluCompiles(const struct Inst* in) {
-	return in->rd != 15 && (in->op2.isImm || !in->op2.byReg);
+	return (in->rd != 15 || (!in->setFlags && !isTest(in->op))) && (in->op2.isImm || !in->op2.byReg);
 }
 
 // Writes N, Z and C from the host's flags (after LAHF's table) and V from cl into the CPSR.
@@ -317,6 +350,14 @@ static void alu(struct Gen* g, const struct Inst* in) {
 			packLogical(g, carry);
 		}
 	}
+	if (in->rd == 15) {
+		// A jump, as ARM(stepReload) makes it (without interworking).
+		xMovRR(e, 4, RAX, RDX);
+		reloadFromEax(g);
+		flushTime(g);
+		indirect(g);
+		return;
+	}
 	if (!isTest(op)) {
 		xStore(e, 4, reg(in->rd), RDX);
 	}
@@ -339,7 +380,13 @@ static void interpret(struct Gen* g, const struct Inst* in) {
 	xMovI64(e, RAX, (uint64_t) (uintptr_t) g->ops->execute);
 	xCallR(e, RAX);
 	xAluI(e, X_CMP, 4, reg(15), (int32_t) pc);
-	g->exits[g->exitCount++] = xJcc(e, CC_NE, NULL);
+	// A jump that may have restored the CPSR goes back to the dispatcher, which looks at IRQs.
+	bool const restores = (in->kind == I_ALU && in->rd == 15 && in->setFlags && !in->thumb) || (in->kind == I_BLOCK && in->userBank);
+	if (restores) {
+		g->exits[g->exitCount++] = xJcc(e, CC_NE, NULL);
+	} else {
+		g->indirects[g->indirectCount++] = xJcc(e, CC_NE, NULL);
+	}
 	struct Opnd const flag = M(NDS_REG, (int32_t) offsetof(struct NDS, jitExit));
 	xAluI(e, X_CMP, 1, flag, 0);
 	uint8_t* stay = xJcc(e, CC_E, NULL);
@@ -516,7 +563,7 @@ static void mem(struct Gen* g, const struct Inst* in) {
 // LDM and STM without the cases that need the interpreter: an empty list, the user bank, the base
 // in the list with writeback, r15 as the base or loaded.
 static bool blockCompiles(const struct Inst* in) {
-	return in->list && !in->userBank && in->rn != 15 && !(in->writeback && (in->list & (1u << in->rn))) && !(in->load && (in->list & 0x8000));
+	return in->list && !in->userBank && in->rn != 15 && !(in->writeback && (in->list & (1u << in->rn)));
 }
 
 static void multiple(struct Gen* g, const struct Inst* in) {
@@ -581,6 +628,121 @@ static void multiple(struct Gen* g, const struct Inst* in) {
 	if (conditional) {
 		flushTime(g);
 	}
+	if (in->load && (in->list & 0x8000)) {
+		// A loaded PC: ARMv5 switches instruction set on its bit 0 unless CP15 turns that off.
+		flushTime(g);
+		xLoad(e, 4, RAX, reg(15));
+		if (g->core == 0) {
+			xTestI(e, 4, M(NDS_REG, (int32_t) (offsetof(struct NDS, cp15) + offsetof(struct Cp15, control))), 1u << 15);
+			uint8_t* fixed = xJcc(e, CC_NE, NULL);
+			interworkFromEax(g);
+			patchHere(e, fixed);
+		}
+		reloadFromEax(g);
+		indirect(g);
+	}
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+static bool mulCompiles(const struct Gen* g, const struct Inst* in) {
+	return in->rd != 15 && !(in->accumulate && in->rn == 15) && !(g->core && in->setFlags);
+}
+
+static void mul(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint8_t* skip = condition(g, in->cond);
+	// Thumb's MUL multiplies by the destination's old value; ARM's by Rs.
+	loadReg(g, RAX, in->thumb ? in->rs : in->rm, in);
+	loadReg(g, RCX, in->thumb ? in->rd : in->rs, in);
+	xImul(e, 4, RAX, R(RCX));
+	if (in->accumulate) {
+		xAluRM(e, X_ADD, 4, RAX, reg(in->rn));
+	}
+	xMovRR(e, 4, RDX, RAX);
+	if (in->setFlags) {
+		packLogical(g, CARRY_SAME);
+	}
+	xStore(e, 4, reg(in->rd), RDX);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+static void mrs(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint8_t* skip = condition(g, in->cond);
+	xLoad(e, 4, RAX, M(CPU_REG, (int32_t) (in->spsr ? offsetof(struct ArmCpu, spsr) : offsetof(struct ArmCpu, cpsr))));
+	xStore(e, 4, reg(in->rd), RAX);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// MSR to the CPSR's flags alone.
+static bool msrCompiles(const struct Gen* g, const struct Inst* in) {
+	return !in->spsr && !(in->fieldMask & 0x00FFFFFF) && (in->op2.isImm || in->op2.rm != 15) && g->core == 0;
+}
+
+static void msrFlags(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint8_t* skip = condition(g, in->cond);
+	uint32_t const mask = in->fieldMask & 0xF8000000;
+	if (in->op2.isImm) {
+		xMovI(e, RAX, in->op2.imm & mask);
+	} else {
+		xLoad(e, 4, RAX, reg(in->op2.rm));
+		xAluI(e, X_AND, 4, R(RAX), (int32_t) mask);
+	}
+	xLoad(e, 4, RCX, cpsr());
+	xAluI(e, X_AND, 4, R(RCX), (int32_t) ~mask);
+	xAluRR(e, X_OR, 4, R(RCX), RAX);
+	xStore(e, 4, cpsr(), RCX);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// SWP: the load and the store through the CPU's own, then the result.
+static void swap(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint32_t const pc = in->address + (in->thumb ? 4 : 8);
+	flushTime(g);
+	uint8_t* skip = condition(g, in->cond);
+	xLoad(e, 4, ADDR_REG, reg(in->rn));
+	xMovRR(e, 8, RDI, NDS_REG);
+	xMovRR(e, 4, RSI, ADDR_REG);
+	xMovI(e, RDX, in->size);
+	xMovI(e, RCX, 0);
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) g->ops->load);
+	xCallR(e, RAX);
+	xMovRR(e, 4, SAVED_REG, RAX);
+	xMovRR(e, 8, RDI, NDS_REG);
+	xMovRR(e, 4, RSI, ADDR_REG);
+	xLoad(e, 4, RDX, reg(in->rm));
+	xMovI(e, RCX, in->size);
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) g->ops->store);
+	xCallR(e, RAX);
+	xStore(e, 4, reg(in->rd), SAVED_REG);
+	storeExit(g, pc);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// BX and BLX to a register.
+static void bx(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	flushTime(g);
+	uint8_t* skip = condition(g, in->cond);
+	loadReg(g, RAX, in->rm, in);
+	if (in->link) {
+		xStoreI(e, 4, reg(14), in->thumb ? (in->address + 2) | 1 : in->address + 4);
+	}
+	interworkFromEax(g);
+	reloadFromEax(g);
+	indirect(g);
 	if (skip) {
 		patchHere(e, skip);
 	}
@@ -639,14 +801,14 @@ static void branch(struct Gen* g, const struct Inst* in, const struct Inst* bl1)
 	}
 }
 
-bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages) {
+bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages, struct JitEntry* entries) {
 	(void) nds;
 	if (x->used + BLOCK_ROOM > x->code + CODE_SIZE) {
 		return false;
 	}
 	const struct JitInst* insts = block->insts;
 	int const count = block->count;
-	struct Gen gen = { .core = core, .ops = ops, .block = block, .fastCost = core ? FAST_COST7 : FAST_COST9 };
+	struct Gen gen = { .core = core, .ops = ops, .block = block, .fastCost = core ? FAST_COST7 : FAST_COST9, .entries = entries };
 	struct Gen* g = &gen;
 	struct Emitter* e = &g->e;
 	e->start = x->used;
@@ -680,6 +842,9 @@ bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* o
 		switch (in->kind) {
 		case I_ALU:
 			if (aluCompiles(in)) {
+				if (in->rd == 15) {
+					flushTime(g);
+				}
 				uint8_t* skip = condition(g, in->cond);
 				alu(g, in);
 				if (skip) {
@@ -704,6 +869,37 @@ bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* o
 		case I_BLOCK:
 			if (blockCompiles(in)) {
 				multiple(g, in);
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_BX:
+			bx(g, in);
+			break;
+		case I_MUL:
+			if (mulCompiles(g, in)) {
+				mul(g, in);
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_MRS:
+			if (in->rd != 15) {
+				mrs(g, in);
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_MSR:
+			if (msrCompiles(g, in)) {
+				msrFlags(g, in);
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_SWP:
+			if (in->rd != 15) {
+				swap(g, in);
 			} else {
 				interpret(g, in);
 			}
@@ -735,6 +931,41 @@ bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* o
 		}
 	}
 	uint8_t* done = xJmp(e, NULL);
+	if (g->indirectCount) {
+		// The block at the new r15, while there's time.
+		for (int i = 0; i < g->indirectCount; ++i) {
+			patchHere(e, g->indirects[i]);
+		}
+		xLoad(e, 8, RAX, M(NDS_REG, (int32_t) offsetof(struct NDS, jitUntil)));
+		xAluRM(e, X_CMP, 8, RAX, M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time)));
+		g->exits[g->exitCount++] = xJcc(e, CC_LE, NULL);
+		xLoad(e, 4, RAX, cpsr());
+		xLoad(e, 4, RCX, reg(15));
+		xTestI(e, 4, R(RAX), PSR_T);
+		uint8_t* arm = xJcc(e, CC_E, NULL);
+		xAluI(e, X_SUB, 4, R(RCX), 2);
+		xAluI(e, X_AND, 4, R(RCX), ~1);
+		xAluI(e, X_OR, 4, R(RCX), 1);
+		uint8_t* have = xJmp(e, NULL);
+		patchHere(e, arm);
+		xAluI(e, X_SUB, 4, R(RCX), 4);
+		xAluI(e, X_AND, 4, R(RCX), ~3);
+		patchHere(e, have);
+		xMovRR(e, 4, RDX, RCX);
+		xShiftI(e, X_SHR, 4, R(RDX), 1);
+		xMovRR(e, 4, RAX, RCX);
+		xShiftI(e, X_SHR, 4, R(RAX), JIT_TABLE_BITS + 1);
+		xAluRR(e, X_XOR, 4, R(RDX), RAX);
+		xAluI(e, X_AND, 4, R(RDX), (1 << JIT_TABLE_BITS) - 1);
+		xShiftI(e, X_SHL, 4, R(RDX), 4);
+		xMovI64(e, RAX, (uint64_t) (uintptr_t) g->entries);
+		xAluRM(e, X_CMP, 4, RCX, MI(RAX, RDX, 1, 0));
+		g->exits[g->exitCount++] = xJcc(e, CC_NE, NULL);
+		xLoad(e, 8, RAX, MI(RAX, RDX, 1, 8));
+		xTest(e, 8, R(RAX), RAX);
+		g->exits[g->exitCount++] = xJcc(e, CC_E, NULL);
+		xJmpR(e, RAX);
+	}
 	patchHere(e, invalid);
 	xStoreI(e, 4, reg(15), block->address + (insts[0].in.thumb ? 2 : 4));
 	uint8_t* epilogue = e->p;
@@ -775,7 +1006,8 @@ void x64Flush(struct X64* x) {
 	(void) x;
 }
 
-bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages) {
+bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages, struct JitEntry* entries) {
+	(void) entries;
 	(void) pages;
 	(void) x;
 	(void) nds;

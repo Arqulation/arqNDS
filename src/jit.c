@@ -19,7 +19,7 @@
 
 enum {
 	MAX_INSTS = 64,
-	TABLE_BITS = 16,
+	TABLE_BITS = JIT_TABLE_BITS,
 	MAX_BLOCKS = 1 << 16,
 	MAX_POOL = 1 << 20,
 };
@@ -55,6 +55,7 @@ struct JitCore {
 	uint32_t table[1 << TABLE_BITS];
 	struct LinkSites* links;
 	uint32_t linksUsed;
+	struct JitEntry* entries;
 };
 
 // Per code page, the blocks compiled from it: core in bit 31, block index below.
@@ -137,8 +138,9 @@ bool jitCreate(struct NDS* nds) {
 		j->core[i].blocks = calloc(MAX_BLOCKS, sizeof(struct Block));
 		j->core[i].pool = calloc(MAX_POOL, sizeof(struct JitInst));
 		j->core[i].links = calloc(1u << TABLE_BITS, sizeof(struct LinkSites));
+		j->core[i].entries = calloc(1u << TABLE_BITS, sizeof(struct JitEntry));
 		j->tables[i] = calloc(2 * (size_t) PAGE_ENTRIES, sizeof(uintptr_t));
-		if (!j->core[i].blocks || !j->core[i].pool || !j->core[i].links || !j->tables[i]) {
+		if (!j->core[i].blocks || !j->core[i].pool || !j->core[i].links || !j->core[i].entries || !j->tables[i]) {
 			nds->jit = j;
 			jitDestroy(nds);
 			return false;
@@ -168,6 +170,7 @@ void jitDestroy(struct NDS* nds) {
 			}
 		}
 		free(j->core[i].links);
+		free(j->core[i].entries);
 		free(j->tables[i]);
 	}
 	for (int p = 0; p < CODE_PAGES; ++p) {
@@ -329,6 +332,7 @@ void jitFlush(struct NDS* nds) {
 		c->blockCount = 0;
 		c->poolUsed = 0;
 		memset(c->table, 0, sizeof(c->table));
+		memset(c->entries, 0, sizeof(struct JitEntry) << TABLE_BITS);
 		for (uint32_t k = 0; k < (1u << TABLE_BITS); ++k) {
 			c->links[k].used = false;
 			c->links[k].count = 0;
@@ -347,7 +351,7 @@ void jitFlush(struct NDS* nds) {
 }
 
 static uint32_t slot(uint32_t key) {
-	return ((key >> 1) ^ (key >> (TABLE_BITS + 1))) & ((1u << TABLE_BITS) - 1);
+	return jitSlot(key);
 }
 
 static struct LinkSites* linkSites(struct JitCore* c, uint32_t key, bool add) {
@@ -418,6 +422,10 @@ void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 		struct Block* b = &j->core[entry >> 31].blocks[entry & 0x7FFFFFFF];
 		if (offset < b->end && offset + 4 > b->start) {
 			b->valid = false;
+			struct JitEntry* fast = &j->core[entry >> 31].entries[slot(b->key)];
+			if (b->linked && fast->linked == b->linked) {
+				fast->linked = NULL;
+			}
 			p->list[i] = p->list[--p->count];
 		} else {
 			++i;
@@ -427,6 +435,30 @@ void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 		nds->codePages[page] = 0;
 		codePageChanged(nds, page);
 	}
+}
+
+// Where a block stops: the decoder's rule, but for coprocessor accesses and MSRs that leave the CPU
+// as the following code was compiled for (cache operations, reads, the flags, the SPSR).
+static bool endsBlock(const struct JitCore* c, int core, const struct Inst* in) {
+	if (!c->ops.endsBlock(in)) {
+		return false;
+	}
+	if (in->kind == I_MSR) {
+		return !in->spsr && (in->fieldMask & 0x00FFFFFF);
+	}
+	if (in->kind == I_COPROC && core == 0) {
+		uint32_t const op = in->opcode;
+		unsigned const cp = (op >> 8) & 15, crn = (op >> 16) & 15, crm = op & 15, op2 = (op >> 5) & 7;
+		if (cp != 15 || ((op >> 12) & 15) == 15) {
+			return true;
+		}
+		if (in->load) {
+			return false;
+		}
+		bool const halt = crn == 7 && ((crm == 0 && op2 == 4) || (crm == 8 && op2 == 2));
+		return halt || crn == 1 || crn == 6 || crn == 9;
+	}
+	return true;
 }
 
 static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool thumb) {
@@ -465,7 +497,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 		ji->cost = c->ops.codeCost(nds, at, thumb);
 		++count;
 		at += width;
-		if (c->ops.endsBlock(&ji->in) || count == MAX_INSTS || !(at & 0xFFF)) {
+		if (endsBlock(c, core, &ji->in) || count == MAX_INSTS || !(at & 0xFFF)) {
 			break;
 		}
 	}
@@ -484,12 +516,13 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	if (j->x64) {
 		struct JitBlockCode bc = { .insts = &c->pool[first], .count = count, .address = address, .valid = &b->valid };
 		// A full code buffer or link table: start again with nothing compiled.
-		if (c->linksUsed > (1u << TABLE_BITS) / 2 || !x64Compile(j->x64, nds, core, &c->ops, &bc, j->tables[core])) {
+		if (c->linksUsed > (1u << TABLE_BITS) / 2 || !x64Compile(j->x64, nds, core, &c->ops, &bc, j->tables[core], c->entries)) {
 			jitFlush(nds);
 			return compile(nds, core, address, thumb);
 		}
 		b->code = bc.entry;
 		b->linked = bc.linked;
+		c->entries[slot(b->key)] = (struct JitEntry) { .key = b->key, .linked = b->linked };
 		for (int i = 0; i < bc.linkCount; ++i) {
 			struct Block* to = lookup(c, bc.links[i].key);
 			if (to && to->linked) {
