@@ -17,6 +17,7 @@
 //   --touch "F:X:Y:N,..."  touch X,Y from frame F for N frames
 //   --status               where both CPUs are at the end
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
+//   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 
 static uint8_t* readFile(const char* path, size_t* size) {
 	FILE* f = fopen(path, "rb");
@@ -110,6 +111,8 @@ int main(int argc, char** argv) {
 	bool hash = false, status = false;
 	uint32_t dumpAddress = 0, dumpLength = 0;
 	const char* dumpPath = NULL;
+	FILE* wav = NULL;
+	uint32_t wavBytes = 0;
 	for (int i = 4; i < argc; ++i) {
 		if (!strcmp(argv[i], "--ppm-every") && i + 2 < argc) {
 			every = atol(argv[++i]);
@@ -124,6 +127,12 @@ int main(int argc, char** argv) {
 			dumpAddress = (uint32_t) strtoul(argv[++i], NULL, 16);
 			dumpLength = (uint32_t) strtoul(argv[++i], NULL, 16);
 			dumpPath = argv[++i];
+		} else if (!strcmp(argv[i], "--wav") && i + 1 < argc) {
+			wav = fopen(argv[++i], "wb");
+			if (wav) {
+				uint8_t header[44] = { 0 };
+				fwrite(header, 1, 44, wav);
+			}
 		} else if (!strcmp(argv[i], "--status")) {
 			status = true;
 		}
@@ -186,6 +195,10 @@ int main(int argc, char** argv) {
 		}
 		ndsSetTouch(nds, touching, tx, ty);
 		ndsRunFrame(nds);
+		if (wav) {
+			fwrite(nds->audio, 4, (size_t) nds->audioCount, wav);
+			wavBytes += (uint32_t) nds->audioCount * 4;
+		}
 		if (hash) {
 			printf("%ld %016llx\n", f, (unsigned long long) hashScreens(nds));
 		}
@@ -195,6 +208,29 @@ int main(int argc, char** argv) {
 	}
 	if (status) {
 		printf("arm9 pc %08x cpsr %08x halted %d | arm7 pc %08x cpsr %08x halted %d | frame %u | undef9 %u undef7 %u abort9 %u | save %d\n", nds->arm9.r[15], nds->arm9.cpsr, nds->arm9.halted, nds->arm7.r[15], nds->arm7.cpsr, nds->arm7.halted, nds->frame, nds->undefined9, nds->undefined7, nds->aborts9, nds->cart ? (int) nds->cart->saveType : -1);
+	}
+	if (wav) {
+		// The mixer runs at the bus clock / 1024.
+		uint32_t rate = NDS_BUS_HZ / 1024;
+		uint8_t h[44] = { 'R', 'I', 'F', 'F' };
+		uint32_t riff = 36 + wavBytes;
+		memcpy(h + 4, &riff, 4);
+		memcpy(h + 8, "WAVEfmt ", 8);
+		uint32_t fmtSize = 16;
+		uint16_t pcm = 1, channels = 2, bits = 16, align = 4;
+		uint32_t byteRate = rate * 4;
+		memcpy(h + 16, &fmtSize, 4);
+		memcpy(h + 20, &pcm, 2);
+		memcpy(h + 22, &channels, 2);
+		memcpy(h + 24, &rate, 4);
+		memcpy(h + 28, &byteRate, 4);
+		memcpy(h + 32, &align, 2);
+		memcpy(h + 34, &bits, 2);
+		memcpy(h + 36, "data", 4);
+		memcpy(h + 40, &wavBytes, 4);
+		fseek(wav, 0, SEEK_SET);
+		fwrite(h, 1, 44, wav);
+		fclose(wav);
 	}
 	if (dumpPath) {
 		FILE* f = fopen(dumpPath, "wb");

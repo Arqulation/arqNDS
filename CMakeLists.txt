@@ -26,6 +26,7 @@ add_library(arq_nds STATIC
 	src/video.c
 	src/video2d.c
 	src/vram.c
+	src/wifi.c
 )
 target_include_directories(arq_nds PUBLIC src)
 target_link_libraries(arq_nds PUBLIC arqulators-arm m)

@@ -9,13 +9,56 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Placeholder: the sound registers as storage, channels that stop at once, and Wifi as plain RAM,
-// until the mixer and the Wifi model are in.
+// The sound unit ("DS Sound"): 16 channels of PCM8, PCM16, IMA-ADPCM, PSG or noise, mixed with
+// volume and panning, the master volume and bias, and two capture units. Channel timers count at
+// half the bus clock; the mixer's output is taken every 1024 bus cycles.
+
+enum { SAMPLE_PERIOD = 2048 };
+
+struct Channel {
+	uint32_t control;
+	uint32_t source;
+	uint16_t timer;
+	uint16_t loopStart;
+	uint32_t length;
+	// Playing: the timer's count, the position in samples (negative while the start is delayed),
+	// the current sample, and the ADPCM state with its copy at the loop start.
+	uint32_t counter;
+	int32_t position;
+	int32_t sample;
+	int32_t adpcmValue, adpcmIndex;
+	int32_t loopValue, loopIndex;
+	bool loopSaved;
+	uint16_t noise;
+	bool active;
+};
+
+struct Capture {
+	uint8_t control;
+	uint32_t dest;
+	uint16_t length;
+	uint32_t counter;
+	uint32_t position;
+};
 
 struct Spu {
-	uint8_t regs[0x120];
-	uint8_t wifi[0x10000];
+	struct Channel ch[16];
+	struct Capture cap[2];
+	uint16_t soundcnt;
+	uint16_t bias;
 };
+
+static const int16_t adpcmTable[89] = {
+	0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x000E, 0x0010, 0x0011, 0x0013, 0x0015,
+	0x0017, 0x0019, 0x001C, 0x001F, 0x0022, 0x0025, 0x0029, 0x002D, 0x0032, 0x0037, 0x003C, 0x0042,
+	0x0049, 0x0050, 0x0058, 0x0061, 0x006B, 0x0076, 0x0082, 0x008F, 0x009D, 0x00AD, 0x00BE, 0x00D1,
+	0x00E6, 0x00FD, 0x0117, 0x0133, 0x0151, 0x0173, 0x0198, 0x01C1, 0x01EE, 0x0220, 0x0256, 0x0292,
+	0x02D4, 0x031C, 0x036C, 0x03C3, 0x0424, 0x048E, 0x0502, 0x0583, 0x0610, 0x06AB, 0x0756, 0x0812,
+	0x08E0, 0x09C3, 0x0ABD, 0x0BD0, 0x0CFF, 0x0E4C, 0x0FBA, 0x114C, 0x1307, 0x14EE, 0x1706, 0x1954,
+	0x1BDC, 0x1EA5, 0x21B6, 0x2515, 0x28CA, 0x2CDF, 0x315B, 0x364B, 0x3BB9, 0x41B2, 0x4844, 0x4F7E,
+	0x5771, 0x602F, 0x69CE, 0x7462, 0x7FFF,
+};
+static const int8_t indexTable[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
 
 struct Spu* spuCreate(void) {
 	return calloc(1, sizeof(struct Spu));
@@ -27,55 +70,405 @@ void spuDestroy(struct Spu* s) {
 
 void spuReset(struct NDS* nds) {
 	memset(nds->spu, 0, sizeof(*nds->spu));
+	// The firmware leaves the bias at its usual 200h: games start their sound without setting it.
+	nds->spu->bias = 0x200;
 }
 
 void spuStart(struct NDS* nds) {
-	(void) nds;
+	ndsSchedule(nds, EV_SPU, nds->now + SAMPLE_PERIOD);
+}
+
+static int format(const struct Channel* c) {
+	return (int) ((c->control >> 29) & 3);
+}
+
+static void start(struct Spu* s, int i) {
+	struct Channel* c = &s->ch[i];
+	c->active = true;
+	c->counter = c->timer;
+	c->sample = 0;
+	c->loopSaved = false;
+	c->noise = 0x7FFF;
+	// Delayed starts: PSG/noise 1 sample, PCM 3, ADPCM 11 (3 plus the header's 8).
+	switch (format(c)) {
+	case 3:
+		c->position = -1;
+		break;
+	case 2:
+		c->position = -11;
+		break;
+	default:
+		c->position = -3;
+		break;
+	}
+}
+
+// The total samples before the end in one-shot mode, or the end of the loop.
+static int32_t totalSamples(const struct Channel* c) {
+	uint32_t words = (uint32_t) c->loopStart + c->length;
+	switch (format(c)) {
+	case 0:
+		return (int32_t) (words * 4);
+	case 1:
+		return (int32_t) (words * 2);
+	default:
+		return (int32_t) ((words - 1) * 8);
+	}
+}
+
+static int32_t loopSamples(const struct Channel* c) {
+	switch (format(c)) {
+	case 0:
+		return (int32_t) c->loopStart * 4;
+	case 1:
+		return (int32_t) c->loopStart * 2;
+	default:
+		return c->loopStart ? (int32_t) (c->loopStart - 1) * 8 : 0;
+	}
+}
+
+// Moves a channel on by one sample.
+static void nextSample(struct NDS* nds, int i) {
+	struct Spu* s = nds->spu;
+	struct Channel* c = &s->ch[i];
+	int const fmt = format(c);
+	if (fmt == 3) {
+		c->position++;
+		if (c->position < 0) {
+			return;
+		}
+		if (i >= 8 && i <= 13) {
+			int duty = (int) ((c->control >> 24) & 7);
+			int step = c->position & 7;
+			c->sample = (duty != 7 && step >= 7 - duty) ? 0x7FFF : -0x7FFF;
+		} else if (i >= 14) {
+			bool carry = c->noise & 1;
+			c->noise >>= 1;
+			if (carry) {
+				c->noise ^= 0x6000;
+				c->sample = -0x7FFF;
+			} else {
+				c->sample = 0x7FFF;
+			}
+		} else {
+			c->sample = 0;
+		}
+		return;
+	}
+	c->position++;
+	if (fmt == 2 && c->position == 0) {
+		uint32_t header = ndsRead7(nds, c->source, 4);
+		c->adpcmValue = (int16_t) header;
+		c->adpcmIndex = (int32_t) ((header >> 16) & 0x7F);
+		if (c->adpcmIndex > 88) {
+			c->adpcmIndex = 88;
+		}
+	}
+	if (c->position < 0) {
+		return;
+	}
+	int32_t const total = totalSamples(c);
+	int const repeat = (int) ((c->control >> 27) & 3);
+	if (c->position >= total) {
+		if (repeat == 1) {
+			c->position = loopSamples(c);
+			if (fmt == 2 && c->loopSaved) {
+				c->adpcmValue = c->loopValue;
+				c->adpcmIndex = c->loopIndex;
+			}
+		} else {
+			// One-shot: the busy bit clears, the last sample stays only with Hold.
+			c->control &= ~0x80000000u;
+			c->active = false;
+			if (!(c->control & 0x8000)) {
+				c->sample = 0;
+			}
+			return;
+		}
+	}
+	switch (fmt) {
+	case 0:
+		c->sample = (int8_t) ndsRead7(nds, c->source + (uint32_t) c->position, 1) << 8;
+		break;
+	case 1:
+		c->sample = (int16_t) ndsRead7(nds, c->source + (uint32_t) c->position * 2, 2);
+		break;
+	case 2: {
+		if (repeat == 1 && c->position == loopSamples(c) && !c->loopSaved) {
+			c->loopValue = c->adpcmValue;
+			c->loopIndex = c->adpcmIndex;
+			c->loopSaved = true;
+		}
+		uint8_t byte = (uint8_t) ndsRead7(nds, c->source + 4 + (uint32_t) c->position / 2, 1);
+		int data = (c->position & 1) ? byte >> 4 : byte & 0xF;
+		int32_t t = adpcmTable[c->adpcmIndex];
+		int32_t diff = t / 8;
+		if (data & 1) {
+			diff += t / 4;
+		}
+		if (data & 2) {
+			diff += t / 2;
+		}
+		if (data & 4) {
+			diff += t;
+		}
+		if (data & 8) {
+			c->adpcmValue -= diff;
+			if (c->adpcmValue < -0x7FFF) {
+				c->adpcmValue = -0x7FFF;
+			}
+		} else {
+			c->adpcmValue += diff;
+			if (c->adpcmValue > 0x7FFF) {
+				c->adpcmValue = 0x7FFF;
+			}
+		}
+		c->adpcmIndex += indexTable[data & 7];
+		c->adpcmIndex = c->adpcmIndex < 0 ? 0 : c->adpcmIndex > 88 ? 88 : c->adpcmIndex;
+		c->sample = c->adpcmValue;
+		break;
+	}
+	}
+}
+
+// Runs a channel's timer for `ticks` half-bus-clock ticks.
+static void runChannel(struct NDS* nds, int i, uint32_t ticks) {
+	struct Channel* c = &nds->spu->ch[i];
+	if (!c->active || c->timer == 0) {
+		return;
+	}
+	uint32_t counter = c->counter + ticks;
+	while (counter >= 0x10000 && c->active) {
+		counter = counter - 0x10000 + c->timer;
+		nextSample(nds, i);
+	}
+	c->counter = counter & 0xFFFF;
+}
+
+// 7-bit volume and pan settings 0..126, 127 mean N = 0..126, 128.
+static int32_t factor7(uint32_t v) {
+	v &= 0x7F;
+	return v == 127 ? 128 : (int32_t) v;
 }
 
 void spuEvent(struct NDS* nds, int64_t when) {
-	(void) nds;
-	(void) when;
+	struct Spu* s = nds->spu;
+	ndsSchedule(nds, EV_SPU, when + SAMPLE_PERIOD);
+	// Half the bus clock over 1024 bus cycles.
+	for (int i = 0; i < 16; ++i) {
+		runChannel(nds, i, 512);
+	}
+	// Each channel through its volume, divider and panning, to 16.8 bits ("Channel/Mixer
+	// Bit-Widths").
+	static const int shifts[4] = { 0, 1, 2, 4 };
+	int64_t left[16], right[16];
+	for (int i = 0; i < 16; ++i) {
+		struct Channel* c = &s->ch[i];
+		// 16.4 after the divider, 16.11 after the volume, 16.18 after panning, 16.8 kept.
+		int64_t v = ((int64_t) c->sample << 4) >> shifts[(c->control >> 8) & 3];
+		v *= factor7(c->control);
+		int32_t const pan = factor7(c->control >> 16);
+		left[i] = (v * (128 - pan)) >> 10;
+		right[i] = (v * pan) >> 10;
+		if (!c->active && !(c->control & 0x8000)) {
+			left[i] = right[i] = 0;
+		}
+	}
+	// Channels 1 and 3 can be left out of the mixer.
+	bool const skip1 = s->soundcnt & 0x1000, skip3 = s->soundcnt & 0x2000;
+	int64_t mixL = 0, mixR = 0;
+	for (int i = 0; i < 16; ++i) {
+		if ((i == 1 && skip1) || (i == 3 && skip3)) {
+			continue;
+		}
+		mixL += left[i];
+		mixR += right[i];
+	}
+	// Capture: the mixer (clipped to 16.8) or channel 0/2.
+	for (int x = 0; x < 2; ++x) {
+		struct Capture* cp = &s->cap[x];
+		if (!(cp->control & 0x80)) {
+			continue;
+		}
+		int64_t in;
+		if (cp->control & 2) {
+			int a = x * 2;
+			in = (x ? right[a] : left[a]);
+			if (cp->control & 1) {
+				in += x ? right[a + 1] : left[a + 1];
+				// The addition's overflow bug: the result is cut to 16 bits.
+				in = (int16_t) (in >> 8) * 256;
+			} else if ((x ? right[a] : left[a]) < 0 && (x ? right[a + 1] : left[a + 1]) < 0) {
+				in = -0x8000 * 256;
+			}
+		} else {
+			in = x ? mixR : mixL;
+			in = in < -0x800000 ? -0x800000 : in > 0x7FFFFF ? 0x7FFFFF : in;
+		}
+		// The capture runs on channel 1's or 3's timer.
+		struct Channel* timer = &s->ch[x * 2 + 1];
+		uint32_t counter = cp->counter + 512;
+		while (counter >= 0x10000) {
+			counter = counter - 0x10000 + timer->timer;
+			uint32_t words = cp->length ? cp->length : 1;
+			// The fraction goes; with its top bit set the value rounds towards zero.
+			int const fraction = (cp->control & 8) ? 16 : 8;
+			int64_t whole = in >> fraction;
+			if (in < 0 && ((in >> (fraction - 1)) & 1)) {
+				whole += 1;
+			}
+			if (cp->control & 8) {
+				ndsWrite7(nds, cp->dest + cp->position, (uint32_t) whole & 0xFF, 1);
+				cp->position += 1;
+			} else {
+				ndsWrite7(nds, cp->dest + cp->position, (uint32_t) whole & 0xFFFF, 2);
+				cp->position += 2;
+			}
+			if (cp->position >= words * 4) {
+				cp->position = 0;
+				if (cp->control & 4) {
+					cp->control &= ~0x80;
+					break;
+				}
+			}
+		}
+		cp->counter = counter & 0xFFFF;
+	}
+	// Output selection, master volume, bias and clipping to 10 bits.
+	int64_t outs[2];
+	for (int side = 0; side < 2; ++side) {
+		int sel = (s->soundcnt >> (side ? 10 : 8)) & 3;
+		int64_t mix = side ? mixR : mixL;
+		int64_t* chans = side ? right : left;
+		switch (sel) {
+		case 1:
+			mix = chans[1];
+			break;
+		case 2:
+			mix = chans[3];
+			break;
+		case 3:
+			mix = chans[1] + chans[3];
+			break;
+		}
+		int64_t v = 0;
+		// Master volume N/128/64 makes 14.21; the fraction is dropped.
+		if (s->soundcnt & 0x8000) {
+			v = (mix * factor7(s->soundcnt)) >> 21;
+		}
+		v += s->bias & 0x3FF;
+		outs[side] = v < 0 ? 0 : v > 0x3FF ? 0x3FF : v;
+	}
+	if (nds->audioCount < nds->audioCapacity) {
+		nds->audio[nds->audioCount * 2] = (int16_t) ((outs[0] - 0x200) << 6);
+		nds->audio[nds->audioCount * 2 + 1] = (int16_t) ((outs[1] - 0x200) << 6);
+		nds->audioCount++;
+	}
 }
 
 uint32_t spuRead(struct NDS* nds, uint32_t address, int size) {
-	uint32_t o = address & 0x1FF;
-	if (o >= 0x120) {
-		return 0;
-	}
+	struct Spu* s = nds->spu;
+	uint32_t const o = address & 0x1FF;
 	uint32_t v = 0;
-	for (int i = 0; i < size; ++i) {
-		v |= (uint32_t) nds->spu->regs[(o + i) % 0x120] << (8 * i);
+	if (o < 0x100) {
+		struct Channel* c = &s->ch[o >> 4];
+		// Only SOUNDxCNT reads back; the other channel registers are write-only.
+		if ((o & 0xC) == 0) {
+			v = c->control;
+		}
+		v >>= (o & 3) * 8;
+	} else if (o >= 0x100 && o < 0x104) {
+		v = (uint32_t) s->soundcnt >> ((o & 3) * 8);
+	} else if (o >= 0x104 && o < 0x108) {
+		v = (uint32_t) s->bias >> ((o & 3) * 8);
+	} else if (o == 0x108 || o == 0x109) {
+		v = s->cap[o - 0x108].control;
+		if (size > 1 && o == 0x108) {
+			v |= (uint32_t) s->cap[1].control << 8;
+		}
+	} else if (o >= 0x110 && o < 0x114) {
+		v = s->cap[0].dest >> ((o & 3) * 8);
+	} else if (o >= 0x118 && o < 0x11C) {
+		v = s->cap[1].dest >> ((o & 3) * 8);
 	}
-	return v;
+	return size == 4 ? v : size == 2 ? v & 0xFFFF : v & 0xFF;
+}
+
+static void writeByte(struct NDS* nds, uint32_t o, uint8_t b) {
+	struct Spu* s = nds->spu;
+	if (o < 0x100) {
+		int const i = (int) (o >> 4);
+		struct Channel* c = &s->ch[i];
+		uint32_t const r = o & 0xF;
+		int const shift = (int) (r & 3) * 8;
+		if (r < 4) {
+			uint32_t old = c->control;
+			uint32_t mask = 0xFFu << shift;
+			c->control = (c->control & ~mask) | ((uint32_t) b << shift);
+			c->control &= 0xFF7F837F;
+			if (!(old & 0x80000000u) && (c->control & 0x80000000u)) {
+				start(s, i);
+			} else if (!(c->control & 0x80000000u)) {
+				c->active = false;
+			}
+		} else if (r < 8) {
+			c->source = ((c->source & ~(0xFFu << shift)) | ((uint32_t) b << shift)) & 0x07FFFFFC;
+		} else if (r < 10) {
+			c->timer = (uint16_t) ((c->timer & ~(0xFF << shift)) | b << shift);
+		} else if (r < 12) {
+			int sh = (int) (r - 10) * 8;
+			c->loopStart = (uint16_t) ((c->loopStart & ~(0xFF << sh)) | b << sh);
+		} else {
+			c->length = ((c->length & ~(0xFFu << shift)) | ((uint32_t) b << shift)) & 0x3FFFFF;
+		}
+		return;
+	}
+	switch (o) {
+	case 0x100:
+		s->soundcnt = (uint16_t) ((s->soundcnt & 0xFF00) | (b & 0x7F));
+		break;
+	case 0x101:
+		s->soundcnt = (uint16_t) ((s->soundcnt & 0x00FF) | ((b & 0xBF) << 8));
+		break;
+	case 0x104:
+		s->bias = (uint16_t) ((s->bias & 0x300) | b);
+		break;
+	case 0x105:
+		s->bias = (uint16_t) ((s->bias & 0xFF) | ((b & 3) << 8));
+		break;
+	case 0x108:
+	case 0x109: {
+		struct Capture* cp = &s->cap[o - 0x108];
+		bool was = cp->control & 0x80;
+		cp->control = b & 0x8F;
+		if (!was && (cp->control & 0x80)) {
+			cp->position = 0;
+			cp->counter = s->ch[(o - 0x108) * 2 + 1].timer;
+		}
+		break;
+	}
+	default:
+		if (o >= 0x110 && o < 0x114) {
+			int sh = (int) (o & 3) * 8;
+			s->cap[0].dest = ((s->cap[0].dest & ~(0xFFu << sh)) | ((uint32_t) b << sh)) & 0x07FFFFFC;
+		} else if (o >= 0x118 && o < 0x11C) {
+			int sh = (int) (o & 3) * 8;
+			s->cap[1].dest = ((s->cap[1].dest & ~(0xFFu << sh)) | ((uint32_t) b << sh)) & 0x07FFFFFC;
+		} else if (o == 0x114 || o == 0x115) {
+			int sh = (int) (o & 1) * 8;
+			s->cap[0].length = (uint16_t) ((s->cap[0].length & ~(0xFF << sh)) | b << sh);
+		} else if (o == 0x11C || o == 0x11D) {
+			int sh = (int) (o & 1) * 8;
+			s->cap[1].length = (uint16_t) ((s->cap[1].length & ~(0xFF << sh)) | b << sh);
+		}
+		break;
+	}
 }
 
 void spuWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
-	uint32_t o = address & 0x1FF;
-	for (int i = 0; i < size && o + i < 0x120; ++i) {
-		nds->spu->regs[o + i] = (uint8_t) (value >> (8 * i));
-	}
-	// Channels stop at once for now: the busy bit (SOUNDxCNT bit 31) reads 0.
-	if (o < 0x100) {
-		nds->spu->regs[(o & ~0xFu) + 3] &= 0x7F;
-	}
-}
-
-uint32_t wifiRead(struct NDS* nds, uint32_t address, int size) {
-	uint32_t o = address & 0x7FFF;
-	if (o == 0) {
-		return 0x1440;
-	}
-	uint32_t v = 0;
+	uint32_t const o = address & 0x1FF;
+	// The start bit is in SOUNDxCNT's top byte; it acts after the rest of the word is in.
 	for (int i = 0; i < size; ++i) {
-		v |= (uint32_t) nds->spu->wifi[(o + i) & 0xFFFF] << (8 * i);
-	}
-	return v;
-}
-
-void wifiWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
-	uint32_t o = address & 0x7FFF;
-	for (int i = 0; i < size; ++i) {
-		nds->spu->wifi[(o + i) & 0xFFFF] = (uint8_t) (value >> (8 * i));
+		writeByte(nds, o + (uint32_t) i, (uint8_t) (value >> (8 * i)));
 	}
 }
