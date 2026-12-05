@@ -228,9 +228,13 @@ void vramWrite(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t
 	while (mask) {
 		int bank = __builtin_ctz(mask);
 		mask &= mask - 1;
-		uint8_t* p = &nds->vram[bankOffset(nds, bank, offset)];
-		if (engine >= 0 && loadSized(p, size) != (size == 4 ? value : value & (size == 2 ? 0xFFFFu : 0xFFu))) {
-			nds->video2dGen[engine]++;
+		uint32_t const at = bankOffset(nds, bank, offset);
+		uint8_t* p = &nds->vram[at];
+		if (loadSized(p, size) != (size == 4 ? value : value & (size == 2 ? 0xFFFFu : 0xFFu))) {
+			nds->vramGen[at >> 14]++;
+			if (engine >= 0) {
+				nds->video2dGen[engine]++;
+			}
 		}
 		p[0] = (uint8_t) value;
 		if (size > 1) {

@@ -53,6 +53,36 @@ struct Polygon {
 
 enum { MAX_BANDS = 8, SPINS = 4000, YIELDS = 2000 };
 
+// Decoded textures (renderFrame): each by its parameters but the repeat and flip bits, and its
+// palette, with what it was decoded from: for each 16K page of texture and palette space texel()
+// reads for it, the page's memory and its count of changes (vramGen). A texture is decoded when it
+// is met unchanged in a later frame than the first; the cache empties when full.
+enum { TEX_SLOTS = 1024, TEX_POOL = 1 << 22, TEX_PAGES = 32 + 8 + 8 };
+
+struct TexPage {
+	uint64_t memory;
+	uint64_t gen;
+};
+
+struct TexEntry {
+	bool used;
+	bool decoded;
+	uint32_t key;
+	uint32_t palette;
+	// The frame it was met in first, unchanged since.
+	uint32_t frame;
+	uint32_t offset;
+	int pageCount;
+	struct TexPage pages[TEX_PAGES];
+};
+
+struct TexCache {
+	struct TexEntry slots[TEX_SLOTS];
+	uint32_t* pool;
+	uint32_t used;
+	uint32_t count;
+};
+
 struct RenderThread {
 	struct NDS* nds;
 	bool enabled;
@@ -194,6 +224,10 @@ struct Gpu3D {
 	uint16_t fogKey[3];
 	uint8_t fogKeyTable[32];
 	bool fogValid;
+	// Textures decoded to texels as texel() gives them, for each polygon of the frame being drawn
+	// (NULL where texel() is called for each pixel instead).
+	struct TexCache* texCache;
+	const uint32_t* polyTex[MAX_POLYGONS];
 	// What the last frame was drawn from: when a frame has the same, it comes out the same.
 	struct RenderRegs lastR;
 	struct Polygon* lastPolys;
@@ -236,7 +270,11 @@ struct Gpu3D* gpu3dCreate(void) {
 		memset(g->geo, 0, sizeof(struct GeometryThread));
 	}
 	g->lastPolys = calloc(MAX_POLYGONS, sizeof(struct Polygon));
-	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo || !g->lastPolys) {
+	g->texCache = calloc(1, sizeof(struct TexCache));
+	if (g->texCache) {
+		g->texCache->pool = malloc(TEX_POOL * sizeof(uint32_t));
+	}
+	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo || !g->lastPolys || !g->texCache || !g->texCache->pool) {
 		gpu3dDestroy(g);
 		return NULL;
 	}
@@ -289,6 +327,10 @@ void gpu3dDestroy(struct Gpu3D* g) {
 		pthread_join(geo->thread, NULL);
 	}
 	free(geo);
+	if (g->texCache) {
+		free(g->texCache->pool);
+	}
+	free(g->texCache);
 	free(g->lastPolys);
 	free(g->polys[0]);
 	free(g->polys[1]);
@@ -338,7 +380,12 @@ void gpu3dReset(struct NDS* nds) {
 	struct RenderThread* thread = g->thread;
 	struct GeometryThread* geo = g->geo;
 	struct Polygon* last = g->lastPolys;
+	struct TexCache* texCache = g->texCache;
+	texCache->count = 0;
+	texCache->used = 0;
+	memset(texCache->slots, 0, sizeof(texCache->slots));
 	memset(g, 0, sizeof(*g));
+	g->texCache = texCache;
 	g->polys[0] = p0;
 	g->polys[1] = p1;
 	g->thread = thread;
@@ -1453,12 +1500,11 @@ static uint16_t palColor(struct NDS* nds, uint32_t address) {
 	return p ? (uint16_t) (p[0] | p[1] << 8) : 0;
 }
 
-// A texel as 6-bit RGB and 5-bit alpha ("DS 3D Texture Formats").
-static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, int t, int* r, int* gr, int* b, int* a) {
-	int const format = (param >> 26) & 7;
+// Texture coordinates repeated (with flip) or clamped into the texture, in each direction.
+static void texWrap(uint32_t param, int* ps, int* pt) {
 	int const width = 8 << ((param >> 20) & 7);
 	int const height = 8 << ((param >> 23) & 7);
-	// Repeat (with flip) or clamp, in each direction.
+	int s = *ps, t = *pt;
 	if (param & (1u << 16)) {
 		if ((param & (1u << 18)) && (s & width)) {
 			s = width - 1 - (s & (width - 1));
@@ -1477,6 +1523,15 @@ static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, 
 	} else {
 		t = t < 0 ? 0 : t >= height ? height - 1 : t;
 	}
+	*ps = s;
+	*pt = t;
+}
+
+// A texel as 6-bit RGB and 5-bit alpha ("DS 3D Texture Formats").
+static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, int t, int* r, int* gr, int* b, int* a) {
+	int const format = (param >> 26) & 7;
+	int const width = 8 << ((param >> 20) & 7);
+	texWrap(param, &s, &t);
 	uint32_t const base = (param & 0xFFFF) * 8;
 	bool const zeroTransparent = param & (1u << 29);
 	uint32_t const pal = paletteBase * 16;
@@ -1576,6 +1631,97 @@ static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, 
 	*gr = expand((c >> 5) & 0x1F);
 	*b = expand((c >> 10) & 0x1F);
 	*a = alpha;
+}
+
+// The pages a texture's texels come from (its own, the 4x4 format's block data, the palettes), in
+// the frame being drawn.
+static int texPages(struct NDS* nds, uint32_t param, struct TexPage* out) {
+	struct Gpu3D* g = nds->gpu3d;
+	static const uint8_t bits[8] = { 0, 8, 2, 4, 8, 2, 8, 16 };
+	int const format = (param >> 26) & 7;
+	uint32_t const texels = (8u << ((param >> 20) & 7)) * (8u << ((param >> 23) & 7));
+	uint32_t const base = (param & 0xFFFF) * 8;
+	uint32_t starts[2] = { base, 0x20000 + ((base & 0x1FFFF) >> 1) + (base >= 0x40000 ? 0x10000 : 0) };
+	uint32_t lengths[2] = { texels * bits[format] / 8, format == 5 ? texels / 8 : 0 };
+	int n = 0;
+	for (int range = 0; range < 2; ++range) {
+		if (!lengths[range]) {
+			continue;
+		}
+		uint32_t const first = starts[range] >> 14;
+		uint32_t count = ((starts[range] & 0x3FFF) + lengths[range] + 0x3FFF) >> 14;
+		count = count > 32 ? 32 : count;
+		for (uint32_t i = 0; i < count && n < TEX_PAGES - 8; ++i) {
+			const uint8_t* p = g->r.texture[(first + i) & 31];
+			out[n++] = (struct TexPage) { (uintptr_t) p, p ? nds->vramGen[(p - nds->vram) >> 14] : 0 };
+		}
+	}
+	for (int i = 0; i < 8; ++i) {
+		const uint8_t* p = g->r.texPalette[i];
+		out[n++] = (struct TexPage) { (uintptr_t) p, p ? nds->vramGen[(p - nds->vram) >> 14] : 0 };
+	}
+	return n;
+}
+
+static void texCacheClear(struct TexCache* cache) {
+	memset(cache->slots, 0, sizeof(cache->slots));
+	cache->used = 0;
+	cache->count = 0;
+}
+
+// A polygon's texture decoded, or NULL while it is drawn texel by texel.
+static const uint32_t* texDecoded(struct NDS* nds, uint32_t param, uint32_t palette) {
+	struct Gpu3D* g = nds->gpu3d;
+	struct TexCache* cache = g->texCache;
+	uint32_t const key = param & 0x3FF0FFFF;
+	struct TexPage pages[TEX_PAGES];
+	int const pageCount = texPages(nds, param, pages);
+	uint32_t const hash = (key * 0x9E3779B1u) ^ (palette * 0x85EBCA6Bu);
+	for (uint32_t i = 0; i < TEX_SLOTS; ++i) {
+		struct TexEntry* t = &cache->slots[(hash + i) & (TEX_SLOTS - 1)];
+		if (t->used && (t->key != key || t->palette != palette)) {
+			continue;
+		}
+		if (!t->used || t->pageCount != pageCount || memcmp(t->pages, pages, (size_t) pageCount * sizeof(pages[0]))) {
+			if (!t->used) {
+				if (cache->count >= TEX_SLOTS / 2) {
+					texCacheClear(cache);
+					return NULL;
+				}
+				cache->count++;
+			}
+			*t = (struct TexEntry) { .used = true, .key = key, .palette = palette, .frame = g->r.frame, .pageCount = pageCount };
+			memcpy(t->pages, pages, (size_t) pageCount * sizeof(pages[0]));
+			return NULL;
+		}
+		if (t->decoded) {
+			return cache->pool + t->offset;
+		}
+		if (t->frame == g->r.frame) {
+			return NULL;
+		}
+		int const width = 8 << ((param >> 20) & 7);
+		int const height = 8 << ((param >> 23) & 7);
+		uint32_t const texels = (uint32_t) width * (uint32_t) height;
+		if (cache->used + texels > TEX_POOL) {
+			texCacheClear(cache);
+			return NULL;
+		}
+		uint32_t* out = cache->pool + cache->used;
+		for (int y = 0; y < height; ++y) {
+			for (int x = 0; x < width; ++x) {
+				int r, gr, b, a;
+				texel(nds, param, palette, x, y, &r, &gr, &b, &a);
+				out[y * width + x] = pack(r, gr, b, a);
+			}
+		}
+		t->decoded = true;
+		t->offset = cache->used;
+		cache->used += texels;
+		return out;
+	}
+	texCacheClear(cache);
+	return NULL;
 }
 
 // A point on an edge for one line: position, and what is interpolated, divided by w for
@@ -1684,6 +1830,8 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 	int const id = (int) ((attr >> 24) & 0x3F);
 	bool const wire = polyAlpha == 0;
 	bool const textured = (d3 & 1) && ((p->texParam >> 26) & 7) != 0;
+	const uint32_t* const decoded = textured ? g->polyTex[p - g->polys[g->r.buffer]] : NULL;
+	int const texShift = 3 + (int) ((p->texParam >> 20) & 7);
 	bool const depthEqual = attr & (1u << 14);
 	bool const updateDepth = attr & (1u << 11);
 	bool const fog = attr & (1u << 15);
@@ -1877,7 +2025,15 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 		int32_t trs[260], tgs[260], tbs[260], tas[260], srs[260], sgs[260], sbs[260];
 		for (int k = 0; k < drawn; ++k) {
 			int tr = 63, tg = 63, tb = 63, ta = 31;
-			if (textured) {
+			if (decoded) {
+				int s = tss[k], t = tts[k];
+				texWrap(p->texParam, &s, &t);
+				uint32_t const v = decoded[(t << texShift) + s];
+				tr = (int) (v & 63);
+				tg = (int) ((v >> 6) & 63);
+				tb = (int) ((v >> 12) & 63);
+				ta = (int) (v >> 24);
+			} else if (textured) {
 				texel(nds, p->texParam, p->palette, tss[k], tts[k], &tr, &tg, &tb, &ta);
 				if (debug3d.pixel && debugPolygon >= 0 && debug3d.pixelX == at[k] && debug3d.pixelY == y) {
 					fprintf(stderr, "pixel %d,%d poly %d s %d t %d rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", at[k], y, debugPolygon, tss[k], tts[k], tr, tg, tb, ta, fs[at[k]], left.x, right.x);
@@ -2291,6 +2447,21 @@ static void renderFrame(struct NDS* nds) {
 			shadows += ((polys[i].attr >> 4) & 3) == 3;
 		}
 		fprintf(stderr, "3d frame %u: %d polygons (%d opaque, %d shadow), clear %08x depth %04x, disp3dcnt %04x, viewport %08x | commands %u vertices %u culled %u far %u clipped %u swaps %u fifo %d swapPending %d\n", g->r.frame, count, opaque, shadows, g->r.clearColor, g->r.clearDepth, d3, g->viewport, debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps, g->fifoCount, g->swapPending);
+	}
+	uint32_t lastParam = 0, lastPalette = 0;
+	const uint32_t* lastTex = NULL;
+	for (int i = 0; i < count; ++i) {
+		uint32_t const param = polys[i].texParam;
+		g->polyTex[i] = NULL;
+		if (!(d3 & 1) || !((param >> 26) & 7)) {
+			continue;
+		}
+		if (!lastTex || param != lastParam || polys[i].palette != lastPalette) {
+			lastParam = param;
+			lastPalette = polys[i].palette;
+			lastTex = texDecoded(nds, param, lastPalette);
+		}
+		g->polyTex[i] = lastTex;
 	}
 	// Opaque polygons in order, then the translucent ones.
 	static const struct Polygon* translucent[MAX_POLYGONS];

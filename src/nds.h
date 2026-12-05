@@ -224,6 +224,9 @@ struct NDS {
 	// Counted up when VRAM is mapped again, and when the 3D engine draws a frame that differs.
 	uint32_t vramMaps;
 	uint32_t video3dFrames;
+	// Counted up when a 16K page of VRAM changes, for what is kept worked out from it (gpu3d.c's
+	// decoded textures).
+	uint32_t vramGen[SIZE_VRAM >> 14];
 	uint8_t oam[SIZE_OAM];
 	uint8_t* vram;
 	uint8_t wramControl;

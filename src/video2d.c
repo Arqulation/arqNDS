@@ -909,6 +909,9 @@ static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graph
 	eva = eva > 16 ? 16 : eva;
 	evb = evb > 16 ? 16 : evb;
 	uint8_t* dest = nds->vram + bank * 0x20000;
+	for (int page = 0; page < 8; ++page) {
+		nds->vramGen[bank * 8 + page]++;
+	}
 	for (int x = 0; x < widths[size]; ++x) {
 		uint32_t rgbA = a3d ? a3dLine[x] & PX_RGB : graphics[x];
 		bool alphaA = a3d ? ((a3dLine[x] >> 24) & 0x1F) != 0 : true;
