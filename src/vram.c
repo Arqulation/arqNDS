@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "gpu3d.h"
+
 #include <string.h>
 
 // VRAM banks A-I and where VRAMCNT puts them ("DS Memory Control - VRAM"). Each area is a list of
@@ -34,6 +36,7 @@ static void placeSlots(struct NDS* nds, uint16_t* table, int count, int bank, in
 }
 
 void vramRemap(struct NDS* nds) {
+	gpu3dSync(nds);
 	memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
 	memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
 	memset(nds->vramObjA, 0, sizeof(nds->vramObjA));

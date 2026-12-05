@@ -18,6 +18,8 @@ uint32_t gpu3dRead(struct NDS*, uint32_t address, int size);
 void gpu3dWrite(struct NDS*, uint32_t address, uint32_t value, int size);
 void gpu3dVBlank(struct NDS*);
 void gpu3dRender(struct NDS*);
+// Waits for a frame still rendering: before anything it reads changes, and before its output is used.
+void gpu3dSync(struct NDS*);
 void gpu3dEvent(struct NDS*);
 void gpu3dCheckDma(struct NDS*);
 // The GXFIFO IRQ holds while its condition does.

@@ -8,6 +8,7 @@
 
 #include "nds.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,17 @@ struct Polygon {
 	bool translucent;
 	bool wBuffer;
 	int minY, maxY;
+};
+
+struct RenderThread {
+	struct NDS* nds;
+	bool enabled;
+	bool started;
+	bool pending;
+	bool quit;
+	pthread_t thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
 };
 
 struct Gpu3D {
@@ -108,6 +120,28 @@ struct Gpu3D {
 	uint16_t toonTable[32];
 	uint16_t oneDotDepth;
 
+	// The registers and texture mapping as they were when the frame's rendering began.
+	struct {
+		uint16_t edgeColor[8];
+		uint8_t alphaRef;
+		uint32_t clearColor;
+		uint16_t clearDepth;
+		uint16_t clearOffset;
+		uint32_t fogColor;
+		uint16_t fogOffset;
+		uint8_t fogTable[32];
+		uint16_t toonTable[32];
+		uint16_t disp3dcnt;
+		uint16_t texture[32];
+		uint16_t texPalette[8];
+		int buffer;
+		uint32_t frame;
+	} r;
+
+	// A frame renders on its own thread from line 214 until the next frame needs it.
+	struct RenderThread* thread;
+	bool inFlight;
+
 	// The rendered frame: RGB666 with alpha in bits 24-28.
 	uint32_t frame[192][256];
 	// Per pixel buffers while rendering.
@@ -127,19 +161,37 @@ struct Gpu3D* gpu3dCreate(void) {
 	}
 	g->polys[0] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
-	if (!g->polys[0] || !g->polys[1]) {
+	g->thread = calloc(1, sizeof(struct RenderThread));
+	if (!g->polys[0] || !g->polys[1] || !g->thread) {
 		gpu3dDestroy(g);
 		return NULL;
 	}
+	const char* env = getenv("NDS_3D_THREAD");
+	g->thread->enabled = !env || atoi(env) != 0;
 	return g;
 }
 
 void gpu3dDestroy(struct Gpu3D* g) {
-	if (g) {
-		free(g->polys[0]);
-		free(g->polys[1]);
-		free(g);
+	if (!g) {
+		return;
 	}
+	struct RenderThread* t = g->thread;
+	if (t && t->started) {
+		pthread_mutex_lock(&t->mutex);
+		while (t->pending) {
+			pthread_cond_wait(&t->cond, &t->mutex);
+		}
+		t->quit = true;
+		pthread_cond_broadcast(&t->cond);
+		pthread_mutex_unlock(&t->mutex);
+		pthread_join(t->thread, NULL);
+		pthread_mutex_destroy(&t->mutex);
+		pthread_cond_destroy(&t->cond);
+	}
+	free(t);
+	free(g->polys[0]);
+	free(g->polys[1]);
+	free(g);
 }
 
 static void identity(int32_t* m) {
@@ -169,11 +221,14 @@ static void updateClip(struct Gpu3D* g) {
 
 void gpu3dReset(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
+	gpu3dSync(nds);
 	struct Polygon* p0 = g->polys[0];
 	struct Polygon* p1 = g->polys[1];
+	struct RenderThread* thread = g->thread;
 	memset(g, 0, sizeof(*g));
 	g->polys[0] = p0;
 	g->polys[1] = p1;
+	g->thread = thread;
 	identity(g->projection);
 	identity(g->position);
 	identity(g->vector);
@@ -1040,6 +1095,7 @@ uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 
 void gpu3dVBlank(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
+	gpu3dSync(nds);
 	if (!g->swapPending) {
 		return;
 	}
@@ -1066,7 +1122,7 @@ static uint32_t pack(int r, int gr, int b, int a) {
 }
 
 static const uint8_t* texByte(struct NDS* nds, uint32_t address) {
-	return vramAt(nds, nds->vramTexture, address & 0x7FFFF);
+	return vramAt(nds, nds->gpu3d->r.texture, address & 0x7FFFF);
 }
 
 static uint16_t texWord16(struct NDS* nds, uint32_t address) {
@@ -1075,7 +1131,7 @@ static uint16_t texWord16(struct NDS* nds, uint32_t address) {
 }
 
 static uint16_t palColor(struct NDS* nds, uint32_t address) {
-	const uint8_t* p = vramAt(nds, nds->vramTexPalette, address & 0x1FFFF);
+	const uint8_t* p = vramAt(nds, nds->gpu3d->r.texPalette, address & 0x1FFFF);
 	return p ? (uint16_t) (p[0] | p[1] << 8) : 0;
 }
 
@@ -1266,7 +1322,7 @@ static void readDebug3d(void) {
 
 static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 	struct Gpu3D* g = nds->gpu3d;
-	uint16_t const d3 = nds->disp3dcnt;
+	uint16_t const d3 = g->r.disp3dcnt;
 	uint32_t const attr = p->attr;
 	int const mode = (attr >> 4) & 3;
 	int const polyAlpha = (int) ((attr >> 16) & 0x1F);
@@ -1397,7 +1453,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 			// Toon and highlight shading take their color from the table at the red component.
 			int sr = vr, sg = vg, sb = vb;
 			if (mode == 2) {
-				uint16_t c = g->toonTable[(vr >> 1) & 31];
+				uint16_t c = g->r.toonTable[(vr >> 1) & 31];
 				sr = expand(c & 0x1F);
 				sg = expand((c >> 5) & 0x1F);
 				sb = expand((c >> 10) & 0x1F);
@@ -1450,7 +1506,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 				break;
 			}
 			// Alpha test; fully transparent pixels draw nothing.
-			if (a == 0 || ((d3 & 4) && a <= g->alphaRef)) {
+			if (a == 0 || ((d3 & 4) && a <= g->r.alphaRef)) {
 				continue;
 			}
 			if (a < 31) {
@@ -1498,27 +1554,22 @@ static int compareTranslucent(const void* a, const void* b) {
 	return pa < pb ? -1 : pa > pb;
 }
 
-void gpu3dRender(struct NDS* nds) {
+static void renderFrame(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
-	readDebug3d();
-	int const buf = g->geometry ^ 1;
-	uint16_t const d3 = nds->disp3dcnt;
-	if (!(nds->powcnt1 & 4)) {
-		memset(g->frame, 0, sizeof(g->frame));
-		return;
-	}
+	int const buf = g->r.buffer;
+	uint16_t const d3 = g->r.disp3dcnt;
 	// The rear plane: CLEAR_COLOR and CLEAR_DEPTH, or bitmaps in texture slots 2 and 3.
-	uint32_t const cc = g->clearColor;
+	uint32_t const cc = g->r.clearColor;
 	int const clearAlpha = (int) ((cc >> 16) & 0x1F);
 	int const clearId = (int) ((cc >> 24) & 0x3F);
-	uint32_t const cd = g->clearDepth & 0x7FFF;
+	uint32_t const cd = g->r.clearDepth & 0x7FFF;
 	uint32_t const clearDepth = cd * 0x200 + ((cd + 1) / 0x8000) * 0x1FF;
 	for (int y = 0; y < 192; ++y) {
 		for (int x = 0; x < 256; ++x) {
 			debugWriter[y][x] = -1;
 			if (d3 & 0x4000) {
-				int bx = (x + (g->clearOffset & 0xFF)) & 255;
-				int by = (y + ((g->clearOffset >> 8) & 0xFF)) & 255;
+				int bx = (x + (g->r.clearOffset & 0xFF)) & 255;
+				int by = (y + ((g->r.clearOffset >> 8) & 0xFF)) & 255;
 				uint32_t off = (uint32_t) (by * 256 + bx) * 2;
 				uint16_t c = texWord16(nds, 0x40000 + off);
 				uint16_t dd = texWord16(nds, 0x60000 + off);
@@ -1538,7 +1589,7 @@ void gpu3dRender(struct NDS* nds) {
 	}
 	int const count = g->polyCount[buf];
 	struct Polygon* polys = g->polys[buf];
-	if (debug3d.dump && debug3d.dumpFrame == nds->frame) {
+	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
 		for (int i = 0; i < count; ++i) {
 			const struct Polygon* pp = &polys[i];
 			fprintf(stderr, "poly %d attr %08x tex %08x pal %04x n %d:", i, pp->attr, pp->texParam, pp->palette, pp->count);
@@ -1555,7 +1606,7 @@ void gpu3dRender(struct NDS* nds) {
 			opaque += !polys[i].translucent;
 			shadows += ((polys[i].attr >> 4) & 3) == 3;
 		}
-		fprintf(stderr, "3d frame %u: %d polygons (%d opaque, %d shadow), clear %08x depth %04x, disp3dcnt %04x, viewport %08x | commands %u vertices %u culled %u far %u clipped %u swaps %u fifo %d swapPending %d\n", nds->frame, count, opaque, shadows, g->clearColor, g->clearDepth, d3, g->viewport, debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps, g->fifoCount, g->swapPending);
+		fprintf(stderr, "3d frame %u: %d polygons (%d opaque, %d shadow), clear %08x depth %04x, disp3dcnt %04x, viewport %08x | commands %u vertices %u culled %u far %u clipped %u swaps %u fifo %d swapPending %d\n", g->r.frame, count, opaque, shadows, g->r.clearColor, g->r.clearDepth, d3, g->viewport, debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps, g->fifoCount, g->swapPending);
 	}
 	// Opaque polygons in order, then the translucent ones.
 	static const struct Polygon* translucent[MAX_POLYGONS];
@@ -1574,7 +1625,7 @@ void gpu3dRender(struct NDS* nds) {
 	for (int i = 0; i < nt; ++i) {
 		renderPolygon(nds, translucent[i]);
 	}
-	if (debug3d.dump && debug3d.dumpFrame == nds->frame) {
+	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
 		FILE* f = fopen("writers.txt", "w");
 		for (int y = 0; y < 192; ++y) {
 			for (int x = 0; x < 256; ++x) {
@@ -1616,7 +1667,7 @@ void gpu3dRender(struct NDS* nds) {
 					fprintf(stderr, "\n");
 				}
 				if (mark) {
-					uint16_t c = g->edgeColor[id >> 3];
+					uint16_t c = g->r.edgeColor[id >> 3];
 					int a = (int) ((g->frame[y][x] >> 24) & 0x1F);
 					g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), a);
 				}
@@ -1627,7 +1678,7 @@ void gpu3dRender(struct NDS* nds) {
 	if (d3 & 0x80) {
 		int const shift = (d3 >> 8) & 15;
 		uint32_t const step = 0x400u >> shift;
-		uint32_t const fc = g->fogColor;
+		uint32_t const fc = g->r.fogColor;
 		int const fr = expand(fc & 0x1F), fg = expand((fc >> 5) & 0x1F), fb = expand((fc >> 10) & 0x1F);
 		int const fa = (int) ((fc >> 16) & 0x1F);
 		for (int y = 0; y < 192; ++y) {
@@ -1638,13 +1689,13 @@ void gpu3dRender(struct NDS* nds) {
 				uint32_t const z = g->depthBuf[y][x] >> 9;
 				int density;
 				if (!step) {
-					density = z <= g->fogOffset ? g->fogTable[0] : g->fogTable[31];
-				} else if (z <= (uint32_t) g->fogOffset + step) {
-					density = g->fogTable[0];
+					density = z <= g->r.fogOffset ? g->r.fogTable[0] : g->r.fogTable[31];
+				} else if (z <= (uint32_t) g->r.fogOffset + step) {
+					density = g->r.fogTable[0];
 				} else {
-					uint32_t pos = (z - g->fogOffset) / step - 1;
-					uint32_t frac = (z - g->fogOffset) % step;
-					density = pos >= 31 ? g->fogTable[31] : (int) ((g->fogTable[pos] * (step - frac) + g->fogTable[pos + 1] * frac) / step);
+					uint32_t pos = (z - g->r.fogOffset) / step - 1;
+					uint32_t frac = (z - g->r.fogOffset) % step;
+					density = pos >= 31 ? g->r.fogTable[31] : (int) ((g->r.fogTable[pos] * (step - frac) + g->r.fogTable[pos + 1] * frac) / step);
 				}
 				if (density >= 127) {
 					density = 128;
@@ -1663,6 +1714,86 @@ void gpu3dRender(struct NDS* nds) {
 	}
 }
 
+static void* renderThread(void* argument) {
+	struct RenderThread* t = argument;
+	pthread_mutex_lock(&t->mutex);
+	for (;;) {
+		while (!t->pending && !t->quit) {
+			pthread_cond_wait(&t->cond, &t->mutex);
+		}
+		if (t->quit) {
+			break;
+		}
+		pthread_mutex_unlock(&t->mutex);
+		renderFrame(t->nds);
+		pthread_mutex_lock(&t->mutex);
+		t->pending = false;
+		pthread_cond_broadcast(&t->cond);
+	}
+	pthread_mutex_unlock(&t->mutex);
+	return NULL;
+}
+
+void gpu3dSync(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	if (!g->inFlight) {
+		return;
+	}
+	struct RenderThread* t = g->thread;
+	pthread_mutex_lock(&t->mutex);
+	while (t->pending) {
+		pthread_cond_wait(&t->cond, &t->mutex);
+	}
+	pthread_mutex_unlock(&t->mutex);
+	g->inFlight = false;
+}
+
+void gpu3dRender(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	gpu3dSync(nds);
+	readDebug3d();
+	if (!(nds->powcnt1 & 4)) {
+		memset(g->frame, 0, sizeof(g->frame));
+		return;
+	}
+	memcpy(g->r.edgeColor, g->edgeColor, sizeof(g->r.edgeColor));
+	g->r.alphaRef = g->alphaRef;
+	g->r.clearColor = g->clearColor;
+	g->r.clearDepth = g->clearDepth;
+	g->r.clearOffset = g->clearOffset;
+	g->r.fogColor = g->fogColor;
+	g->r.fogOffset = g->fogOffset;
+	memcpy(g->r.fogTable, g->fogTable, sizeof(g->r.fogTable));
+	memcpy(g->r.toonTable, g->toonTable, sizeof(g->r.toonTable));
+	g->r.disp3dcnt = nds->disp3dcnt;
+	memcpy(g->r.texture, nds->vramTexture, sizeof(g->r.texture));
+	memcpy(g->r.texPalette, nds->vramTexPalette, sizeof(g->r.texPalette));
+	g->r.buffer = g->geometry ^ 1;
+	g->r.frame = nds->frame;
+	struct RenderThread* t = g->thread;
+	if (!t->enabled) {
+		renderFrame(nds);
+		return;
+	}
+	if (!t->started) {
+		t->nds = nds;
+		pthread_mutex_init(&t->mutex, NULL);
+		pthread_cond_init(&t->cond, NULL);
+		if (pthread_create(&t->thread, NULL, renderThread, t) != 0) {
+			t->enabled = false;
+			renderFrame(nds);
+			return;
+		}
+		t->started = true;
+	}
+	pthread_mutex_lock(&t->mutex);
+	t->pending = true;
+	pthread_cond_broadcast(&t->cond);
+	pthread_mutex_unlock(&t->mutex);
+	g->inFlight = true;
+}
+
 const uint32_t* gpu3dLine(struct NDS* nds, int line) {
+	gpu3dSync(nds);
 	return nds->gpu3d->frame[line < 0 ? 0 : line > 191 ? 191 : line];
 }
