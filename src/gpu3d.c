@@ -10,6 +10,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <stdalign.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,16 +79,21 @@ struct RenderThread {
 // SWAP_BUFFERS and keeps the FIFO's level; whole commands (and the buffer swaps at VBlank) go to this
 // thread in order through a ring of words: a header (command, parameter count; or GEO_SWAP with
 // SWAP_BUFFERS' bits) and the parameters.
-enum { GEO_RING = 1 << 16, GEO_SWAP = 1 << 30 };
+enum { GEO_RING = 1 << 16, GEO_SWAP = 1 << 30, GEO_BATCH = 32 };
 
 struct GeometryThread {
 	bool enabled;
 	bool started;
 	struct NDS* nds;
 	uint32_t ring[GEO_RING];
+	// The CPU's side writes at put and lets the thread see up to produced every GEO_BATCH words and
+	// at each sync; it looks at consumed again only when the ring may be full. Each side's counters
+	// are on their own cache line.
+	alignas(64) unsigned put;
+	unsigned room;
 	atomic_uint produced;
-	atomic_uint consumed;
-	atomic_int sleeping;
+	alignas(64) atomic_uint consumed;
+	alignas(64) atomic_int sleeping;
 	atomic_bool quit;
 	pthread_t thread;
 	pthread_mutex_t mutex;
@@ -225,7 +231,10 @@ struct Gpu3D* gpu3dCreate(void) {
 	g->polys[0] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->thread = calloc(1, sizeof(struct RenderThread));
-	g->geo = calloc(1, sizeof(struct GeometryThread));
+	g->geo = aligned_alloc(alignof(struct GeometryThread), sizeof(struct GeometryThread));
+	if (g->geo) {
+		memset(g->geo, 0, sizeof(struct GeometryThread));
+	}
 	g->lastPolys = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo || !g->lastPolys) {
 		gpu3dDestroy(g);
@@ -1045,6 +1054,19 @@ static void* geometryThread(void* argument) {
 	}
 }
 
+// Lets the thread see the commands written so far, and wakes it if it's asleep.
+static void geoPublish(struct GeometryThread* t) {
+	if (atomic_load_explicit(&t->produced, memory_order_relaxed) == t->put) {
+		return;
+	}
+	atomic_store(&t->produced, t->put);
+	if (atomic_load(&t->sleeping)) {
+		pthread_mutex_lock(&t->mutex);
+		pthread_cond_broadcast(&t->cond);
+		pthread_mutex_unlock(&t->mutex);
+	}
+}
+
 static void geoPut(struct NDS* nds, uint32_t header, const uint32_t* params, int count) {
 	struct GeometryThread* t = nds->gpu3d->geo;
 	if (!t->started) {
@@ -1062,19 +1084,20 @@ static void geoPut(struct NDS* nds, uint32_t header, const uint32_t* params, int
 		}
 		t->started = true;
 	}
-	unsigned const at = atomic_load_explicit(&t->produced, memory_order_relaxed);
-	while (at + 1 + (unsigned) count - atomic_load_explicit(&t->consumed, memory_order_acquire) > GEO_RING) {
-		geoRelax();
+	unsigned const at = t->put;
+	if (at + 1 + (unsigned) count - t->room > GEO_RING) {
+		geoPublish(t);
+		while (at + 1 + (unsigned) count - (t->room = atomic_load_explicit(&t->consumed, memory_order_acquire)) > GEO_RING) {
+			geoRelax();
+		}
 	}
 	t->ring[at % GEO_RING] = header | (uint32_t) count << 8;
 	for (int i = 0; i < count; ++i) {
 		t->ring[(at + 1 + (unsigned) i) % GEO_RING] = params[i];
 	}
-	atomic_store(&t->produced, at + 1 + (unsigned) count);
-	if (atomic_load(&t->sleeping)) {
-		pthread_mutex_lock(&t->mutex);
-		pthread_cond_broadcast(&t->cond);
-		pthread_mutex_unlock(&t->mutex);
+	t->put = at + 1 + (unsigned) count;
+	if (t->put - atomic_load_explicit(&t->produced, memory_order_relaxed) >= GEO_BATCH || (header & GEO_SWAP)) {
+		geoPublish(t);
 	}
 }
 
@@ -1082,7 +1105,8 @@ void gpu3dSyncGeometry(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	struct GeometryThread* t = g->geo;
 	if (t->started) {
-		unsigned const at = atomic_load_explicit(&t->produced, memory_order_relaxed);
+		geoPublish(t);
+		unsigned const at = t->put;
 		int spins = 0;
 		while (atomic_load_explicit(&t->consumed, memory_order_acquire) != at) {
 			if (++spins < 4000) {
@@ -1346,7 +1370,9 @@ uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint32_t const a = address & 0xFFE;
 	bool const status = a == 0x600 || a == 0x602;
-	if ((!status || g->boxPending) && a != 0x320) {
+	// The command ports read as nothing; the counts, test results and matrices need the geometry
+	// engine done with what it has.
+	if ((status && g->boxPending) || (a >= 0x604 && a < 0x6A4)) {
 		gpu3dSyncGeometry(nds);
 		g->boxPending = false;
 	}
