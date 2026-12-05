@@ -58,6 +58,11 @@ struct Cart {
 	uint32_t detectPc;
 	uint8_t pending[8];
 	int pendingCount;
+	// Infrared carts (game code "I..."): the first byte after chip select picks the save chip (00h)
+	// or the infrared port; irStep counts the bytes of an infrared command.
+	bool infrared;
+	int irMode;
+	int irStep;
 };
 
 bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);

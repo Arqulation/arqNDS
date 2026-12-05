@@ -172,6 +172,7 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	cart->size = size;
 	cart->mirrorMask = mirror - 1;
 	memcpy(cart->gameCode, rom + 0xC, 4);
+	cart->infrared = cart->gameCode[0] == 'I';
 	// A Macronix ID: (size in MB - 1), or for 256 MB and up (100h - size / 256 MB); bit 31 for the
 	// 128 MB and bigger chips of the newer protocol ("DS Cartridge Protocol", 1st Get ROM Chip ID).
 	uint32_t megabytes = mirror >> 20;
@@ -355,7 +356,7 @@ static uint32_t saveSizeFor(enum SaveType type) {
 	case SAVE_EEPROM:
 		return 64 << 10;
 	case SAVE_FLASH:
-		return 1 << 20;
+		return 512 << 10;
 	default:
 		return 0;
 	}
@@ -407,7 +408,8 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 			return 0xFF;
 		}
 		{
-			static const uint8_t id[3] = { 0x20, 0x40, 0x14 };
+			// An ST serial FLASH of the size emulated.
+			uint8_t const id[3] = { 0x20, 0x40, (uint8_t) (cart->saveSize >= (1u << 20) ? 0x14 : cart->saveSize >= (512u << 10) ? 0x13 : 0x12) };
 			return step <= 3 ? id[step - 1] : 0xFF;
 		}
 	case 0x03:
@@ -487,6 +489,14 @@ static uint8_t saveTransfer(struct Cart* cart, uint8_t value, uint32_t pc) {
 	if (cart->saveType != SAVE_UNKNOWN) {
 		return saveByte(cart, value);
 	}
+	// Only FLASH answers RDID ("DS Cartridge Backup", Detection): a game that asks for the ID first
+	// has FLASH.
+	if (cart->pendingCount == 0 && cart->saveStep == 0 && value == 0x9F) {
+		uint8_t const status = cart->saveStatus;
+		saveSetType(cart, SAVE_FLASH);
+		cart->saveStatus = status;
+		return saveByte(cart, value);
+	}
 	if (cart->pendingCount == 0 && cart->saveStep == 0 && !addressed(value)) {
 		cart->saveType = SAVE_EEPROM;
 		uint8_t out = saveByte(cart, value);
@@ -514,15 +524,37 @@ static uint8_t saveTransfer(struct Cart* cart, uint8_t value, uint32_t pc) {
 	return saveByte(cart, value);
 }
 
+// The infrared cart's command byte ("DS Cart Infrared Cartridge SPI Commands"): 00h passes the rest
+// to the save chip; RX returns no packet, TX and the memory commands are taken and ignored, 08h
+// answers the version AAh.
+static uint8_t infraredByte(struct Cart* cart, uint8_t value, uint32_t pc) {
+	if (cart->irStep == 0) {
+		cart->irMode = value;
+		cart->irStep = 1;
+		return 0xFF;
+	}
+	if (cart->irMode == 0) {
+		return saveTransfer(cart, value, pc);
+	}
+	int const step = cart->irStep++;
+	switch (cart->irMode) {
+	case 0x08:
+		return step == 1 ? 0xAA : 0;
+	default:
+		return 0;
+	}
+}
+
 static void auxSpiWrite(struct NDS* nds, struct Cart* cart, uint8_t value, uint32_t pc) {
 	if (!(cart->auxSpiControl & (1u << 15)) || !(cart->auxSpiControl & (1u << 13))) {
 		return;
 	}
-	cart->auxSpiData = saveTransfer(cart, value, pc);
+	cart->auxSpiData = cart->infrared ? infraredByte(cart, value, pc) : saveTransfer(cart, value, pc);
 	if (getenv("NDS_SAVELOG")) {
 		fprintf(stderr, "save %08x: out %02x in %02x hold %d type %d\n", pc, value, cart->auxSpiData, !!(cart->auxSpiControl & 0x40), cart->saveType);
 	}
 	if (!(cart->auxSpiControl & (1u << 6))) {
+		cart->irStep = 0;
 		cart->pendingCount = 0;
 		if (cart->saveType == SAVE_UNKNOWN) {
 			cart->selected = false;
