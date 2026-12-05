@@ -273,13 +273,14 @@ static void mixSample(struct NDS* nds) {
 	// Each channel through its volume, divider and panning, to 16.8 bits ("Channel/Mixer
 	// Bit-Widths"); a stopped channel without Hold gives nothing.
 	static const int shifts[4] = { 0, 1, 2, 4 };
-	int64_t left[16], right[16];
+	int64_t left[16] = { 0 }, right[16] = { 0 };
+	unsigned heard = 0;
 	for (int i = 0; i < 16; ++i) {
 		struct Channel* c = &s->ch[i];
 		if (!c->active && !(c->control & 0x8000)) {
-			left[i] = right[i] = 0;
 			continue;
 		}
+		heard |= 1u << i;
 		// 16.4 after the divider, 16.11 after the volume, 16.18 after panning, 16.8 kept.
 		int64_t v = ((int64_t) c->sample << 4) >> shifts[(c->control >> 8) & 3];
 		v *= factor7(c->control);
@@ -288,12 +289,15 @@ static void mixSample(struct NDS* nds) {
 		right[i] = (v * pan) >> 10;
 	}
 	// Channels 1 and 3 can be left out of the mixer.
-	bool const skip1 = s->soundcnt & 0x1000, skip3 = s->soundcnt & 0x2000;
+	if (s->soundcnt & 0x1000) {
+		heard &= ~2u;
+	}
+	if (s->soundcnt & 0x2000) {
+		heard &= ~8u;
+	}
 	int64_t mixL = 0, mixR = 0;
-	for (int i = 0; i < 16; ++i) {
-		if ((i == 1 && skip1) || (i == 3 && skip3)) {
-			continue;
-		}
+	for (; heard; heard &= heard - 1) {
+		int const i = __builtin_ctz(heard);
 		mixL += left[i];
 		mixR += right[i];
 	}
