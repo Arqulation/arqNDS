@@ -19,6 +19,11 @@ enum {
 	CART_DATA,
 	CART_CHIP_ID,
 	CART_ZERO,
+	CART_CONSTANT,
+	CART_NAND_RW,
+	CART_NAND_WRITE,
+	CART_NAND_BB,
+	CART_NAND_ID,
 };
 
 static uint32_t read32(const uint8_t* p) {
@@ -173,11 +178,42 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	cart->mirrorMask = mirror - 1;
 	memcpy(cart->gameCode, rom + 0xC, 4);
 	cart->infrared = cart->gameCode[0] == 'I';
+	// The NAND carts, by game code (their chips are 128 MB Samsung NAND, ID bit 27 set).
+	if (!memcmp(cart->gameCode, "UXB", 3) || !memcmp(cart->gameCode, "UOR", 3)) {
+		cart->isNand = true;
+		cart->chipId = 0xEC | 0x7F << 8 | (cart->gameCode[1] == 'X' ? 1u : 0u) << 16 | 0x88u << 24;
+		uint32_t rwStart = (uint32_t) (rom[0x96] | rom[0x97] << 8) * 0x20000;
+		if (!rwStart) {
+			// The oldest NAND title leaves the header's region entries zero; its RW region is 8MB below
+			// the reserved region at 7A00000h.
+			rwStart = 0x07200000;
+		}
+		cart->rwStart = rwStart;
+		cart->nandSize = 0x07A00000 > rwStart ? 0x07A00000 - rwStart : 0;
+		cart->nand = malloc(cart->nandSize ? cart->nandSize : 1);
+		if (cart->nand) {
+			for (uint32_t i = 0; i < cart->nandSize; ++i) {
+				uint32_t at = rwStart + i;
+				cart->nand[i] = at < size ? rom[at] : 0xFF;
+			}
+		}
+		cart->nandStatus = 0x20;
+		// The 94h reply carries a 16-byte cart identity at 18h, and the last 800h bytes of the RW region
+		// start with a 28h-byte record that games need non-blank. A dump can't hold that record (the RW
+		// region reads FFh in ROM mode), so one made-up identity fills both.
+		static const uint8_t identity[16] = { 0x41, 0x52, 0x51, 0x4E, 0x44, 0x53, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 };
+		memcpy(cart->nandId, identity, sizeof identity);
+		if (cart->nand && cart->nandSize >= 0x800) {
+			memcpy(cart->nand + cart->nandSize - 0x800, identity, sizeof identity);
+		}
+	}
 	// A Macronix ID: (size in MB - 1), or for 256 MB and up (100h - size / 256 MB); bit 31 for the
 	// 128 MB and bigger chips of the newer protocol ("DS Cartridge Protocol", 1st Get ROM Chip ID).
 	uint32_t megabytes = mirror >> 20;
 	uint32_t sizeByte = megabytes == 0 ? 0 : megabytes <= 128 ? megabytes - 1 : 0x100 - megabytes / 256;
-	cart->chipId = 0xC2 | sizeByte << 8 | (megabytes >= 128 ? 0x80000000u : 0);
+	if (!cart->isNand) {
+		cart->chipId = 0xC2 | sizeByte << 8 | (megabytes >= 128 ? 0x80000000u : 0);
+	}
 	cart->saveType = SAVE_UNKNOWN;
 	nds->cart = cart;
 	return true;
@@ -187,6 +223,7 @@ void cartUnload(struct NDS* nds) {
 	if (nds->cart) {
 		free(nds->cart->rom);
 		free(nds->cart->save);
+		free(nds->cart->nand);
 		free(nds->cart);
 		nds->cart = NULL;
 	}
@@ -264,20 +301,84 @@ static void startTransfer(struct NDS* nds, struct Cart* cart) {
 	cart->left = blocks[(cart->romControl >> 24) & 7];
 	cart->moved = 0;
 	cart->romControl &= ~(1u << 23);
+	cart->address = (uint32_t) cart->command[1] << 24 | cart->command[2] << 16 | cart->command[3] << 8 | cart->command[4];
 	switch (cart->command[0]) {
 	case 0xB7:
 		cart->kind = CART_DATA;
-		cart->address = (uint32_t) cart->command[1] << 24 | cart->command[2] << 16 | cart->command[3] << 8 | cart->command[4];
+		if (cart->isNand && cart->nandRwMode) {
+			cart->kind = CART_NAND_RW;
+		}
 		break;
 	case 0xB8:
 		cart->kind = CART_CHIP_ID;
 		break;
 	default:
 		cart->kind = CART_ZERO;
+		if (!cart->isNand) {
+			break;
+		}
+		switch (cart->command[0]) {
+		case 0xB2:
+			if (cart->address >= cart->rwStart) {
+				cart->nandRwMode = true;
+				cart->nandWindow = cart->address & ~0x1FFFFu;
+			}
+			break;
+		case 0x8B:
+			cart->nandRwMode = false;
+			break;
+		case 0x85:
+			if (cart->nandRwMode) {
+				cart->nandStatus |= 0x10;
+			}
+			break;
+		case 0x87:
+			cart->nandStatus &= ~0x10;
+			break;
+		case 0x81:
+			cart->kind = CART_NAND_WRITE;
+			if (cart->nandBufferFill == 0) {
+				cart->nandBufferAddress = cart->address;
+			}
+			break;
+		case 0x82:
+			// The write buffer goes to the NAND, and write enable clears.
+			if (cart->nandBufferValid && (cart->nandStatus & 0x10)) {
+				uint32_t at = (cart->nandBufferAddress & ~0x7FFu) - cart->rwStart;
+				for (uint32_t i = 0; i < 0x800 && at + i < cart->nandSize; ++i) {
+					cart->nand[at + i] = cart->nandBuffer[i];
+				}
+				cart->saveDirty = true;
+			}
+			cart->nandStatus &= ~0x10;
+			break;
+		case 0x84:
+			cart->nandBufferValid = false;
+			cart->nandBufferFill = 0;
+			break;
+		case 0xD6:
+			cart->kind = CART_CONSTANT;
+			cart->word = cart->nandStatus * 0x01010101u;
+			break;
+		case 0x94:
+			cart->kind = CART_NAND_ID;
+			break;
+		case 0xB0:
+			cart->kind = CART_CONSTANT;
+			cart->word = 0x01010101;
+			break;
+		case 0x0B:
+			cart->kind = CART_DATA;
+			cart->address = 0;
+			break;
+		case 0xBB:
+			cart->kind = CART_NAND_BB;
+			break;
+		}
 		break;
 	}
 	if (getenv("NDS_CARTLOG")) {
-		fprintf(stderr, "cart cmd %02x %02x%02x%02x%02x len %x romctrl %08x frame %u now %lld\n", cart->command[0], cart->command[1], cart->command[2], cart->command[3], cart->command[4], cart->left, cart->romControl, nds->frame, (long long) nds->now);
+		fprintf(stderr, "cart cmd %02x %02x%02x%02x%02x len %x romctrl %08x frame %u pc9 %08x\n", cart->command[0], cart->command[1], cart->command[2], cart->command[3], cart->command[4], cart->left, cart->romControl, nds->frame, nds->arm9.r[15]);
 	}
 	uint32_t const gap1 = cart->romControl & 0x1FFF;
 	if (!cart->left) {
@@ -318,9 +419,39 @@ void cartEvent(struct NDS* nds) {
 	case CART_CHIP_ID:
 		cart->word = cart->chipId;
 		break;
+	case CART_CONSTANT:
+		break;
+	case CART_NAND_RW: {
+		// Reads stay within the selected 128K window; past the RW space, FFh.
+		uint32_t at = cart->nandWindow | ((cart->address + cart->moved) & 0x1FFFF);
+		uint32_t off = at - cart->rwStart;
+		cart->word = 0;
+		for (int i = 0; i < 4; ++i) {
+			uint8_t b = off + (uint32_t) i < cart->nandSize ? cart->nand[off + (uint32_t) i] : 0xFF;
+			cart->word |= (uint32_t) b << (8 * i);
+		}
+		break;
+	}
+	case CART_NAND_BB:
+		// "1X 04 09 20 04, plus zeroes".
+		cart->word = cart->moved == 0 ? 0x20090417u : cart->moved == 4 ? 0x04 : 0;
+		break;
+	case CART_NAND_ID:
+		cart->word = 0;
+		if (cart->moved >= 0x18 && cart->moved < 0x28) {
+			memcpy(&cart->word, cart->nandId + (cart->moved - 0x18), 4);
+		}
+		break;
+	case CART_NAND_WRITE:
+		// The cart wants the next word.
+		break;
 	default:
 		cart->word = 0;
 		break;
+	}
+	if (cart->kind == CART_DATA && cart->isNand && cart->address + cart->moved >= cart->rwStart && cart->command[0] == 0xB7) {
+		// The RW space reads FFh in ROM mode.
+		cart->word = 0xFFFFFFFF;
 	}
 	cart->romControl |= 1u << 23;
 	if (cartOwner9(nds)) {
@@ -328,6 +459,23 @@ void cartEvent(struct NDS* nds) {
 	} else {
 		dmaTrigger(nds, false, 2);
 	}
+}
+
+void cartWriteData(struct NDS* nds, uint32_t value) {
+	struct Cart* cart = nds->cart;
+	if (!cart || !(cart->romControl & (1u << 23)) || cart->kind != CART_NAND_WRITE) {
+		return;
+	}
+	if (cart->nandBufferFill + 4 <= 0x800) {
+		for (int i = 0; i < 4; ++i) {
+			cart->nandBuffer[cart->nandBufferFill++] = (uint8_t) (value >> (8 * i));
+		}
+	}
+	if (cart->nandBufferFill >= 0x800) {
+		cart->nandBufferValid = true;
+		cart->nandBufferFill = 0;
+	}
+	cartReadData(nds);
 }
 
 uint32_t cartReadData(struct NDS* nds) {

@@ -457,6 +457,12 @@ uint32_t io9Read(struct NDS* nds, uint32_t address, int size) {
 }
 
 void io9Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	if (address == 0x04100010) {
+		if (!(nds->io9.exmem & (1u << 11))) {
+			cartWriteData(nds, value);
+		}
+		return;
+	}
 	if (address >= 0x04010000) {
 		return;
 	}
@@ -520,6 +526,12 @@ void io7Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	if (address >= 0x04800000 && address < 0x04810000) {
 		if (nds->powcnt2 & 2) {
 			wifiWrite(nds, address, value, size);
+		}
+		return;
+	}
+	if (address == 0x04100010) {
+		if (nds->io9.exmem & (1u << 11)) {
+			cartWriteData(nds, value);
 		}
 		return;
 	}

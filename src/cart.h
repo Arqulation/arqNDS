@@ -58,6 +58,20 @@ struct Cart {
 	uint32_t detectPc;
 	uint8_t pending[8];
 	int pendingCount;
+	// NAND carts ("DS Cartridge NAND"): the read/write region from rwStart on (kept in nand, which
+	// starts as the dump's), the 128K window selected, the 800h-byte write buffer and the status.
+	bool isNand;
+	bool nandRwMode;
+	uint32_t nandWindow;
+	uint32_t rwStart;
+	uint8_t* nand;
+	uint32_t nandSize;
+	uint8_t nandBuffer[0x800];
+	uint32_t nandBufferAddress;
+	int nandBufferFill;
+	bool nandBufferValid;
+	uint8_t nandStatus;
+	uint8_t nandId[16];
 	// Infrared carts (game code "I..."): the first byte after chip select picks the save chip (00h)
 	// or the infrared port; irStep counts the bytes of an infrared command.
 	bool infrared;
@@ -74,6 +88,8 @@ void cartDirectBoot(struct NDS*);
 uint32_t cartRead(struct NDS*, uint32_t address, int size);
 void cartWrite(struct NDS*, uint32_t address, uint32_t value, int size, uint32_t pc);
 uint32_t cartReadData(struct NDS*);
+// A word from the CPU or DMA for a transfer in the write direction (NAND carts).
+void cartWriteData(struct NDS*, uint32_t value);
 void cartEvent(struct NDS*);
 
 #endif
