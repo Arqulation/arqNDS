@@ -217,7 +217,39 @@ static void dmaRun(struct NDS* nds, bool arm9, int channel) {
 	if (arm9 && mode == 7 && units > 112) {
 		units = 112;
 	}
+	uint32_t const moved = units;
 	int64_t cost = 0;
+	int const sourceStep = sourceControl == 0 ? size : sourceControl == 1 ? -size : 0;
+	int const destStep = (destControl == 0 || destControl == 3) ? size : destControl == 1 ? -size : 0;
+	uint32_t const lastSource = d->nowSource + (uint32_t) (sourceStep * (int64_t) (units ? units - 1 : 0));
+	uint32_t const lastDest = d->nowDest + (uint32_t) (destStep * (int64_t) (units ? units - 1 : 0));
+	// An ARM9 transfer within one region each way (the usual case): its cost worked out at once,
+	// main RAM read directly and the geometry engine's ports written directly.
+	bool const toGeometry = (d->nowDest >> 24) == 0x04 && (d->nowDest & 0xFFFFFF) >= 0x400 && (d->nowDest & 0xFFFFFF) < 0x700 && (lastDest >> 24) == 0x04 && (lastDest & 0xFFFFFF) >= 0x400 && (lastDest & 0xFFFFFF) < 0x700;
+	if (arm9 && units && (d->nowSource >> 24) == (lastSource >> 24) && (d->nowDest >> 24) == (lastDest >> 24) && (d->nowSource >> 24) != 0x04 && ((d->nowDest >> 24) != 0x04 || toGeometry)) {
+		uint32_t source = d->nowSource, dest = d->nowDest;
+		cost = arm9BusCycles(source, size, false) + arm9BusCycles(dest, size, false) + (int64_t) (units - 1) * (arm9BusCycles(source, size, true) + arm9BusCycles(dest, size, true));
+		bool const fromMain = (source >> 24) == 0x02;
+		for (uint32_t i = 0; i < units; ++i) {
+			uint32_t value;
+			if (fromMain) {
+				const uint8_t* p = &nds->main[source & ~(uint32_t) (size - 1) & nds->mainMask];
+				value = size == 4 ? (p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24) : (uint32_t) (p[0] | p[1] << 8);
+			} else {
+				value = ndsBusRead9(nds, source, size);
+			}
+			if (toGeometry) {
+				gpu3dWrite(nds, dest & ~(uint32_t) (size - 1), value, size);
+			} else {
+				ndsBusWrite9(nds, dest, value, size);
+			}
+			source += (uint32_t) sourceStep;
+			dest += (uint32_t) destStep;
+		}
+		d->nowSource = source;
+		d->nowDest = dest;
+		units = 0;
+	}
 	for (uint32_t i = 0; i < units; ++i) {
 		uint32_t value;
 		if (arm9) {
@@ -249,7 +281,7 @@ static void dmaRun(struct NDS* nds, bool arm9, int channel) {
 	// A geometry FIFO DMA goes on 112 words at a time while the FIFO is less than half full
 	// (gpu3dCheckDma).
 	if (arm9 && mode == 7) {
-		d->nowCount -= units;
+		d->nowCount -= moved;
 		if (d->nowCount) {
 			return;
 		}
