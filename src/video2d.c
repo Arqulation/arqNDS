@@ -775,8 +775,8 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		u32x4 const special = effects & ~objBlend & ~blend3d & topTarget;
 		u32x4 const bitmap = objBlend & nonzero(top & (uint32_t) PX_BITMAP);
 		u32x4 fa = zero + eva, fb = zero + evb;
-		fa = pick(bitmap, ((top >> PX_ALPHA_SHIFT) & 0xF) + 1, fa);
-		fa = pick(blend3d, ((top >> PX_ALPHA_SHIFT) & 0x1F) >> 1, fa);
+		fa = pick(bitmap, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0xF) + 1, fa);
+		fa = pick(blend3d, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0x1F) >> 1, fa);
 		fb = pick(bitmap | blend3d, 16 - fa, fb);
 		u32x4 color = top & (uint32_t) PX_RGB;
 		u32x4 const blended = objBlend | blend3d | (effect == 1 ? special & secondTarget : zero);
