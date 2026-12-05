@@ -7,6 +7,7 @@
 #include "gpu3d.h"
 #include "video.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 // The two 2D engines, a line at a time ("DS Video" and the GBA's LCD chapters it builds on): BGs in
@@ -248,7 +249,7 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 	memset(l->obj, 0, sizeof(l->obj));
 	memset(l->objPriority, 4, sizeof(l->objPriority));
 	memset(l->objWindow, 0, sizeof(l->objWindow));
-	if (!(e->dispcnt & 0x1000)) {
+	if (!(e->dispcnt & 0x1000) || getenv("NDS_NO_OBJ")) {
 		return;
 	}
 	const uint8_t* oam = nds->oam + (b ? 0x400 : 0);

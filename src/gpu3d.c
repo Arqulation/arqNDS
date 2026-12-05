@@ -312,7 +312,7 @@ static int32_t component(const struct Vertex* v, int c) {
 
 static struct Vertex lerpVertex(const struct Vertex* a, const struct Vertex* b, int64_t num, int64_t den) {
 	struct Vertex o;
-#define L(f) o.f = (int32_t) (a->f + (den ? ((int64_t) (b->f - a->f) * num) / den : 0))
+#define L(f) o.f = (int32_t) (a->f + (den ? (((int64_t) b->f - a->f) * num) / den : 0))
 	L(x);
 	L(y);
 	L(z);
@@ -356,10 +356,10 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	// Facing: anticlockwise on screen (Y up) is the front ("DS 3D Polygon Definitions by
 	// Vertices"). The determinant of the clip coordinates (x, y, w) has the sign of the screen area
 	// for w > 0, without dividing.
-	int64_t ax = in[1].x - in[0].x, ay = in[1].y - in[0].y, aw = in[1].w - in[0].w;
-	int64_t bx = in[2].x - in[0].x, by = in[2].y - in[0].y, bw = in[2].w - in[0].w;
-	int64_t cx = ay * bw - aw * by, cy = aw * bx - ax * bw, cw = ax * by - ay * bx;
-	int64_t dot = cx * in[0].x + cy * in[0].y + cw * in[0].w;
+	__int128 ax = (int64_t) in[1].x - in[0].x, ay = (int64_t) in[1].y - in[0].y, aw = (int64_t) in[1].w - in[0].w;
+	__int128 bx = (int64_t) in[2].x - in[0].x, by = (int64_t) in[2].y - in[0].y, bw = (int64_t) in[2].w - in[0].w;
+	__int128 cx = ay * bw - aw * by, cy = aw * bx - ax * bw, cw = ax * by - ay * bx;
+	__int128 dot = cx * in[0].x + cy * in[0].y + cw * in[0].w;
 	bool front = dot > 0;
 	// Line segments (a vertex twice) have no sides and always render.
 	if (dot != 0 && !(front ? (attr & 0x80) : (attr & 0x40))) {
@@ -742,7 +742,8 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 		vertex(nds, g->vx, sign16(p[0]), sign16(p[0] >> 16));
 		break;
 	case 0x28:
-		vertex(nds, (int16_t) (g->vx + (sign10(p[0]) << 3)), (int16_t) (g->vy + (sign10(p[0] >> 10) << 3)), (int16_t) (g->vz + (sign10(p[0] >> 20) << 3)));
+		// VTX_DIFF's 10-bit differences are 12-bit fractions already (+/-0.125).
+		vertex(nds, (int16_t) (g->vx + sign10(p[0])), (int16_t) (g->vy + sign10(p[0] >> 10)), (int16_t) (g->vz + sign10(p[0] >> 20)));
 		break;
 	case 0x29:
 		g->polyAttrPending = p[0];
@@ -1216,6 +1217,9 @@ static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct
 	out->depth = a->depth + ((double) b->depth - a->depth) * f;
 }
 
+static int debugPolygon;
+static int16_t debugWriter[192][256];
+
 static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint16_t const d3 = nds->disp3dcnt;
@@ -1232,9 +1236,12 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 	int const top = p->minY < 0 ? 0 : p->minY;
 	int const bottom = p->maxY > 191 ? 191 : p->maxY;
 	for (int y = top; y <= bottom; ++y) {
-		// The polygon's extent on this line, from where its edges cross it.
+		// The polygon's extent on this line, from where its edges cross it. An edge that moves more
+		// than a pixel per line (x-major) covers every pixel it passes on the line, so polygons that
+		// meet along such edges leave no gaps.
 		struct Span spans[20];
 		int found = 0;
+		int coverMin = INT32_MAX, coverMax = INT32_MIN;
 		for (int i = 0; i < n; ++i) {
 			const struct Vertex* a = &p->v[i];
 			const struct Vertex* b = &p->v[(i + 1) % n];
@@ -1242,6 +1249,17 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 			int y1 = a->sy < b->sy ? b->sy : a->sy;
 			if (y < y0 || y > y1) {
 				continue;
+			}
+			int const dx = b->sx - a->sx, dy = b->sy - a->sy;
+			if (dy != 0 && (dx > dy || dx < -dy) && y < y1) {
+				const struct Vertex* lo = a->sy < b->sy ? a : b;
+				const struct Vertex* hi = a->sy < b->sy ? b : a;
+				double const ex0 = lo->sx + (double) (hi->sx - lo->sx) * (y - lo->sy) / (hi->sy - lo->sy);
+				double const ex1 = lo->sx + (double) (hi->sx - lo->sx) * (y + 1 - lo->sy) / (hi->sy - lo->sy);
+				int const c0 = (int) (ex0 + 0.5), c1 = (int) (ex1 + 0.5);
+				int const cmin = c0 < c1 ? c0 : c1, cmax = c0 < c1 ? c1 : c0;
+				coverMin = cmin < coverMin ? cmin : coverMin;
+				coverMax = cmax > coverMax ? cmax : coverMax;
 			}
 			if (y0 == y1) {
 				edgeAt(a, a, y, &spans[found++]);
@@ -1262,15 +1280,23 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 				right = spans[i];
 			}
 		}
-		int const x0 = left.x < 0 ? 0 : left.x;
-		int const x1 = right.x > 255 ? 255 : right.x;
+		int lx = left.x, rx = right.x;
+		if (coverMin < lx) {
+			lx = coverMin;
+		}
+		if (coverMax > rx) {
+			rx = coverMax;
+		}
+		int const x0 = lx < 0 ? 0 : lx;
+		int const x1 = rx > 255 ? 255 : rx;
 		double const width = (double) (right.x - left.x);
 		for (int x = x0; x <= x1; ++x) {
-			bool const edge = x == left.x || x == right.x || y == p->minY || y == p->maxY;
+			bool const edge = x <= left.x || x >= right.x || y == p->minY || y == p->maxY;
 			if (wire && !edge) {
 				continue;
 			}
-			double const f = width > 0 ? (x - left.x) / width : 0.0;
+			double f = width > 0 ? (x - left.x) / width : 0.0;
+			f = f < 0 ? 0 : f > 1 ? 1 : f;
 			double iw = left.iw + (right.iw - left.iw) * f;
 			if (iw == 0) {
 				iw = 1e-9;
@@ -1316,6 +1342,12 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 				int ts = (int) ((left.s + (right.s - left.s) * f) / iw) >> 4;
 				int tt = (int) ((left.t + (right.t - left.t) * f) / iw) >> 4;
 				texel(nds, p->texParam, p->palette, ts, tt, &tr, &tg, &tb, &ta);
+				if (getenv("NDS_3DPIX") && debugPolygon >= 0) {
+					int px = atoi(getenv("NDS_3DPIX")), py = atoi(strchr(getenv("NDS_3DPIX"), ',') + 1);
+					if (px == x && py == y) {
+						fprintf(stderr, "pixel %d,%d poly %d s %d t %d (12.4 %.2f %.2f) rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", x, y, debugPolygon, ts, tt, (left.s + (right.s - left.s) * f) / iw, (left.t + (right.t - left.t) * f) / iw, tr, tg, tb, ta, f, left.x, right.x);
+					}
+				}
 			}
 			// Texture blending ("DS 3D Texture Blending"); alpha is 5-bit, so its product is over 32.
 			switch (mode) {
@@ -1379,6 +1411,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 					g->depthBuf[y][x] = depth;
 				}
 			} else {
+				debugWriter[y][x] = (int16_t) debugPolygon;
 				g->frame[y][x] = pack(r, gr, b, 31);
 				g->depthBuf[y][x] = depth;
 				g->attrId[y][x] = (uint8_t) id;
@@ -1417,6 +1450,7 @@ void gpu3dRender(struct NDS* nds) {
 	uint32_t const clearDepth = cd * 0x200 + ((cd + 1) / 0x8000) * 0x1FF;
 	for (int y = 0; y < 192; ++y) {
 		for (int x = 0; x < 256; ++x) {
+			debugWriter[y][x] = -1;
 			if (d3 & 0x4000) {
 				int bx = (x + (g->clearOffset & 0xFF)) & 255;
 				int by = (y + ((g->clearOffset >> 8) & 0xFF)) & 255;
@@ -1439,6 +1473,17 @@ void gpu3dRender(struct NDS* nds) {
 	}
 	int const count = g->polyCount[buf];
 	struct Polygon* polys = g->polys[buf];
+	if (getenv("NDS_3DDUMP") && (uint32_t) atoi(getenv("NDS_3DDUMP")) == nds->frame) {
+		for (int i = 0; i < count; ++i) {
+			const struct Polygon* pp = &polys[i];
+			fprintf(stderr, "poly %d attr %08x tex %08x pal %04x n %d:", i, pp->attr, pp->texParam, pp->palette, pp->count);
+			for (int k = 0; k < pp->count; ++k) {
+				const struct Vertex* v = &pp->v[k];
+				fprintf(stderr, " [%d,%d d%06x | %d %d %d %d | c%d,%d,%d st%d,%d]", v->sx, v->sy, v->depth, v->x, v->y, v->z, v->w, v->r, v->g, v->b, v->s, v->t);
+			}
+			fprintf(stderr, "\n");
+		}
+	}
 	if (getenv("NDS_3DLOG")) {
 		int opaque = 0, shadows = 0;
 		for (int i = 0; i < count; ++i) {
@@ -1454,6 +1499,7 @@ void gpu3dRender(struct NDS* nds) {
 		if (polys[i].translucent || ((polys[i].attr >> 4) & 3) == 3) {
 			translucent[nt++] = &polys[i];
 		} else {
+			debugPolygon = i;
 			renderPolygon(nds, &polys[i]);
 		}
 	}
@@ -1463,9 +1509,18 @@ void gpu3dRender(struct NDS* nds) {
 	for (int i = 0; i < nt; ++i) {
 		renderPolygon(nds, translucent[i]);
 	}
+	if (getenv("NDS_3DDUMP") && (uint32_t) atoi(getenv("NDS_3DDUMP")) == nds->frame) {
+		FILE* f = fopen("writers.txt", "w");
+		for (int y = 0; y < 192; ++y) {
+			for (int x = 0; x < 256; ++x) {
+				fprintf(f, "%d %d %d %06x id %d d %06x fl %d\n", x, y, debugWriter[y][x], g->frame[y][x] & 0x3FFFF, g->attrId[y][x], g->depthBuf[y][x], g->flags[y][x]);
+			}
+		}
+		fclose(f);
+	}
 	// Edge marking: opaque polygon edges next to a pixel of another ID further away; at the screen
 	// edges, against the rear plane's ID.
-	if (d3 & 0x20) {
+	if ((d3 & 0x20) && !getenv("NDS_NO_EDGE")) {
 		static const int dx[4] = { -1, 1, 0, 0 }, dy[4] = { 0, 0, -1, 1 };
 		for (int y = 0; y < 192; ++y) {
 			for (int x = 0; x < 256; ++x) {
@@ -1484,6 +1539,16 @@ void gpu3dRender(struct NDS* nds) {
 						ndep = g->depthBuf[ny][nx];
 					}
 					mark = nid != id && dep < ndep;
+				}
+				if (getenv("NDS_3DPIX") && atoi(getenv("NDS_3DPIX")) == x && atoi(strchr(getenv("NDS_3DPIX"), ',') + 1) == y) {
+					fprintf(stderr, "edge %d,%d id %d depth %06x mark %d |", x, y, id, dep, mark);
+					for (int k = 0; k < 4; ++k) {
+						int nx = x + dx[k], ny = y + dy[k];
+						if (nx >= 0 && nx < 256 && ny >= 0 && ny < 192) {
+							fprintf(stderr, " (%d,%d id %d d %06x)", nx, ny, g->attrId[ny][nx], g->depthBuf[ny][nx]);
+						}
+					}
+					fprintf(stderr, "\n");
 				}
 				if (mark) {
 					uint16_t c = g->edgeColor[id >> 3];
