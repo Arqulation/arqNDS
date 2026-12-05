@@ -45,6 +45,8 @@ struct Line {
 	uint8_t objPriority[256];
 	uint8_t objWindow[256];
 	bool bgOn[4];
+	// Bit n: an opaque OBJ pixel of priority n was drawn on the line (maybe covered later).
+	uint8_t objPriorities;
 };
 
 static struct Line lines[2];
@@ -317,6 +319,7 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 	memset(l->obj, 0, sizeof(l->obj));
 	memset(l->objPriority, 4, sizeof(l->objPriority));
 	memset(l->objWindow, 0, sizeof(l->objWindow));
+	l->objPriorities = 0;
 	if (!(e->dispcnt & 0x1000) || ndsDebug.noObj) {
 		return;
 	}
@@ -453,6 +456,7 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 			if (priority < l->objPriority[sx]) {
 				l->obj[sx] = color;
 				l->objPriority[sx] = (uint8_t) priority;
+				l->objPriorities |= (uint8_t) ((color & PX_OPAQUE) ? 1u << priority : 0);
 			}
 		}
 	}
@@ -547,23 +551,38 @@ static inline u32x4 widen4(const uint8_t* p) {
 	return (u32x4) { p[0], p[1], p[2], p[3] };
 }
 
+typedef uint16_t u16x8 __attribute__((vector_size(16)));
+typedef int32_t i32x4 __attribute__((vector_size(16)));
+
+// Lanes below 64 times factors up to 16 fit in 16 bits, so the multiply can be the 16-bit one
+// (SSE2 and NEON have it; SSE2 has no 32-bit one): the lanes' upper halves are 0 times 0.
+static inline u32x4 mul16(u32x4 a, u32x4 b) {
+	return (u32x4) ((u16x8) a * (u16x8) b);
+}
+
 static inline u32x4 blend4(u32x4 a, u32x4 b, u32x4 fa, u32x4 fb) {
 	u32x4 out = { 0, 0, 0, 0 };
 	for (int s = 0; s < 18; s += 6) {
-		u32x4 c = (((a >> s) & 63) * fa + ((b >> s) & 63) * fb) >> 4;
-		out |= pick((u32x4) (c > 63), (u32x4) { 63, 63, 63, 63 }, c) << s;
+		u32x4 c = (mul16((a >> s) & 63, fa) + mul16((b >> s) & 63, fb)) >> 4;
+		out |= pick((u32x4) ((i32x4) c > 63), (u32x4) { 63, 63, 63, 63 }, c) << s;
 	}
 	return out;
 }
 
 static inline u32x4 brighten4(u32x4 a, uint32_t evy, bool up) {
 	u32x4 out = { 0, 0, 0, 0 };
+	u32x4 const y = { evy, evy, evy, evy };
 	for (int s = 0; s < 18; s += 6) {
 		u32x4 c = (a >> s) & 63;
-		c = up ? c + (((63 - c) * evy) >> 4) : c - ((c * evy) >> 4);
+		c = up ? c + (mul16(63 - c, y) >> 4) : c - (mul16(c, y) >> 4);
 		out |= c << s;
 	}
 	return out;
+}
+
+// Whether every lane is set.
+static inline bool all4(u32x4 v) {
+	return (v[0] & v[1] & v[2] & v[3]) == ~0u;
 }
 
 // Which layers each pixel shows (WININ/WINOUT bits): window 0 over window 1 over the OBJ window
@@ -628,6 +647,21 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		}
 	}
 	bool const objOn = dispcnt & 0x1000;
+	// The layers in the order they cover each other: per priority, OBJs (where the line has OBJ
+	// pixels of that priority) then the BGs there, lower numbers first.
+	int8_t layerOf[20];
+	uint8_t priorityOf[20];
+	int candidates = 0;
+	for (int p = 0; p < 4; ++p) {
+		if (objOn && (l->objPriorities & (1u << p))) {
+			layerOf[candidates] = 4;
+			priorityOf[candidates++] = (uint8_t) p;
+		}
+		for (int i = 0; i < count[p]; ++i) {
+			layerOf[candidates] = (int8_t) order[p][i];
+			priorityOf[candidates++] = (uint8_t) p;
+		}
+	}
 	u32x4 const zero = { 0, 0, 0, 0 };
 	uint32_t target1[6], target2[6];
 	for (int layer = 0; layer < 6; ++layer) {
@@ -646,30 +680,29 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		u32x4 const obj = load4(l->obj + x);
 		u32x4 const objPriority = widen4(l->objPriority + x);
 		u32x4 const objShown = objOn ? nonzero(w & 0x10) & nonzero(obj & (uint32_t) PX_OPAQUE) : zero;
-		for (uint32_t p = 0; p < 4; ++p) {
-			for (int i = -1; i < count[p]; ++i) {
-				u32x4 candidate, there;
-				uint32_t layer;
-				if (i < 0) {
-					candidate = obj;
-					there = objShown & equal(objPriority, p);
-					layer = 4;
-				} else {
-					int const bg = order[p][i];
-					candidate = load4(l->bg[bg] + x);
-					there = nonzero(w & (1u << bg)) & nonzero(candidate & (uint32_t) PX_OPAQUE);
-					layer = (uint32_t) bg;
-				}
-				u32x4 const asTop = there & ~found0;
-				u32x4 const asSecond = there & found0 & ~found1;
-				// What was on top moves to second where something new goes on top.
-				second = pick(asSecond, candidate, second);
-				secondTarget = pick(asSecond, zero + target2[layer], secondTarget);
-				top = pick(asTop, candidate, top);
-				topLayer = pick(asTop, zero + layer, topLayer);
-				topTarget = pick(asTop, zero + target1[layer], topTarget);
-				found1 |= asSecond;
-				found0 |= asTop;
+		// The layers below the second don't show: once all four pixels have both, the rest are
+		// left out.
+		for (int k = 0; k < candidates; ++k) {
+			uint32_t const layer = (uint32_t) layerOf[k];
+			u32x4 candidate, there;
+			if (layer == 4) {
+				candidate = obj;
+				there = objShown & equal(objPriority, priorityOf[k]);
+			} else {
+				candidate = load4(l->bg[layer] + x);
+				there = nonzero(w & (1u << layer)) & nonzero(candidate & (uint32_t) PX_OPAQUE);
+			}
+			u32x4 const asTop = there & ~found0;
+			u32x4 const asSecond = there & found0 & ~found1;
+			second = pick(asSecond, candidate, second);
+			secondTarget = pick(asSecond, zero + target2[layer], secondTarget);
+			top = pick(asTop, candidate, top);
+			topLayer = pick(asTop, zero + layer, topLayer);
+			topTarget = pick(asTop, zero + target1[layer], topTarget);
+			found1 |= asSecond;
+			found0 |= asTop;
+			if (k && all4(found1)) {
+				break;
 			}
 		}
 		u32x4 const effects = nonzero(w & 0x20);
