@@ -951,12 +951,10 @@ bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* o
 		xAluI(e, X_SUB, 4, R(RCX), 4);
 		xAluI(e, X_AND, 4, R(RCX), ~3);
 		patchHere(e, have);
-		xMovRR(e, 4, RDX, RCX);
-		xShiftI(e, X_SHR, 4, R(RDX), 1);
-		xMovRR(e, 4, RAX, RCX);
-		xShiftI(e, X_SHR, 4, R(RAX), JIT_TABLE_BITS + 1);
-		xAluRR(e, X_XOR, 4, R(RDX), RAX);
-		xAluI(e, X_AND, 4, R(RDX), (1 << JIT_TABLE_BITS) - 1);
+		// imul edx, ecx, JIT_HASH; then the top bits, times the entry's 16 bytes.
+		emitOp1(e, 4, 0x69, RDX, R(RCX));
+		e32(e, JIT_HASH);
+		xShiftI(e, X_SHR, 4, R(RDX), 32 - JIT_TABLE_BITS);
 		xShiftI(e, X_SHL, 4, R(RDX), 4);
 		xMovI64(e, RAX, (uint64_t) (uintptr_t) g->entries);
 		xAluRM(e, X_CMP, 4, RCX, MI(RAX, RDX, 1, 0));

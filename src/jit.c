@@ -35,6 +35,8 @@ struct Block {
 	uint32_t first;
 	JitCode code;
 	uint8_t* linked;
+	// The next block (index + 1) in the same slot of the table, 0 for none.
+	uint32_t next;
 };
 
 // Where blocks go on to a key, so the sites can be pointed at its block when it's compiled.
@@ -51,7 +53,7 @@ struct JitCore {
 	uint32_t blockCount;
 	struct JitInst* pool;
 	uint32_t poolUsed;
-	// Block index + 1 by hashed key, 0 for none.
+	// Block index + 1 by hashed key, 0 for none; blocks in the same slot are chained.
 	uint32_t table[1 << TABLE_BITS];
 	struct LinkSites* links;
 	uint32_t linksUsed;
@@ -388,9 +390,13 @@ static void addSite(struct LinkSites* l, uint8_t* site) {
 }
 
 static struct Block* lookup(struct JitCore* c, uint32_t key) {
-	uint32_t const index = c->table[slot(key)];
-	struct Block* b = index ? &c->blocks[index - 1] : NULL;
-	return b && b->key == key && b->valid ? b : NULL;
+	for (uint32_t index = c->table[slot(key)]; index; index = c->blocks[index - 1].next) {
+		struct Block* b = &c->blocks[index - 1];
+		if (b->key == key && b->valid) {
+			return b;
+		}
+	}
+	return NULL;
 }
 
 static void addToPage(struct NDS* nds, int page, uint32_t entry) {
@@ -535,6 +541,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 			x64Link(l->sites[i], b->linked);
 		}
 	}
+	b->next = c->table[slot(b->key)];
 	c->table[slot(b->key)] = index + 1;
 	if (page >= 0) {
 		addToPage(nds, page, (uint32_t) core << 31 | index);
@@ -581,6 +588,8 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 		struct Block* b = lookup(c, address | thumb);
 		if (!b) {
 			b = compile(nds, core, address, thumb);
+		} else if (b->linked) {
+			c->entries[slot(b->key)] = (struct JitEntry) { .key = b->key, .linked = b->linked };
 		}
 		if (b->code) {
 			b->code(nds);

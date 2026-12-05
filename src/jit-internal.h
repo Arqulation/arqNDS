@@ -59,8 +59,10 @@ struct JitEntry {
 
 enum { JIT_TABLE_BITS = 16 };
 
+enum { JIT_HASH = 0x9E3779B1u };
+
 static inline uint32_t jitSlot(uint32_t key) {
-	return ((key >> 1) ^ (key >> (JIT_TABLE_BITS + 1))) & ((1u << JIT_TABLE_BITS) - 1);
+	return (key * JIT_HASH) >> (32 - JIT_TABLE_BITS);
 }
 
 struct X64;
