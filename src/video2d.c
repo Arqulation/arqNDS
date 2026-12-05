@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // The two 2D engines, a line at a time ("DS Video" and the GBA's LCD chapters it builds on): BGs in
 // text, affine, extended and bitmap modes, 3D as engine A's BG0, OBJs, windows, mosaic, color
@@ -49,7 +50,8 @@ struct Line {
 	uint8_t objPriorities;
 };
 
-static struct Line lines[2];
+// Each drawing thread has its own.
+static _Thread_local struct Line lines[2];
 // Window vertical states, latched per line as the hardware compares VCOUNT's low 8 bits.
 static bool winVertical[2][2];
 static bool capturing;
@@ -66,21 +68,24 @@ struct LineJob {
 };
 
 // The window states of the line being drawn.
-static bool drawWinVertical[2][2];
+static _Thread_local bool drawWinVertical[2][2];
 
 // Lines are drawn on a thread of their own, in the order they were queued.
 enum { QUEUE = 256, SPINS = 4000, YIELDS = 2000 };
-// Each engine has a thread of its own.
+// Each engine has a thread of its own, or two (one for even lines, one for odd ones) when there
+// are cores for them (NDS_2D_THREADS 2 or 4; 4 from twelve logical CPUs up).
+enum { MAX_DRAWERS = 4 };
 static struct {
 	bool enabled;
 	bool started;
+	int drawers;
 	struct NDS* nds;
 	struct LineJob jobs[QUEUE];
 	atomic_uint queued;
-	atomic_uint drawn[2];
+	atomic_uint drawn[MAX_DRAWERS];
 	atomic_int sleeping;
 	atomic_bool quit;
-	pthread_t thread[2];
+	pthread_t thread[MAX_DRAWERS];
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
 } queue;
@@ -886,7 +891,9 @@ static void drawLine(struct NDS* nds, const struct LineJob* job) {
 }
 
 static void* drawThread(void* argument) {
-	int const engine = (int) (intptr_t) argument;
+	int const drawer = (int) (intptr_t) argument;
+	int const engine = drawer & 1;
+	int const parity = queue.drawers == 4 ? drawer >> 1 : -1;
 	unsigned next = 0;
 	for (;;) {
 		int spins = 0;
@@ -910,13 +917,15 @@ static void* drawThread(void* argument) {
 			}
 		}
 		const struct LineJob* job = &queue.jobs[next % QUEUE];
-		if (engine) {
-			drawEngineB(queue.nds, job);
-		} else {
-			drawEngineA(queue.nds, job);
+		if (parity < 0 || (job->line & 1) == parity) {
+			if (engine) {
+				drawEngineB(queue.nds, job);
+			} else {
+				drawEngineA(queue.nds, job);
+			}
 		}
 		++next;
-		atomic_store_explicit(&queue.drawn[engine], next, memory_order_release);
+		atomic_store_explicit(&queue.drawn[drawer], next, memory_order_release);
 	}
 }
 
@@ -924,8 +933,10 @@ void video2dSync(struct NDS* nds) {
 	(void) nds;
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	int spins = 0;
-	while (atomic_load_explicit(&queue.drawn[0], memory_order_acquire) != queued || atomic_load_explicit(&queue.drawn[1], memory_order_acquire) != queued) {
-		wait(&spins);
+	for (int i = 0; i < queue.drawers; ++i) {
+		while (atomic_load_explicit(&queue.drawn[i], memory_order_acquire) != queued) {
+			wait(&spins);
+		}
 	}
 }
 
@@ -937,6 +948,8 @@ void video2dReset(struct NDS* nds) {
 	if (!queue.nds) {
 		const char* env = getenv("NDS_2D_THREAD");
 		queue.enabled = !env || atoi(env) != 0;
+		const char* drawers = getenv("NDS_2D_THREADS");
+		queue.drawers = drawers ? (atoi(drawers) == 4 ? 4 : 2) : sysconf(_SC_NPROCESSORS_ONLN) >= 12 ? 4 : 2;
 	}
 	queue.nds = nds;
 }
@@ -949,8 +962,9 @@ void video2dStop(void) {
 	atomic_store(&queue.quit, true);
 	pthread_cond_broadcast(&queue.cond);
 	pthread_mutex_unlock(&queue.mutex);
-	pthread_join(queue.thread[0], NULL);
-	pthread_join(queue.thread[1], NULL);
+	for (int i = 0; i < queue.drawers; ++i) {
+		pthread_join(queue.thread[i], NULL);
+	}
 	queue.started = false;
 	atomic_store(&queue.quit, false);
 }
@@ -997,14 +1011,15 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	if (!queue.started) {
 		pthread_mutex_init(&queue.mutex, NULL);
 		pthread_cond_init(&queue.cond, NULL);
-		if (pthread_create(&queue.thread[0], NULL, drawThread, (void*) 0) != 0) {
-			queue.enabled = false;
-			drawLine(nds, &job);
-			return;
+		int made = 0;
+		while (made < queue.drawers && pthread_create(&queue.thread[made], NULL, drawThread, (void*) (intptr_t) made) == 0) {
+			++made;
 		}
-		if (pthread_create(&queue.thread[1], NULL, drawThread, (void*) 1) != 0) {
+		if (made < queue.drawers) {
 			atomic_store(&queue.quit, true);
-			pthread_join(queue.thread[0], NULL);
+			for (int i = 0; i < made; ++i) {
+				pthread_join(queue.thread[i], NULL);
+			}
 			atomic_store(&queue.quit, false);
 			queue.enabled = false;
 			drawLine(nds, &job);
@@ -1014,8 +1029,10 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	}
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	int spins = 0;
-	while (queued - atomic_load_explicit(&queue.drawn[0], memory_order_acquire) >= QUEUE || queued - atomic_load_explicit(&queue.drawn[1], memory_order_acquire) >= QUEUE) {
-		wait(&spins);
+	for (int i = 0; i < queue.drawers; ++i) {
+		while (queued - atomic_load_explicit(&queue.drawn[i], memory_order_acquire) >= QUEUE) {
+			wait(&spins);
+		}
 	}
 	queue.jobs[queued % QUEUE] = job;
 	atomic_store(&queue.queued, queued + 1);
