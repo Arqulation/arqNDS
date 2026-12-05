@@ -345,7 +345,7 @@ void ndsReset(struct NDS* nds) {
 void ndsSetFast(struct NDS* nds, bool fast) {
 	nds->fast = fast;
 	const char* slice = getenv("NDS_FAST_SLICE");
-	nds->fastSlice = slice ? atoi(slice) : 64;
+	nds->fastSlice = slice ? atoi(slice) : 512;
 }
 
 void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {

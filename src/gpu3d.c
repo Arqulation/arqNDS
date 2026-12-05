@@ -995,6 +995,24 @@ static void push(struct NDS* nds, uint8_t cmd, uint32_t param) {
 		// back instead.
 		return;
 	}
+	// With nothing waiting in the FIFO, the entry goes straight to the command it belongs to, as
+	// runFifo would take it.
+	if (!g->fifoCount && !g->swapPending) {
+		int const need = paramCount(cmd);
+		if (need == 0) {
+			execute(nds, cmd, g->params);
+			return;
+		}
+		if (g->paramCount == 0) {
+			g->cmd = cmd;
+		}
+		g->params[g->paramCount++] = param;
+		if (g->paramCount >= need) {
+			execute(nds, g->cmd, g->params);
+			g->paramCount = 0;
+		}
+		return;
+	}
 	int const at = (g->fifoHead + g->fifoCount) % FIFO_SIZE;
 	g->fifoCmd[at] = cmd;
 	g->fifoParam[at] = param;

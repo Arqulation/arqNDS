@@ -62,11 +62,13 @@ struct JitCore {
 	struct JitEntry* entries;
 };
 
-// Per code page, the blocks compiled from it: core in bit 31, block index below.
+// Per code page, the blocks compiled from it: core in bit 31, block index below; and the bytes they
+// span, so a write elsewhere in the page is let through at once.
 struct PageBlocks {
 	uint32_t* list;
 	uint32_t count;
 	uint32_t capacity;
+	uint16_t start, end;
 };
 
 // The guest pages each code page shows at, for turning their fast writes off and on.
@@ -413,6 +415,13 @@ static void addToPage(struct NDS* nds, int page, uint32_t entry) {
 		p->capacity = capacity;
 	}
 	p->list[p->count++] = entry;
+	struct Block const* b = &nds->jit->core[entry >> 31].blocks[entry & 0x7FFFFFFF];
+	if (p->count == 1 || b->start < p->start) {
+		p->start = b->start;
+	}
+	if (p->count == 1 || b->end > p->end) {
+		p->end = b->end;
+	}
 	if (!nds->codePages[page]) {
 		nds->codePages[page] = 1;
 		codePageChanged(nds, page);
@@ -425,6 +434,9 @@ void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 		return;
 	}
 	struct PageBlocks* p = &j->pages[page];
+	if (offset >= p->end || offset + 4 <= p->start) {
+		return;
+	}
 	for (uint32_t i = 0; i < p->count;) {
 		uint32_t const entry = p->list[i];
 		struct Block* b = &j->core[entry >> 31].blocks[entry & 0x7FFFFFFF];

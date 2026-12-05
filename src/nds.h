@@ -341,7 +341,7 @@ struct NDS {
 	// code pages blocks were compiled from.
 	bool fast;
 	bool jitExit;
-	// How far one CPU runs ahead of the other in Fast mode.
+	// How far one CPU runs ahead of the other in Fast mode (NDS_FAST_SLICE, 512 by default).
 	int fastSlice;
 	// Blocks go on to the next without returning while the running CPU's time is below this.
 	int64_t jitUntil;
