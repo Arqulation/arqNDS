@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "jit.h"
+#include "cpu/jit.h"
 
 // The Nintendo DS: an ARM946E-S (the ARM9) at twice the 33.513982 MHz bus clock and an ARM7TDMI
 // (the ARM7) at the bus clock, as GBATEK describes them. Every time in this emulator is counted in
@@ -185,6 +185,10 @@ struct Spu;
 struct NDS {
 	struct ArmCpu arm9;
 	struct ArmCpu arm7;
+	// Fast mode, next to the CPUs for compiled code's short offsets: blocks go on to the next
+	// without returning while the running CPU's time is below jitUntil, and stop after an I/O write.
+	int64_t jitUntil;
+	bool jitExit;
 	struct Cp15 cp15;
 	struct CpuIo io9;
 	struct CpuIo io7;
@@ -345,14 +349,10 @@ struct NDS {
 	struct Inst* decoded9;
 	struct Inst* decoded7;
 
-	// Fast mode (jit.h): the recompiler, whether a block should stop after an I/O write, and which
-	// code pages blocks were compiled from.
+	// Fast mode (cpu/jit.h): the recompiler, and which code pages blocks were compiled from.
 	bool fast;
-	bool jitExit;
 	// How far one CPU runs ahead of the other in Fast mode (NDS_FAST_SLICE, 512 by default).
 	int fastSlice;
-	// Blocks go on to the next without returning while the running CPU's time is below this.
-	int64_t jitUntil;
 	struct Jit* jit;
 	uint8_t codePages[CODE_PAGES];
 };
@@ -408,7 +408,7 @@ static inline void ndsCodeWritten(struct NDS* nds, int page, uint32_t offset) {
 	}
 }
 
-// Fast mode runs the CPUs through the recompiler (jit.h); set before ndsReset.
+// Fast mode runs the CPUs through the recompiler (cpu/jit.h); set before ndsReset.
 void ndsSetFast(struct NDS*, bool fast);
 
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the

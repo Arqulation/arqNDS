@@ -337,7 +337,7 @@ void arm7Run(struct NDS* nds, int64_t until) {
 	}
 }
 
-// Fast mode (jit.h): the same instructions, run by the recompiler's blocks, with a fixed cost per
+// Fast mode (cpu/jit.h): the same instructions, run by the recompiler's blocks, with a fixed cost per
 // data access by region: one bus cycle below 4000000h, the nonsequential cost above.
 
 static int fastCost(uint32_t address) {

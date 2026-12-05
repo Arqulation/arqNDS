@@ -23,8 +23,6 @@ add_library(arq_nds STATIC
 	src/dsiboot.c
 	src/gpu3d.c
 	src/io.c
-	src/jit.c
-	src/jit-x64.c
 	src/ndma.c
 	src/nds.c
 	src/rtc.c
@@ -38,6 +36,15 @@ add_library(arq_nds STATIC
 	src/wifi.c
 )
 target_include_directories(arq_nds PUBLIC src)
+
+# Fast mode's recompiler: the front end, and a backend for the host's CPU where there is one.
+option(ARQ_NDS_JIT "Build the recompiler, where there is a backend for the CPU" ON)
+if(ARQ_NDS_JIT AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+	set(BACKEND src/cpu/x64/backend.c)
+else()
+	set(BACKEND src/cpu/nojit.c)
+endif()
+target_sources(arq_nds PRIVATE src/cpu/jit.c ${BACKEND})
 find_package(Threads REQUIRED)
 target_link_libraries(arq_nds PUBLIC arqulators-arm arqulators-emit Threads::Threads m)
 target_compile_options(arq_nds PRIVATE -Wall -Wextra -Wno-unused-parameter)
