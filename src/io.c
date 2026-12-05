@@ -287,7 +287,7 @@ static void write9(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 			if (b == 0x247) {
 				nds->wramControl = byte & 3;
 				if (nds->jit) {
-					jitFlush(nds);
+					jitMemoryChanged(nds);
 				}
 			} else if (b >= 0x248) {
 				nds->vramControl[b - 0x248 + 7] = byte;

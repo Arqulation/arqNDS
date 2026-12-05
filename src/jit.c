@@ -6,7 +6,9 @@
 
 #include "nds.h"
 
-#include "arm.h"
+#include "jit-internal.h"
+
+#include "dsi.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -22,12 +24,6 @@ enum {
 	MAX_POOL = 1 << 20,
 };
 
-struct JitInst {
-	struct Inst in;
-	// The fetch's cycles.
-	int cost;
-};
-
 struct Block {
 	// The address, with bit 0 set for Thumb.
 	uint32_t key;
@@ -37,6 +33,16 @@ struct Block {
 	uint16_t count;
 	bool valid;
 	uint32_t first;
+	JitCode code;
+	uint8_t* linked;
+};
+
+// Where blocks go on to a key, so the sites can be pointed at its block when it's compiled.
+struct LinkSites {
+	uint32_t key;
+	bool used;
+	uint32_t count, capacity;
+	uint8_t** sites;
 };
 
 struct JitCore {
@@ -47,6 +53,8 @@ struct JitCore {
 	uint32_t poolUsed;
 	// Block index + 1 by hashed key, 0 for none.
 	uint32_t table[1 << TABLE_BITS];
+	struct LinkSites* links;
+	uint32_t linksUsed;
 };
 
 // Per code page, the blocks compiled from it: core in bit 31, block index below.
@@ -56,7 +64,21 @@ struct PageBlocks {
 	uint32_t capacity;
 };
 
+// The guest pages each code page shows at, for turning their fast writes off and on.
+struct Aliases {
+	uint32_t* list;
+	uint32_t count, capacity;
+};
+
 struct Jit {
+	struct X64* x64;
+	// Per core: reads, then writes (jit-internal.h).
+	uintptr_t* tables[2];
+	struct Aliases aliases[CODE_PAGES];
+	// The DTCM's pages when they were mapped above 4000000h, to clear them again.
+	uint32_t dtcmFirst, dtcmCount;
+	// The memory map the blocks and tables were made for.
+	uint32_t map[8];
 	struct JitCore core[2];
 	struct PageBlocks pages[CODE_PAGES];
 	// A block of one instruction, for code that isn't kept (VRAM, I/O).
@@ -65,7 +87,7 @@ struct Jit {
 };
 
 // Bit n is set when the condition passes for NZCV = n.
-static uint16_t condPasses[16];
+uint16_t jitCondPasses[16];
 
 static void condTable(void) {
 	for (int cond = 0; cond < 16; ++cond) {
@@ -95,12 +117,12 @@ static void condTable(void) {
 				mask |= (uint16_t) (1u << f);
 			}
 		}
-		condPasses[cond] = mask;
+		jitCondPasses[cond] = mask;
 	}
 }
 
 static bool passes(uint32_t cpsr, int cond) {
-	return (condPasses[cond] >> (cpsr >> 28)) & 1;
+	return (jitCondPasses[cond] >> (cpsr >> 28)) & 1;
 }
 
 bool jitCreate(struct NDS* nds) {
@@ -114,11 +136,17 @@ bool jitCreate(struct NDS* nds) {
 	for (int i = 0; i < 2; ++i) {
 		j->core[i].blocks = calloc(MAX_BLOCKS, sizeof(struct Block));
 		j->core[i].pool = calloc(MAX_POOL, sizeof(struct JitInst));
-		if (!j->core[i].blocks || !j->core[i].pool) {
+		j->core[i].links = calloc(1u << TABLE_BITS, sizeof(struct LinkSites));
+		j->tables[i] = calloc(2 * (size_t) PAGE_ENTRIES, sizeof(uintptr_t));
+		if (!j->core[i].blocks || !j->core[i].pool || !j->core[i].links || !j->tables[i]) {
 			nds->jit = j;
 			jitDestroy(nds);
 			return false;
 		}
+	}
+	const char* env = getenv("NDS_JIT");
+	if (!env || atoi(env) != 0) {
+		j->x64 = x64Create();
 	}
 	nds->jit = j;
 	jitFlush(nds);
@@ -130,9 +158,20 @@ void jitDestroy(struct NDS* nds) {
 	if (!j) {
 		return;
 	}
+	x64Destroy(j->x64);
 	for (int i = 0; i < 2; ++i) {
 		free(j->core[i].blocks);
 		free(j->core[i].pool);
+		if (j->core[i].links) {
+			for (uint32_t k = 0; k < (1u << TABLE_BITS); ++k) {
+				free(j->core[i].links[k].sites);
+			}
+		}
+		free(j->core[i].links);
+		free(j->tables[i]);
+	}
+	for (int p = 0; p < CODE_PAGES; ++p) {
+		free(j->aliases[p].list);
 	}
 	for (int p = 0; p < CODE_PAGES; ++p) {
 		free(j->pages[p].list);
@@ -142,6 +181,147 @@ void jitDestroy(struct NDS* nds) {
 	memset(nds->codePages, 0, sizeof(nds->codePages));
 }
 
+// The host page behind a guest page for compiled code's fast path, or NULL; *page is its code page.
+static uint8_t* hostPage(struct NDS* nds, int core, uint32_t address, bool write, int* page) {
+	*page = CODE_NONE;
+	if (core == 0) {
+		struct Cp15* c = &nds->cp15;
+		if (c->itcmOn && address < c->itcmEnd) {
+			if (c->itcmEnd < 0x1000) {
+				return NULL;
+			}
+			if (write || c->itcmReadable) {
+				*page = CODE_ITCM + (int) ((address & (SIZE_ITCM - 1)) >> 12);
+				return nds->itcm + (address & (SIZE_ITCM - 1) & ~0xFFFu);
+			}
+		}
+		if (c->dtcmOn && (address & c->dtcmMask) == c->dtcmBase) {
+			if (~c->dtcmMask + 1 < 0x1000) {
+				return NULL;
+			}
+			if (write || c->dtcmReadable) {
+				return nds->dtcm + (address & (SIZE_DTCM - 1) & ~0xFFFu);
+			}
+		}
+		if ((address >> 24) == 0x02) {
+			*page = CODE_MAIN + (int) ((address & nds->mainMask) >> 12);
+			return nds->main + (address & nds->mainMask & ~0xFFFu);
+		}
+		if ((address >> 24) == 0x03 && !nds->dsiMode) {
+			uint32_t const w = nds->wramControl & 3;
+			if (w == 3) {
+				return NULL;
+			}
+			uint32_t const at = w == 0 ? (address & 0x7FFF) : w == 1 ? 0x4000 + (address & 0x3FFF) : (address & 0x3FFF);
+			*page = CODE_SHARED + (int) (at >> 12);
+			return nds->sharedWram + (at & ~0xFFFu);
+		}
+		return NULL;
+	}
+	if ((address >> 24) == 0x02) {
+		*page = CODE_MAIN + (int) ((address & nds->mainMask) >> 12);
+		return nds->main + (address & nds->mainMask & ~0xFFFu);
+	}
+	if ((address >> 24) == 0x03 && !(nds->dsiMode && address < 0x03800000)) {
+		uint32_t const w = nds->wramControl & 3;
+		if (address >= 0x03800000 || w == 0) {
+			*page = CODE_WRAM7 + (int) ((address & (SIZE_ARM7_WRAM - 1)) >> 12);
+			return nds->arm7Wram + (address & (SIZE_ARM7_WRAM - 1) & ~0xFFFu);
+		}
+		uint32_t const at = w == 1 ? (address & 0x3FFF) : w == 2 ? 0x4000 + (address & 0x3FFF) : (address & 0x7FFF);
+		*page = CODE_SHARED + (int) (at >> 12);
+		return nds->sharedWram + (at & ~0xFFFu);
+	}
+	return NULL;
+}
+
+static void addAlias(struct Aliases* a, uint32_t entry) {
+	if (a->count == a->capacity) {
+		uint32_t capacity = a->capacity ? a->capacity * 2 : 8;
+		uint32_t* list = realloc(a->list, capacity * sizeof(uint32_t));
+		if (!list) {
+			return;
+		}
+		a->list = list;
+		a->capacity = capacity;
+	}
+	a->list[a->count++] = entry;
+}
+
+static void mapPage(struct NDS* nds, int core, uint32_t vpage) {
+	struct Jit* j = nds->jit;
+	uint32_t const address = vpage << 12;
+	int page;
+	uint8_t* r = hostPage(nds, core, address, false, &page);
+	j->tables[core][vpage] = r ? (uintptr_t) r - address : 0;
+	uint8_t* w = hostPage(nds, core, address, true, &page);
+	j->tables[core][PAGE_ENTRIES + vpage] = w && !(page >= 0 && nds->codePages[page]) ? (uintptr_t) w - address : 0;
+	if (w && page >= 0) {
+		addAlias(&j->aliases[page], (uint32_t) core << 31 | vpage);
+	}
+}
+
+// Fills both cores' tables from the memory map as it stands.
+static void mapAll(struct NDS* nds) {
+	struct Jit* j = nds->jit;
+	for (int p = 0; p < CODE_PAGES; ++p) {
+		j->aliases[p].count = 0;
+	}
+	for (uint32_t v = j->dtcmFirst; v < j->dtcmFirst + j->dtcmCount; ++v) {
+		j->tables[0][v] = 0;
+		j->tables[0][PAGE_ENTRIES + v] = 0;
+	}
+	j->dtcmCount = 0;
+	for (int core = 0; core < 2; ++core) {
+		for (uint32_t v = 0; v < (0x04000000u >> 12); ++v) {
+			mapPage(nds, core, v);
+		}
+	}
+	struct Cp15* c = &nds->cp15;
+	uint32_t const size = ~c->dtcmMask + 1;
+	if (c->dtcmOn && c->dtcmBase >= 0x04000000 && size >= 0x1000) {
+		j->dtcmFirst = c->dtcmBase >> 12;
+		j->dtcmCount = size >> 12;
+		for (uint32_t v = j->dtcmFirst; v < j->dtcmFirst + j->dtcmCount; ++v) {
+			mapPage(nds, 0, v);
+		}
+	}
+}
+
+// A code page got its first block or lost its last: its fast writes go off or on.
+static void codePageChanged(struct NDS* nds, int page) {
+	struct Jit* j = nds->jit;
+	struct Aliases* a = &j->aliases[page];
+	for (uint32_t i = 0; i < a->count; ++i) {
+		int const core = (int) (a->list[i] >> 31);
+		uint32_t const vpage = a->list[i] & 0x7FFFFFFF;
+		uint32_t const address = vpage << 12;
+		int p;
+		uint8_t* w = hostPage(nds, core, address, true, &p);
+		j->tables[core][PAGE_ENTRIES + vpage] = w && !nds->codePages[page] ? (uintptr_t) w - address : 0;
+	}
+}
+
+static void currentMap(const struct NDS* nds, uint32_t* map) {
+	const struct Cp15* c = &nds->cp15;
+	map[0] = c->itcmOn | c->itcmReadable << 1 | c->dtcmOn << 2 | c->dtcmReadable << 3;
+	map[1] = c->itcmEnd;
+	map[2] = c->dtcmBase;
+	map[3] = c->dtcmMask;
+	map[4] = nds->wramControl;
+	map[5] = nds->mainMask;
+	map[6] = nds->dsiMode;
+	map[7] = 0;
+}
+
+void jitMemoryChanged(struct NDS* nds) {
+	uint32_t map[8];
+	currentMap(nds, map);
+	if (memcmp(map, nds->jit->map, sizeof(map))) {
+		jitFlush(nds);
+	}
+}
+
 void jitFlush(struct NDS* nds) {
 	struct Jit* j = nds->jit;
 	for (int i = 0; i < 2; ++i) {
@@ -149,15 +329,64 @@ void jitFlush(struct NDS* nds) {
 		c->blockCount = 0;
 		c->poolUsed = 0;
 		memset(c->table, 0, sizeof(c->table));
+		for (uint32_t k = 0; k < (1u << TABLE_BITS); ++k) {
+			c->links[k].used = false;
+			c->links[k].count = 0;
+		}
+		c->linksUsed = 0;
 	}
 	for (int p = 0; p < CODE_PAGES; ++p) {
 		j->pages[p].count = 0;
 	}
 	memset(nds->codePages, 0, sizeof(nds->codePages));
+	if (j->x64) {
+		x64Flush(j->x64);
+	}
+	currentMap(nds, j->map);
+	mapAll(nds);
 }
 
 static uint32_t slot(uint32_t key) {
 	return ((key >> 1) ^ (key >> (TABLE_BITS + 1))) & ((1u << TABLE_BITS) - 1);
+}
+
+static struct LinkSites* linkSites(struct JitCore* c, uint32_t key, bool add) {
+	uint32_t const mask = (1u << TABLE_BITS) - 1;
+	for (uint32_t i = slot(key);; i = (i + 1) & mask) {
+		struct LinkSites* l = &c->links[i];
+		if (l->used && l->key == key) {
+			return l;
+		}
+		if (!l->used) {
+			if (!add) {
+				return NULL;
+			}
+			l->used = true;
+			l->key = key;
+			l->count = 0;
+			c->linksUsed++;
+			return l;
+		}
+	}
+}
+
+static void addSite(struct LinkSites* l, uint8_t* site) {
+	if (l->count == l->capacity) {
+		uint32_t capacity = l->capacity ? l->capacity * 2 : 4;
+		uint8_t** sites = realloc(l->sites, capacity * sizeof(uint8_t*));
+		if (!sites) {
+			return;
+		}
+		l->sites = sites;
+		l->capacity = capacity;
+	}
+	l->sites[l->count++] = site;
+}
+
+static struct Block* lookup(struct JitCore* c, uint32_t key) {
+	uint32_t const index = c->table[slot(key)];
+	struct Block* b = index ? &c->blocks[index - 1] : NULL;
+	return b && b->key == key && b->valid ? b : NULL;
 }
 
 static void addToPage(struct NDS* nds, int page, uint32_t entry) {
@@ -172,7 +401,10 @@ static void addToPage(struct NDS* nds, int page, uint32_t entry) {
 		p->capacity = capacity;
 	}
 	p->list[p->count++] = entry;
-	nds->codePages[page] = 1;
+	if (!nds->codePages[page]) {
+		nds->codePages[page] = 1;
+		codePageChanged(nds, page);
+	}
 }
 
 void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
@@ -191,8 +423,9 @@ void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 			++i;
 		}
 	}
-	if (!p->count) {
+	if (!p->count && nds->codePages[page]) {
 		nds->codePages[page] = 0;
+		codePageChanged(nds, page);
 	}
 }
 
@@ -212,6 +445,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 		ji->cost = c->ops.codeCost(nds, address, thumb);
 		j->once.count = 1;
 		j->once.first = 0;
+		j->once.code = NULL;
 		return &j->once;
 	}
 	if (c->blockCount == MAX_BLOCKS || c->poolUsed + MAX_INSTS > MAX_POOL) {
@@ -245,6 +479,29 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	b->count = (uint16_t) count;
 	b->valid = true;
 	b->first = first;
+	b->code = NULL;
+	b->linked = NULL;
+	if (j->x64) {
+		struct JitBlockCode bc = { .insts = &c->pool[first], .count = count, .address = address, .valid = &b->valid };
+		// A full code buffer or link table: start again with nothing compiled.
+		if (c->linksUsed > (1u << TABLE_BITS) / 2 || !x64Compile(j->x64, nds, core, &c->ops, &bc, j->tables[core])) {
+			jitFlush(nds);
+			return compile(nds, core, address, thumb);
+		}
+		b->code = bc.entry;
+		b->linked = bc.linked;
+		for (int i = 0; i < bc.linkCount; ++i) {
+			struct Block* to = lookup(c, bc.links[i].key);
+			if (to && to->linked) {
+				x64Link(bc.links[i].site, to->linked);
+			}
+			addSite(linkSites(c, bc.links[i].key, true), bc.links[i].site);
+		}
+		struct LinkSites* l = linkSites(c, b->key, false);
+		for (uint32_t i = 0; l && i < l->count; ++i) {
+			x64Link(l->sites[i], b->linked);
+		}
+	}
 	c->table[slot(b->key)] = index + 1;
 	if (page >= 0) {
 		addToPage(nds, page, (uint32_t) core << 31 | index);
@@ -277,6 +534,7 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 	if (cpu->time < nds->now) {
 		cpu->time = nds->now;
 	}
+	nds->jitUntil = until;
 	while (cpu->time < until) {
 		if (cpu->halted) {
 			cpu->time = until;
@@ -287,12 +545,14 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 		}
 		bool const thumb = cpu->cpsr & PSR_T;
 		uint32_t const address = (cpu->r[15] - (thumb ? 2 : 4)) & ~(thumb ? 1u : 3u);
-		uint32_t const key = address | thumb;
-		uint32_t const index = c->table[slot(key)];
-		struct Block* b = index ? &c->blocks[index - 1] : NULL;
-		if (!b || b->key != key || !b->valid) {
+		struct Block* b = lookup(c, address | thumb);
+		if (!b) {
 			b = compile(nds, core, address, thumb);
 		}
-		runBlock(nds, c, cpu, b, b == &j->once ? &j->onceInst : &c->pool[b->first]);
+		if (b->code) {
+			b->code(nds);
+		} else {
+			runBlock(nds, c, cpu, b, b == &j->once ? &j->onceInst : &c->pool[b->first]);
+		}
 	}
 }

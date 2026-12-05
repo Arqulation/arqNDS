@@ -24,6 +24,7 @@ add_library(arq_nds STATIC
 	src/gpu3d.c
 	src/io.c
 	src/jit.c
+	src/jit-x64.c
 	src/ndma.c
 	src/nds.c
 	src/rtc.c
@@ -38,7 +39,7 @@ add_library(arq_nds STATIC
 )
 target_include_directories(arq_nds PUBLIC src)
 find_package(Threads REQUIRED)
-target_link_libraries(arq_nds PUBLIC arqulators-arm Threads::Threads m)
+target_link_libraries(arq_nds PUBLIC arqulators-arm arqulators-emit Threads::Threads m)
 target_compile_options(arq_nds PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Loop and jump targets on 32-byte lines: 0.5-4% faster on x86-64, no change on the Cortex-A76.
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")

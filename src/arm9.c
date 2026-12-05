@@ -55,9 +55,6 @@ static void storeSized(uint8_t* p, uint32_t value, int size) {
 
 static void cp15Update(struct NDS* nds) {
 	struct Cp15* c = &nds->cp15;
-	if (nds->jit) {
-		jitFlush(nds);
-	}
 	uint32_t const dsize = 512u << ((c->dtcmSetting >> 1) & 0x1F);
 	c->dtcmMask = ~(dsize - 1);
 	c->dtcmBase = c->dtcmSetting & 0xFFFFF000 & c->dtcmMask;
@@ -67,6 +64,9 @@ static void cp15Update(struct NDS* nds) {
 	c->dtcmReadable = c->dtcmOn && !(c->control & (1u << 17));
 	c->itcmOn = c->control & (1u << 18);
 	c->itcmReadable = c->itcmOn && !(c->control & (1u << 19));
+	if (nds->jit) {
+		jitMemoryChanged(nds);
+	}
 	// Per 4K page: bit 0 code cachable, bit 1 data cachable, by the highest numbered region that
 	// holds it (when the protection unit is on).
 	memset(c->cachable, 0, 1 << 20);
@@ -761,6 +761,18 @@ static uint32_t fastFetch(struct NDS* nds, uint32_t address, bool thumb) {
 #include "arm-step.inc"
 #pragma GCC diagnostic pop
 
+static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signExtend) {
+	uint32_t value = fastRead(nds, address, size, false);
+	if (signExtend) {
+		value = size == 1 ? (uint32_t) (int8_t) value : (uint32_t) (int16_t) value;
+	}
+	return value;
+}
+
+static void jitStore(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	fastWrite(nds, address, value, size, false);
+}
+
 static struct ArmCpu* jitCpu(struct NDS* nds) {
 	return &nds->arm9;
 }
@@ -816,4 +828,6 @@ void arm9JitCpu(struct JitCpu* j) {
 	j->code = jitCode;
 	j->codeCost = jitCodeCost;
 	j->codePage = jitCodePage;
+	j->load = jitLoad;
+	j->store = jitStore;
 }

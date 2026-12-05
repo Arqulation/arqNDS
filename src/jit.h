@@ -42,6 +42,9 @@ struct JitCpu {
 	uint32_t (*code)(struct NDS*, uint32_t address, bool thumb);
 	int (*codeCost)(struct NDS*, uint32_t address, bool thumb);
 	int (*codePage)(struct NDS*, uint32_t address);
+	// A load or store as ARM(stepExecute) makes it (with its cost); a store to I/O sets jitExit.
+	uint32_t (*load)(struct NDS*, uint32_t address, int size, bool signExtend);
+	void (*store)(struct NDS*, uint32_t address, uint32_t value, int size);
 };
 
 void arm9JitCpu(struct JitCpu*);
@@ -51,6 +54,8 @@ bool jitCreate(struct NDS*);
 void jitDestroy(struct NDS*);
 // Drops every block: at reset, and when the memory a CPU's addresses lead to changes.
 void jitFlush(struct NDS*);
+// After a write to CP15 or WRAMCNT: flushes when the TCMs or shared WRAM moved.
+void jitMemoryChanged(struct NDS*);
 void jitRun(struct NDS*, int cpu, int64_t until);
 // A write landed in a page blocks were compiled from (offset within the page).
 void jitInvalidate(struct NDS*, int page, uint32_t offset);

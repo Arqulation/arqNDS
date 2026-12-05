@@ -1,0 +1,793 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#include "jit-internal.h"
+
+#include "nds.h"
+
+#if defined(__x86_64__)
+
+#include "x64/emit.h"
+
+#include <stddef.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+
+// The x86-64 code generator. A block's code keeps the guest's registers in its struct (r12 points
+// at it, rbx at the machine) and writes each instruction's flags back to the CPSR, so the
+// instructions it hands to the interpreter see the CPU as they would there. Data processing and
+// branches are compiled; the rest calls the interpreter's ARM(stepExecute) for that instruction.
+
+enum {
+	CODE_SIZE = 64 << 20,
+	// Room a block's code may take: the largest instruction's code times MAX_INSTS, with margin.
+	BLOCK_ROOM = 64 << 10,
+};
+
+struct X64 {
+	uint8_t* code;
+	uint8_t* used;
+	// N, Z and C in their CPSR places for each value of AH after LAHF.
+	uint32_t* flagsTable;
+};
+
+extern uint16_t jitCondPasses[16];
+
+struct X64* x64Create(void) {
+	struct X64* x = calloc(1, sizeof(struct X64));
+	if (!x) {
+		return NULL;
+	}
+	x->code = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (x->code == MAP_FAILED) {
+		free(x);
+		return NULL;
+	}
+	x->flagsTable = (uint32_t*) x->code;
+	for (int ah = 0; ah < 256; ++ah) {
+		x->flagsTable[ah] = (uint32_t) ((ah >> 7) & 1) << 31 | (uint32_t) ((ah >> 6) & 1) << 30 | (uint32_t) (ah & 1) << 29;
+	}
+	x64Flush(x);
+	return x;
+}
+
+void x64Destroy(struct X64* x) {
+	if (x) {
+		munmap(x->code, CODE_SIZE);
+		free(x);
+	}
+}
+
+void x64Flush(struct X64* x) {
+	x->used = x->code + 256 * sizeof(uint32_t);
+}
+
+// Host registers.
+enum {
+	NDS_REG = RBX,
+	CPU_REG = R12,
+	TABLE_REG = R14,
+	CARRY_REG = R8,
+	// Kept across calls: a load or store's updated base, the page tables, and LDM/STM's address.
+	SAVED_REG = R13,
+	PAGES_REG = R15,
+	ADDR_REG = RBP,
+};
+
+struct Gen {
+	struct Emitter e;
+	int core;
+	const struct JitCpu* ops;
+	struct JitBlockCode* block;
+	// The cost of a data access on the fast path.
+	int fastCost;
+	// Cycles not yet added to the CPU's time.
+	int pending;
+	// Jumps to the epilogue.
+	uint8_t* exits[4 * 64 + 8];
+	int exitCount;
+};
+
+// movzx eax, ah: AH is register 4 only without a REX prefix.
+static void movzxEaxAh(struct Emitter* e) {
+	e8(e, 0x0F);
+	e8(e, 0xB6);
+	e8(e, 0xC4);
+}
+
+static struct Opnd reg(int n) {
+	return M(CPU_REG, (int32_t) (offsetof(struct ArmCpu, r) + 4 * (size_t) n));
+}
+
+static struct Opnd cpsr(void) {
+	return M(CPU_REG, (int32_t) offsetof(struct ArmCpu, cpsr));
+}
+
+static void flushTime(struct Gen* g) {
+	if (g->pending) {
+		xAluI(&g->e, X_ADD, 8, M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time)), g->pending);
+		g->pending = 0;
+	}
+}
+
+static void exitJump(struct Gen* g) {
+	g->exits[g->exitCount++] = xJmp(&g->e, NULL);
+}
+
+// Skips the instruction when its condition fails: returns the jump to patch, or NULL.
+static uint8_t* condition(struct Gen* g, int cond) {
+	if (cond == COND_AL) {
+		return NULL;
+	}
+	struct Emitter* e = &g->e;
+	xLoad(e, 4, RAX, cpsr());
+	xShiftI(e, X_SHR, 4, R(RAX), 28);
+	xMovI(e, RCX, jitCondPasses[cond]);
+	// bt ecx, eax
+	emitOp2(e, 4, 0x0F, 0xA3, RAX, R(RCX));
+	return xJcc(e, CC_AE, NULL);
+}
+
+// The value of a register as an operand reads it, with r15 ahead of the instruction.
+static void loadReg(struct Gen* g, int dst, int n, const struct Inst* in) {
+	if (n == 15) {
+		xMovI(&g->e, dst, in->address + (in->thumb ? 4 : 8));
+	} else {
+		xLoad(&g->e, 4, dst, reg(n));
+	}
+}
+
+enum { CARRY_SAME, CARRY_ZERO, CARRY_ONE, CARRY_HOST };
+
+// ecx = the shifter operand; *carry says where its carry out is (CARRY_HOST: in r8b), when wanted.
+static void shifter(struct Gen* g, const struct Inst* in, bool wantCarry, int* carry) {
+	struct Emitter* e = &g->e;
+	const struct Operand* op = &in->op2;
+	if (op->isImm) {
+		xMovI(e, RCX, op->imm);
+		*carry = op->immRotated ? ((op->imm >> 31) ? CARRY_ONE : CARRY_ZERO) : CARRY_SAME;
+		return;
+	}
+	loadReg(g, RCX, op->rm, in);
+	int const a = op->amount;
+	*carry = CARRY_HOST;
+	switch (op->type) {
+	case SHIFT_LSL:
+		if (!a) {
+			*carry = CARRY_SAME;
+			return;
+		}
+		xShiftI(e, X_SHL, 4, R(RCX), a);
+		break;
+	case SHIFT_LSR:
+		if (!a) {
+			if (wantCarry) {
+				xBtI(e, 4, R(RCX), 31);
+				xSetcc(e, CC_B, R(CARRY_REG));
+			}
+			xAluRR(e, X_XOR, 4, R(RCX), RCX);
+			return;
+		}
+		xShiftI(e, X_SHR, 4, R(RCX), a);
+		break;
+	case SHIFT_ASR:
+		if (!a) {
+			if (wantCarry) {
+				xBtI(e, 4, R(RCX), 31);
+				xSetcc(e, CC_B, R(CARRY_REG));
+			}
+			xShiftI(e, X_SAR, 4, R(RCX), 31);
+			return;
+		}
+		xShiftI(e, X_SAR, 4, R(RCX), a);
+		break;
+	default:
+		if (!a) {
+			xBtI(e, 4, cpsr(), 29);
+			xShiftI(e, X_RCR, 4, R(RCX), 1);
+		} else {
+			xShiftI(e, X_ROR, 4, R(RCX), a);
+		}
+		break;
+	}
+	if (wantCarry) {
+		xSetcc(e, CC_B, R(CARRY_REG));
+	}
+}
+
+static bool isTest(int op) {
+	return op >= ALU_TST && op <= ALU_CMN;
+}
+
+static bool aluCompiles(const struct Inst* in) {
+	return in->rd != 15 && (in->op2.isImm || !in->op2.byReg);
+}
+
+// Writes N, Z and C from the host's flags (after LAHF's table) and V from cl into the CPSR.
+static void packArithmetic(struct Gen* g) {
+	struct Emitter* e = &g->e;
+	xSetcc(e, CC_O, R(RCX));
+	xLahf(e);
+	movzxEaxAh(e);
+	xLoad(e, 4, RAX, MI(TABLE_REG, RAX, 4, 0));
+	xMovzx(e, RCX, 1, R(RCX));
+	xShiftI(e, X_SHL, 4, R(RCX), 28);
+	xAluRR(e, X_OR, 4, R(RAX), RCX);
+	xLoad(e, 4, RCX, cpsr());
+	xAluI(e, X_AND, 4, R(RCX), 0x0FFFFFFF);
+	xAluRR(e, X_OR, 4, R(RCX), RAX);
+	xStore(e, 4, cpsr(), RCX);
+}
+
+// N and Z from edx, C as the shifter left it.
+static void packLogical(struct Gen* g, int carry) {
+	struct Emitter* e = &g->e;
+	xTest(e, 4, R(RDX), RDX);
+	xLahf(e);
+	movzxEaxAh(e);
+	xLoad(e, 4, RAX, MI(TABLE_REG, RAX, 4, 0));
+	uint32_t keep = 0x3FFFFFFF;
+	if (carry != CARRY_SAME) {
+		keep = 0x1FFFFFFF;
+		if (carry == CARRY_ONE) {
+			xAluI(e, X_OR, 4, R(RAX), 0x20000000);
+		} else if (carry == CARRY_HOST) {
+			xMovzx(e, RCX, 1, R(CARRY_REG));
+			xShiftI(e, X_SHL, 4, R(RCX), 29);
+			xAluRR(e, X_OR, 4, R(RAX), RCX);
+		}
+	}
+	xLoad(e, 4, RCX, cpsr());
+	xAluI(e, X_AND, 4, R(RCX), (int32_t) keep);
+	xAluRR(e, X_OR, 4, R(RCX), RAX);
+	xStore(e, 4, cpsr(), RCX);
+}
+
+static void alu(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	int const op = in->op;
+	bool const arithmetic = !(op == ALU_AND || op == ALU_EOR || op == ALU_TST || op == ALU_TEQ || op == ALU_ORR || op == ALU_MOV || op == ALU_BIC || op == ALU_MVN);
+	int carry;
+	shifter(g, in, in->setFlags && !arithmetic, &carry);
+	if (op != ALU_MOV && op != ALU_MVN) {
+		loadReg(g, RAX, in->rn, in);
+	}
+	switch (op) {
+	case ALU_AND:
+	case ALU_TST:
+		xAluRR(e, X_AND, 4, R(RAX), RCX);
+		break;
+	case ALU_EOR:
+	case ALU_TEQ:
+		xAluRR(e, X_XOR, 4, R(RAX), RCX);
+		break;
+	case ALU_ORR:
+		xAluRR(e, X_OR, 4, R(RAX), RCX);
+		break;
+	case ALU_BIC:
+		xNot(e, 4, R(RCX));
+		xAluRR(e, X_AND, 4, R(RAX), RCX);
+		break;
+	case ALU_MOV:
+		xMovRR(e, 4, RAX, RCX);
+		break;
+	case ALU_MVN:
+		xNot(e, 4, R(RCX));
+		xMovRR(e, 4, RAX, RCX);
+		break;
+	case ALU_ADD:
+	case ALU_CMN:
+		xAluRR(e, X_ADD, 4, R(RAX), RCX);
+		break;
+	case ALU_SUB:
+	case ALU_CMP:
+		xAluRR(e, X_SUB, 4, R(RAX), RCX);
+		xCmc(e);
+		break;
+	case ALU_RSB:
+		xAluRR(e, X_SUB, 4, R(RCX), RAX);
+		xCmc(e);
+		xMovRR(e, 4, RAX, RCX);
+		break;
+	case ALU_ADC:
+		xBtI(e, 4, cpsr(), 29);
+		xAluRR(e, X_ADC, 4, R(RAX), RCX);
+		break;
+	case ALU_SBC:
+		xBtI(e, 4, cpsr(), 29);
+		xCmc(e);
+		xAluRR(e, X_SBB, 4, R(RAX), RCX);
+		xCmc(e);
+		break;
+	default:
+		xBtI(e, 4, cpsr(), 29);
+		xCmc(e);
+		xAluRR(e, X_SBB, 4, R(RCX), RAX);
+		xCmc(e);
+		xMovRR(e, 4, RAX, RCX);
+		break;
+	}
+	// mov leaves the flags alone.
+	xMovRR(e, 4, RDX, RAX);
+	if (in->setFlags) {
+		if (arithmetic) {
+			packArithmetic(g);
+		} else {
+			packLogical(g, carry);
+		}
+	}
+	if (!isTest(op)) {
+		xStore(e, 4, reg(in->rd), RDX);
+	}
+}
+
+// Sets r15 for a jump: the target with bit 0 clear, plus a width, as ARM(stepReload) leaves it.
+static void jumpTo(struct Gen* g, uint32_t target, bool thumb) {
+	xStoreI(&g->e, 4, reg(15), (target & ~1u) + (thumb ? 2 : 4));
+}
+
+// Hands one instruction to the interpreter.
+static void interpret(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint32_t const pc = in->address + (in->thumb ? 4 : 8);
+	flushTime(g);
+	xStoreI(e, 4, reg(15), pc);
+	uint8_t* skip = condition(g, in->cond);
+	xMovRR(e, 8, RDI, NDS_REG);
+	xMovI64(e, RSI, (uint64_t) (uintptr_t) in);
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) g->ops->execute);
+	xCallR(e, RAX);
+	xAluI(e, X_CMP, 4, reg(15), (int32_t) pc);
+	g->exits[g->exitCount++] = xJcc(e, CC_NE, NULL);
+	struct Opnd const flag = M(NDS_REG, (int32_t) offsetof(struct NDS, jitExit));
+	xAluI(e, X_CMP, 1, flag, 0);
+	uint8_t* stay = xJcc(e, CC_E, NULL);
+	xStoreI(e, 1, flag, 0);
+	exitJump(g);
+	patchHere(e, stay);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+static bool memCompiles(const struct Inst* in) {
+	return in->size != 8 && !(in->load && in->rd == 15) && !(in->writeback && in->rn == 15);
+}
+
+// ecx = a load or store's offset, as ARM(offsetOf) makes it.
+static void memOffset(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	const struct Operand* op = &in->op2;
+	if (op->isImm) {
+		xMovI(e, RCX, op->imm);
+		return;
+	}
+	loadReg(g, RCX, op->rm, in);
+	int const a = op->amount;
+	switch (op->type) {
+	case SHIFT_LSL:
+		if (a) {
+			xShiftI(e, X_SHL, 4, R(RCX), a);
+		}
+		break;
+	case SHIFT_LSR:
+		if (a) {
+			xShiftI(e, X_SHR, 4, R(RCX), a);
+		} else {
+			xAluRR(e, X_XOR, 4, R(RCX), RCX);
+		}
+		break;
+	case SHIFT_ASR:
+		xShiftI(e, X_SAR, 4, R(RCX), a ? a : 31);
+		break;
+	default:
+		if (a) {
+			xShiftI(e, X_ROR, 4, R(RCX), a);
+		} else {
+			xBtI(e, 4, cpsr(), 29);
+			xShiftI(e, X_RCR, 4, R(RCX), 1);
+		}
+		break;
+	}
+}
+
+// rax = the host page for the guest address in esi, or a jump to slow when there is none (or the
+// access isn't aligned); returns that jump.
+static uint8_t* pageLookup(struct Gen* g, bool write, int size, uint8_t** misaligned) {
+	struct Emitter* e = &g->e;
+	xMovRR(e, 4, RCX, RSI);
+	xShiftI(e, X_SHR, 4, R(RCX), 12);
+	xLoad(e, 8, RAX, MI(PAGES_REG, RCX, 8, write ? PAGE_ENTRIES * 8 : 0));
+	xTest(e, 8, R(RAX), RAX);
+	uint8_t* slow = xJcc(e, CC_E, NULL);
+	*misaligned = NULL;
+	if (size > 1) {
+		xTestI(e, 4, R(RSI), (uint32_t) size - 1);
+		*misaligned = xJcc(e, CC_NE, NULL);
+	}
+	return slow;
+}
+
+// Calls the CPU's load (store) for the slow path, with the time as the interpreter would have it;
+// afterwards the time is as if the access had cost what the fast path assumes.
+static void slowCall(struct Gen* g, const void* function) {
+	struct Emitter* e = &g->e;
+	if (g->pending) {
+		xAluI(e, X_ADD, 8, M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time)), g->pending);
+	}
+	xMovRR(e, 8, RDI, NDS_REG);
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) function);
+	xCallR(e, RAX);
+	xAluI(e, X_SUB, 8, M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time)), g->pending + g->fastCost);
+}
+
+// After a store: leaves when it went to I/O.
+static void storeExit(struct Gen* g, uint32_t pc) {
+	struct Emitter* e = &g->e;
+	struct Opnd const flag = M(NDS_REG, (int32_t) offsetof(struct NDS, jitExit));
+	xAluI(e, X_CMP, 1, flag, 0);
+	uint8_t* stay = xJcc(e, CC_E, NULL);
+	xStoreI(e, 1, flag, 0);
+	if (g->pending) {
+		xAluI(e, X_ADD, 8, M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time)), g->pending);
+	}
+	xStoreI(e, 4, reg(15), pc);
+	exitJump(g);
+	patchHere(e, stay);
+}
+
+static void mem(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint32_t const pc = in->address + (in->thumb ? 4 : 8);
+	bool const conditional = in->cond != COND_AL;
+	if (conditional) {
+		flushTime(g);
+	}
+	uint8_t* skip = condition(g, in->cond);
+	if (in->rn == 15) {
+		xMovI(e, RAX, in->thumb ? pc & ~3u : pc);
+	} else {
+		xLoad(e, 4, RAX, reg(in->rn));
+	}
+	memOffset(g, in);
+	// r13d = the base moved by the offset; esi = the address.
+	if (in->up) {
+		xLea(e, 4, SAVED_REG, MI(RAX, RCX, 1, 0));
+	} else {
+		xMovRR(e, 4, SAVED_REG, RAX);
+		xAluRR(e, X_SUB, 4, R(SAVED_REG), RCX);
+	}
+	xMovRR(e, 4, RSI, in->pre ? SAVED_REG : RAX);
+	int const size = in->size;
+	if (!in->load) {
+		if (in->rd == 15) {
+			xMovI(e, RDX, pc + 4);
+		} else {
+			xLoad(e, 4, RDX, reg(in->rd));
+		}
+	}
+	uint8_t* misaligned;
+	uint8_t* slow = pageLookup(g, !in->load, size, &misaligned);
+	struct Opnd const at = MI(RAX, RSI, 1, 0);
+	if (in->load) {
+		if (size == 4) {
+			xLoad(e, 4, RDX, at);
+		} else if (in->signExtend) {
+			xMovsx(e, RDX, size, at);
+		} else {
+			xMovzx(e, RDX, size, at);
+		}
+	} else {
+		xStore(e, size, at, RDX);
+	}
+	uint8_t* done = xJmp(e, NULL);
+	patchHere(e, slow);
+	if (misaligned) {
+		patchHere(e, misaligned);
+	}
+	if (in->load) {
+		xMovI(e, RDX, (uint32_t) size);
+		xMovI(e, RCX, in->signExtend);
+		slowCall(g, (const void*) g->ops->load);
+		xMovRR(e, 4, RDX, RAX);
+	} else {
+		xMovI(e, RCX, (uint32_t) size);
+		slowCall(g, (const void*) g->ops->store);
+	}
+	patchHere(e, done);
+	g->pending += g->fastCost;
+	if (in->writeback) {
+		xStore(e, 4, reg(in->rn), SAVED_REG);
+	}
+	if (in->load) {
+		xStore(e, 4, reg(in->rd), RDX);
+	} else {
+		storeExit(g, pc);
+	}
+	if (conditional) {
+		flushTime(g);
+	}
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// LDM and STM without the cases that need the interpreter: an empty list, the user bank, the base
+// in the list with writeback, r15 as the base or loaded.
+static bool blockCompiles(const struct Inst* in) {
+	return in->list && !in->userBank && in->rn != 15 && !(in->writeback && (in->list & (1u << in->rn))) && !(in->load && (in->list & 0x8000));
+}
+
+static void multiple(struct Gen* g, const struct Inst* in) {
+	struct Emitter* e = &g->e;
+	uint32_t const pc = in->address + (in->thumb ? 4 : 8);
+	bool const conditional = in->cond != COND_AL;
+	if (conditional) {
+		flushTime(g);
+	}
+	uint8_t* skip = condition(g, in->cond);
+	int const count = __builtin_popcount(in->list);
+	xLoad(e, 4, RAX, reg(in->rn));
+	xLea(e, 4, SAVED_REG, M(RAX, in->up ? 4 * count : -4 * count));
+	bool const pre = in->up ? in->pre : !in->pre;
+	// ebp = the first address.
+	xLea(e, 4, ADDR_REG, M(in->up ? RAX : SAVED_REG, pre ? 4 : 0));
+	int k = 0;
+	for (int i = 0; i < 16; ++i) {
+		if (!(in->list & (1u << i))) {
+			continue;
+		}
+		xLea(e, 4, RSI, M(ADDR_REG, 4 * k));
+		xAluI(e, X_AND, 4, R(RSI), ~3);
+		if (!in->load) {
+			if (i == 15) {
+				xMovI(e, RDX, pc + (in->thumb ? 2 : 4));
+			} else {
+				xLoad(e, 4, RDX, reg(i));
+			}
+		}
+		uint8_t* misaligned;
+		uint8_t* slow = pageLookup(g, !in->load, 1, &misaligned);
+		if (in->load) {
+			xLoad(e, 4, RDX, MI(RAX, RSI, 1, 0));
+		} else {
+			xStore(e, 4, MI(RAX, RSI, 1, 0), RDX);
+		}
+		uint8_t* done = xJmp(e, NULL);
+		patchHere(e, slow);
+		if (in->load) {
+			xMovI(e, RDX, 4);
+			xMovI(e, RCX, 0);
+			slowCall(g, (const void*) g->ops->load);
+			xMovRR(e, 4, RDX, RAX);
+		} else {
+			xMovI(e, RCX, 4);
+			slowCall(g, (const void*) g->ops->store);
+		}
+		patchHere(e, done);
+		g->pending += g->fastCost;
+		if (in->load) {
+			xStore(e, 4, reg(i), RDX);
+		}
+		++k;
+	}
+	if (in->writeback) {
+		xStore(e, 4, reg(in->rn), SAVED_REG);
+	}
+	if (!in->load) {
+		storeExit(g, pc);
+	}
+	if (conditional) {
+		flushTime(g);
+	}
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// Goes on to the block at target while there's time, else leaves; r15 is set either way.
+static void goOn(struct Gen* g, uint32_t target, bool thumb) {
+	struct Emitter* e = &g->e;
+	jumpTo(g, target, thumb);
+	struct JitBlockCode* b = g->block;
+	if (b->linkCount == MAX_LINKS) {
+		exitJump(g);
+		return;
+	}
+	xLoad(e, 8, RAX, M(NDS_REG, (int32_t) offsetof(struct NDS, jitUntil)));
+	xAluRM(e, X_CMP, 8, RAX, M(CPU_REG, (int32_t) offsetof(struct ArmCpu, time)));
+	// until <= time: leave.
+	g->exits[g->exitCount++] = xJcc(e, CC_LE, NULL);
+	struct JitLink* link = &b->links[b->linkCount++];
+	link->key = (target & ~1u) | thumb;
+	link->site = xJmp(e, NULL);
+	g->exits[g->exitCount++] = link->site;
+}
+
+static void branch(struct Gen* g, const struct Inst* in, const struct Inst* bl1) {
+	struct Emitter* e = &g->e;
+	uint32_t const pc = in->address + (in->thumb ? 4 : 8);
+	flushTime(g);
+	uint8_t* skip = condition(g, in->cond);
+	switch (in->kind) {
+	case I_B:
+		if (in->link) {
+			xStoreI(e, 4, reg(14), in->address + 4);
+		}
+		goOn(g, in->target, in->thumb);
+		break;
+	default:
+		// Thumb's BL, second half: the target is known when the first half came just before.
+		if (bl1) {
+			xStoreI(e, 4, reg(14), (in->address + 2) | 1);
+			goOn(g, bl1->target + in->target, true);
+			break;
+		}
+		xLoad(e, 4, RAX, reg(14));
+		xAluI(e, X_ADD, 4, R(RAX), (int32_t) in->target);
+		xAluI(e, X_AND, 4, R(RAX), ~1);
+		xAluI(e, X_ADD, 4, R(RAX), 2);
+		xStore(e, 4, reg(15), RAX);
+		xStoreI(e, 4, reg(14), (in->address + 2) | 1);
+		exitJump(g);
+		break;
+	}
+	if (skip) {
+		patchHere(e, skip);
+		goOn(g, pc - (in->thumb ? 2 : 4), in->thumb);
+	}
+}
+
+bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages) {
+	(void) nds;
+	if (x->used + BLOCK_ROOM > x->code + CODE_SIZE) {
+		return false;
+	}
+	const struct JitInst* insts = block->insts;
+	int const count = block->count;
+	struct Gen gen = { .core = core, .ops = ops, .block = block, .fastCost = core ? FAST_COST7 : FAST_COST9 };
+	struct Gen* g = &gen;
+	struct Emitter* e = &g->e;
+	e->start = x->used;
+	e->p = x->used;
+	e->end = x->code + CODE_SIZE;
+	block->entry = (JitCode) (void*) e->p;
+	block->linkCount = 0;
+	xPush(e, RBX);
+	xPush(e, R12);
+	xPush(e, R13);
+	xPush(e, R14);
+	xPush(e, R15);
+	xPush(e, RBP);
+	xAluI(e, X_SUB, 8, R(RSP), 8);
+	xMovRR(e, 8, NDS_REG, RDI);
+	xMovI64(e, PAGES_REG, (uint64_t) (uintptr_t) pages);
+	xLea(e, 8, CPU_REG, M(RDI, (int32_t) (core ? offsetof(struct NDS, arm7) : offsetof(struct NDS, arm9))));
+	xMovI64(e, TABLE_REG, (uint64_t) (uintptr_t) x->flagsTable);
+	// Coming from another block: leave if this one no longer holds.
+	block->linked = e->p;
+	xMovI64(e, RAX, (uint64_t) (uintptr_t) block->valid);
+	xAluI(e, X_CMP, 1, M(RAX, 0), 0);
+	uint8_t* invalid = xJcc(e, CC_E, NULL);
+	bool ended = false;
+	const struct Inst* bl1 = NULL;
+	for (int i = 0; i < count && !ended; ++i) {
+		const struct Inst* in = &insts[i].in;
+		g->pending += insts[i].cost;
+		const struct Inst* before = bl1;
+		bl1 = NULL;
+		switch (in->kind) {
+		case I_ALU:
+			if (aluCompiles(in)) {
+				uint8_t* skip = condition(g, in->cond);
+				alu(g, in);
+				if (skip) {
+					patchHere(e, skip);
+				}
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_MEM:
+			if (memCompiles(in)) {
+				mem(g, in);
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_B:
+		case I_BL2:
+			branch(g, in, before && before->cond == COND_AL ? before : NULL);
+			ended = true;
+			break;
+		case I_BLOCK:
+			if (blockCompiles(in)) {
+				multiple(g, in);
+			} else {
+				interpret(g, in);
+			}
+			break;
+		case I_BL1: {
+			uint8_t* skip = condition(g, in->cond);
+			xStoreI(e, 4, reg(14), in->target);
+			if (skip) {
+				patchHere(e, skip);
+			}
+			bl1 = in;
+			break;
+		}
+		default:
+			interpret(g, in);
+			break;
+		}
+	}
+	if (!ended) {
+		flushTime(g);
+		const struct Inst* last = &insts[count - 1].in;
+		uint32_t const next = last->address + (last->thumb ? 2 : 4);
+		// Blocks cut short by their length or the page go on; the others end in an instruction
+		// that may have halted the CPU or let an IRQ in, so they go back to the dispatcher.
+		if (!ops->endsBlock(last)) {
+			goOn(g, next, last->thumb);
+		} else {
+			xStoreI(e, 4, reg(15), next + (last->thumb ? 2 : 4));
+		}
+	}
+	uint8_t* done = xJmp(e, NULL);
+	patchHere(e, invalid);
+	xStoreI(e, 4, reg(15), block->address + (insts[0].in.thumb ? 2 : 4));
+	uint8_t* epilogue = e->p;
+	patchRel32(done, epilogue);
+	for (int i = 0; i < g->exitCount; ++i) {
+		patchRel32(g->exits[i], epilogue);
+	}
+	xAluI(e, X_ADD, 8, R(RSP), 8);
+	xPop(e, RBP);
+	xPop(e, R15);
+	xPop(e, R14);
+	xPop(e, R13);
+	xPop(e, R12);
+	xPop(e, RBX);
+	xRet(e);
+	if (e->p > e->end) {
+		return false;
+	}
+	x->used = (uint8_t*) (((uintptr_t) e->p + 15) & ~(uintptr_t) 15);
+	return true;
+}
+
+void x64Link(uint8_t* site, uint8_t* target) {
+	patchRel32(site, target);
+}
+
+#else
+
+struct X64* x64Create(void) {
+	return NULL;
+}
+
+void x64Destroy(struct X64* x) {
+	(void) x;
+}
+
+void x64Flush(struct X64* x) {
+	(void) x;
+}
+
+bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages) {
+	(void) pages;
+	(void) x;
+	(void) nds;
+	(void) core;
+	(void) ops;
+	(void) block;
+	return false;
+}
+
+void x64Link(uint8_t* site, uint8_t* target) {
+	(void) site;
+	(void) target;
+}
+
+#endif

@@ -330,6 +330,9 @@ void ndsReset(struct NDS* nds) {
 	ndsSchedule(nds, EV_HBLANK9, NDS_HBLANK9);
 	ndsSchedule(nds, EV_HBLANK7, NDS_HBLANK7);
 	spuStart(nds);
+	if (nds->jit) {
+		jitFlush(nds);
+	}
 }
 
 void ndsSetFast(struct NDS* nds, bool fast) {

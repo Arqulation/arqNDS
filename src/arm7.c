@@ -390,6 +390,19 @@ static uint32_t fastFetch(struct NDS* nds, uint32_t address, bool thumb) {
 #include "arm-step.inc"
 #pragma GCC diagnostic pop
 
+static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signExtend) {
+	uint32_t value = fastRead(nds, address, size, false);
+	if (signExtend) {
+		// A signed halfword load from an odd address reads the byte there, sign-extended.
+		value = size == 1 || (address & 1) ? (uint32_t) (int8_t) value : (uint32_t) (int16_t) value;
+	}
+	return value;
+}
+
+static void jitStore(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	fastWrite(nds, address, value, size, false);
+}
+
 static struct ArmCpu* jitCpu(struct NDS* nds) {
 	return &nds->arm7;
 }
@@ -429,4 +442,6 @@ void arm7JitCpu(struct JitCpu* j) {
 	j->code = jitCode;
 	j->codeCost = jitCodeCost;
 	j->codePage = jitCodePage;
+	j->load = jitLoad;
+	j->store = jitStore;
 }

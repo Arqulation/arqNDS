@@ -333,6 +333,8 @@ struct NDS {
 	// code pages blocks were compiled from.
 	bool fast;
 	bool jitExit;
+	// Blocks go on to the next without returning while the running CPU's time is below this.
+	int64_t jitUntil;
 	struct Jit* jit;
 	uint8_t codePages[CODE_PAGES];
 };
