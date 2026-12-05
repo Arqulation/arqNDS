@@ -80,6 +80,7 @@ struct LineKey {
 	bool winVertical[2];
 	uint16_t power;
 	uint32_t gen;
+	uint32_t frame3d;
 	struct Engine2D e;
 };
 
@@ -961,6 +962,10 @@ static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* j
 	key.power = job->powcnt1 & 0x8202;
 	key.gen = nds->video2dGen[engine];
 	key.e = engine ? job->b : job->a;
+	// Engine A's BG0 as 3D shows the 3D engine's frame.
+	if (!engine && (key.e.dispcnt & 0x108) == 0x108) {
+		key.frame3d = nds->video3dFrames;
+	}
 	struct LineKey* last = &lineKeys[engine][job->line];
 	if (!memcmp(last, &key, sizeof(key))) {
 		return true;
@@ -1071,9 +1076,9 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	job.dispcapcnt = nds->dispcapcnt;
 	job.a = nds->engineA;
 	job.b = nds->engineB;
-	// Lines with 3D, a capture or VRAM display are always drawn.
+	// Lines with a capture or VRAM display are always drawn.
 	uint32_t const dispA = job.a.dispcnt;
-	bool const fixedA = ((dispA >> 16) & 3) == 1 && !job.capturing && !((dispA & 0x100) && (dispA & 8));
+	bool const fixedA = ((dispA >> 16) & 3) == 1 && !job.capturing;
 	job.skip[0] = fixedA && unchanged(nds, 0, &job);
 	if (!fixedA) {
 		lineKeys[0][line].valid = false;

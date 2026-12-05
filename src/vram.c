@@ -51,6 +51,7 @@ void vramRemap(struct NDS* nds) {
 	video2dSync(nds);
 	nds->video2dGen[0]++;
 	nds->video2dGen[1]++;
+	nds->vramMaps++;
 	memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
 	memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
 	memset(nds->vramObjA, 0, sizeof(nds->vramObjA));

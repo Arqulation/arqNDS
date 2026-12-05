@@ -167,7 +167,7 @@ struct Gpu3D {
 	uint16_t oneDotDepth;
 
 	// The registers and texture mapping as they were when the frame's rendering began.
-	struct {
+	struct RenderRegs {
 		uint16_t edgeColor[8];
 		uint8_t alphaRef;
 		uint32_t clearColor;
@@ -183,6 +183,13 @@ struct Gpu3D {
 		int buffer;
 		uint32_t frame;
 	} r;
+	// What the last frame was drawn from: when a frame has the same, it comes out the same.
+	struct RenderRegs lastR;
+	struct Polygon* lastPolys;
+	int lastCount;
+	bool lastSort;
+	bool lastValid;
+	uint32_t lastMaps;
 
 	// A frame renders on its own thread from line 214 until the next frame needs it.
 	struct RenderThread* thread;
@@ -214,7 +221,8 @@ struct Gpu3D* gpu3dCreate(void) {
 	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->thread = calloc(1, sizeof(struct RenderThread));
 	g->geo = calloc(1, sizeof(struct GeometryThread));
-	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo) {
+	g->lastPolys = calloc(MAX_POLYGONS, sizeof(struct Polygon));
+	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo || !g->lastPolys) {
 		gpu3dDestroy(g);
 		return NULL;
 	}
@@ -267,6 +275,7 @@ void gpu3dDestroy(struct Gpu3D* g) {
 		pthread_join(geo->thread, NULL);
 	}
 	free(geo);
+	free(g->lastPolys);
 	free(g->polys[0]);
 	free(g->polys[1]);
 	free(g);
@@ -314,11 +323,13 @@ void gpu3dReset(struct NDS* nds) {
 	struct Polygon* p1 = g->polys[1];
 	struct RenderThread* thread = g->thread;
 	struct GeometryThread* geo = g->geo;
+	struct Polygon* last = g->lastPolys;
 	memset(g, 0, sizeof(*g));
 	g->polys[0] = p0;
 	g->polys[1] = p1;
 	g->thread = thread;
 	g->geo = geo;
+	g->lastPolys = last;
 	identity(g->projection);
 	identity(g->position);
 	identity(g->vector);
@@ -2189,8 +2200,11 @@ void gpu3dRender(struct NDS* nds) {
 	readDebug3d();
 	if (!(nds->powcnt1 & 4)) {
 		memset(g->frame, 0, sizeof(g->frame));
+		g->lastValid = false;
+		nds->video3dFrames++;
 		return;
 	}
+	memset(&g->r, 0, sizeof(g->r));
 	memcpy(g->r.edgeColor, g->edgeColor, sizeof(g->r.edgeColor));
 	g->r.alphaRef = g->alphaRef;
 	g->r.clearColor = g->clearColor;
@@ -2203,7 +2217,19 @@ void gpu3dRender(struct NDS* nds) {
 	g->r.disp3dcnt = nds->disp3dcnt;
 	memcpy(g->r.texture, nds->vramPageTexture, sizeof(g->r.texture));
 	memcpy(g->r.texPalette, nds->vramPageTexPalette, sizeof(g->r.texPalette));
-	g->r.buffer = g->geometry ^ 1;
+	int const buffer = g->geometry ^ 1;
+	int const count = g->polyCount[buffer];
+	if (g->lastValid && !debug3d.dump && count == g->lastCount && g->manualSort[buffer] == g->lastSort && nds->vramMaps == g->lastMaps && !memcmp(&g->r, &g->lastR, sizeof(g->r)) && !memcmp(g->polys[buffer], g->lastPolys, (size_t) count * sizeof(struct Polygon))) {
+		return;
+	}
+	g->lastR = g->r;
+	g->lastCount = count;
+	g->lastSort = g->manualSort[buffer];
+	g->lastMaps = nds->vramMaps;
+	memcpy(g->lastPolys, g->polys[buffer], (size_t) count * sizeof(struct Polygon));
+	g->lastValid = true;
+	nds->video3dFrames++;
+	g->r.buffer = buffer;
 	g->r.frame = nds->frame;
 	struct RenderThread* t = g->thread;
 	if (!t->enabled) {

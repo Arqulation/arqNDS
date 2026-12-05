@@ -217,6 +217,9 @@ struct NDS {
 	// Per 2D engine, counted up whenever its VRAM, palette or OAM changes (a write of a different
 	// value, or a new VRAM mapping): a line drawn with the same registers since is drawn the same.
 	uint32_t video2dGen[2];
+	// Counted up when VRAM is mapped again, and when the 3D engine draws a frame that differs.
+	uint32_t vramMaps;
+	uint32_t video3dFrames;
 	uint8_t oam[SIZE_OAM];
 	uint8_t* vram;
 	uint8_t wramControl;
