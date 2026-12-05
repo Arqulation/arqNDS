@@ -650,11 +650,19 @@ static void runBlock(struct NDS* nds, struct JitCore* c, struct ArmCpu* cpu, con
 	}
 }
 
+// The IRQ lines, as nds.c has them, for the dispatcher.
+static bool irqLine(const struct NDS* nds, int core) {
+	if (core == 0) {
+		return (nds->io9.ime & 1) && (nds->io9.ie & nds->io9.irqFlags);
+	}
+	return (nds->io7.ime & 1) && ((nds->io7.ie & nds->io7.irqFlags) || (nds->ie2 & nds->irqFlags2));
+}
+
 void jitRun(struct NDS* nds, int which, int64_t until) {
 	struct Jit* j = nds->jit;
 	int const core = which == 7;
 	struct JitCore* c = &j->core[core];
-	struct ArmCpu* cpu = c->ops.cpu(nds);
+	struct ArmCpu* cpu = core ? &nds->arm7 : &nds->arm9;
 	if (cpu->time < nds->now) {
 		cpu->time = nds->now;
 	}
@@ -665,7 +673,7 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 			cpu->time = until;
 			break;
 		}
-		if (!(cpu->cpsr & PSR_I) && c->ops.irqLine(nds)) {
+		if (!(cpu->cpsr & PSR_I) && irqLine(nds, core)) {
 			c->ops.takeIrq(nds);
 		}
 		bool const thumb = cpu->cpsr & PSR_T;
