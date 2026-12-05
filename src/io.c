@@ -162,6 +162,9 @@ static bool commonWrite(struct NDS* nds, struct CpuIo* io, bool arm9, uint32_t a
 	case 0x214:
 	case 0x216:
 		io->irqFlags &= ~((uint32_t) (v & mask) << ((a & 2) * 8));
+		if (arm9) {
+			gpu3dCheckIrq(nds);
+		}
 		return true;
 	}
 	return false;

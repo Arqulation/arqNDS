@@ -417,10 +417,21 @@ void ndsTrace(struct NDS* nds, const struct ArmCpu* cpu, int which) {
 		}
 	}
 	int i = which == 7;
+	bool thumb = cpu->cpsr & 0x20;
+	uint32_t const at = cpu->r[15] - (thumb ? 2 : 4);
+	uint32_t const vectors = which == 9 && (nds->cp15.control & (1u << 13)) ? 0xFFFF0000u : 0;
+	if (at == vectors + 4) {
+		if (which == 9) {
+			nds->undefined9++;
+		} else {
+			nds->undefined7++;
+		}
+	} else if (which == 9 && (at == vectors + 0xC || at == vectors + 0x10)) {
+		nds->aborts9++;
+	}
 	if (!traceFiles[i] || nds->frame < (uint32_t) traceFrame || traceLeft[i] <= 0) {
 		return;
 	}
-	bool thumb = cpu->cpsr & 0x20;
 	fprintf(traceFiles[i], "%08X %c %lld\n", cpu->r[15] - (thumb ? 2 : 4), thumb ? 'T' : 'A', (long long) cpu->time);
 	if (--traceLeft[i] == 0) {
 		fclose(traceFiles[i]);

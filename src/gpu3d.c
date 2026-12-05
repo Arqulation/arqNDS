@@ -9,61 +9,1507 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Placeholder: the 3D engine accepts commands and draws nothing, until the geometry engine and
-// rasterizer are in.
+// The 3D engine ("DS 3D Video"): the geometry engine takes commands through its FIFO and builds
+// polygons in vertex and polygon RAM; SWAP_BUFFERS hands them to the rendering engine at the next
+// VBlank, which draws them a frame at a time (from line 214) for engine A's BG0.
+//
+// Commands run as they arrive; only SWAP_BUFFERS waits, for VBlank, holding the commands behind it
+// in the FIFO. Command timing is not counted yet.
 
-struct Gpu3D {
-	uint32_t line[256];
-	uint32_t gxstat;
+enum {
+	FIFO_SIZE = 260,
+	MAX_POLYGONS = 2048,
+	MAX_VERTICES = 6144,
 };
 
+struct Vertex {
+	// Clip coordinates (20.12), then screen position and depth once a polygon is clipped.
+	int32_t x, y, z, w;
+	int32_t sx, sy;
+	uint32_t depth;
+	// 6-bit color and 12.4 texture coordinates.
+	int32_t r, g, b;
+	int32_t s, t;
+};
+
+struct Polygon {
+	int count;
+	struct Vertex v[10];
+	uint32_t attr;
+	uint32_t texParam;
+	uint32_t palette;
+	bool front;
+	bool translucent;
+	bool wBuffer;
+	int minY, maxY;
+};
+
+struct Gpu3D {
+	// FIFO of (command, parameter).
+	uint8_t fifoCmd[FIFO_SIZE];
+	uint32_t fifoParam[FIFO_SIZE];
+	int fifoHead, fifoCount;
+	// Unpacking GXFIFO writes.
+	uint8_t packed[4];
+	int packedCount, packedIndex, paramsLeft;
+	// Collecting a command's parameters.
+	uint8_t cmd;
+	uint32_t params[32];
+	int paramCount;
+	bool swapPending;
+	uint32_t swapParam;
+	uint32_t gxstat;
+
+	// Matrices (4x4, 20.12, row-major) and stacks.
+	int mtxMode;
+	int32_t projection[16], position[16], vector[16], texture[16], clip[16];
+	int32_t projStack[16], posStack[32][16], vecStack[32][16], texStack[16];
+	int projSp, posSp, texSp;
+
+	// Vertex state.
+	int32_t vx, vy, vz;
+	int32_t colorR, colorG, colorB;
+	int32_t texS, texT, rawS, rawT;
+	int32_t normal[3];
+	uint32_t polyAttr, polyAttrPending;
+	uint32_t texParam, palette;
+	uint32_t difAmb, speEmi;
+	int32_t lightVec[4][3], halfVec[4][3];
+	uint16_t lightColor[4];
+	uint8_t shininess[128];
+	int primitive;
+	struct Vertex strip[4];
+	int stripCount;
+	bool stripOdd;
+	uint32_t viewport;
+	int32_t posResult[4];
+	int16_t vecResult[3];
+
+	// Geometry and render buffers.
+	struct Polygon* polys[2];
+	int polyCount[2];
+	int vertexCount[2];
+	int geometry;
+	bool wBuffer[2];
+	bool manualSort[2];
+
+	// Rendering registers.
+	uint16_t edgeColor[8];
+	uint8_t alphaRef;
+	uint32_t clearColor;
+	uint16_t clearDepth;
+	uint16_t clearOffset;
+	uint32_t fogColor;
+	uint16_t fogOffset;
+	uint8_t fogTable[32];
+	uint16_t toonTable[32];
+	uint16_t oneDotDepth;
+
+	// The rendered frame: RGB666 with alpha in bits 24-28.
+	uint32_t frame[192][256];
+	// Per pixel buffers while rendering.
+	uint32_t depthBuf[192][256];
+	uint8_t attrId[192][256];
+	uint8_t transId[192][256];
+	uint8_t flags[192][256];
+	uint8_t stencil[192][256];
+};
+
+enum { F_FOG = 1, F_EDGE = 2, F_TRANS = 4 };
+
 struct Gpu3D* gpu3dCreate(void) {
-	return calloc(1, sizeof(struct Gpu3D));
+	struct Gpu3D* g = calloc(1, sizeof(struct Gpu3D));
+	if (!g) {
+		return NULL;
+	}
+	g->polys[0] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
+	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
+	if (!g->polys[0] || !g->polys[1]) {
+		gpu3dDestroy(g);
+		return NULL;
+	}
+	return g;
 }
 
 void gpu3dDestroy(struct Gpu3D* g) {
-	free(g);
+	if (g) {
+		free(g->polys[0]);
+		free(g->polys[1]);
+		free(g);
+	}
+}
+
+static void identity(int32_t* m) {
+	memset(m, 0, 16 * sizeof(int32_t));
+	m[0] = m[5] = m[10] = m[15] = 1 << 12;
+}
+
+// out = a * b, 20.12 fixed point.
+static void multiply(int32_t* out, const int32_t* a, const int32_t* b) {
+	int32_t r[16];
+	for (int i = 0; i < 4; ++i) {
+		for (int j = 0; j < 4; ++j) {
+			int64_t sum = 0;
+			for (int k = 0; k < 4; ++k) {
+				sum += (int64_t) a[i * 4 + k] * b[k * 4 + j];
+			}
+			r[i * 4 + j] = (int32_t) (sum >> 12);
+		}
+	}
+	memcpy(out, r, sizeof(r));
+}
+
+// ClipMatrix = PositionMatrix * ProjectionMatrix ("CLIPMTX_RESULT").
+static void updateClip(struct Gpu3D* g) {
+	multiply(g->clip, g->position, g->projection);
 }
 
 void gpu3dReset(struct NDS* nds) {
-	memset(nds->gpu3d, 0, sizeof(*nds->gpu3d));
+	struct Gpu3D* g = nds->gpu3d;
+	struct Polygon* p0 = g->polys[0];
+	struct Polygon* p1 = g->polys[1];
+	memset(g, 0, sizeof(*g));
+	g->polys[0] = p0;
+	g->polys[1] = p1;
+	identity(g->projection);
+	identity(g->position);
+	identity(g->vector);
+	identity(g->texture);
+	updateClip(g);
+	g->clearDepth = 0x7FFF;
+	g->viewport = 0xBFFF0000;
 }
 
-uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
-	(void) size;
-	if ((address & 0xFFC) == 0x600) {
-		// GXSTAT: FIFO empty, less than half full.
-		uint32_t v = (1u << 25) | (1u << 26);
-		return (address & 2) ? v >> 16 : v & 0xFFFF;
+// Parameters per command ("DS 3D I/O Map").
+static int paramCount(uint8_t cmd) {
+	switch (cmd) {
+	case 0x10: case 0x12: case 0x13: case 0x14: case 0x20: case 0x21: case 0x22: case 0x24:
+	case 0x25: case 0x26: case 0x27: case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x30:
+	case 0x31: case 0x32: case 0x33: case 0x40: case 0x50: case 0x60: case 0x72:
+		return 1;
+	case 0x23: case 0x71:
+		return 2;
+	case 0x1B: case 0x1C: case 0x70:
+		return 3;
+	case 0x1A:
+		return 9;
+	case 0x17: case 0x19:
+		return 12;
+	case 0x16: case 0x18:
+		return 16;
+	case 0x34:
+		return 32;
+	default:
+		return 0;
 	}
-	(void) nds;
-	return 0;
+}
+
+// The commands the hardware knows; others are ignored and take no parameters ("Invalid GX
+// commands").
+static bool validCommand(uint8_t cmd) {
+	return (cmd >= 0x10 && cmd <= 0x1C) || (cmd >= 0x20 && cmd <= 0x2B) || (cmd >= 0x30 && cmd <= 0x34) || cmd == 0x40 || cmd == 0x41 || cmd == 0x50 || cmd == 0x60 || (cmd >= 0x70 && cmd <= 0x72);
+}
+
+static int32_t sign10(uint32_t v) {
+	return (int32_t) (v << 22) >> 22;
+}
+
+static int32_t sign16(uint32_t v) {
+	return (int16_t) v;
+}
+
+// The 5-bit to 6-bit expansion: X=X*2+(X+31)/32 ("DS 3D Polygon Attributes", COLOR).
+static int32_t expand(uint32_t c) {
+	return (int32_t) (c * 2 + (c + 31) / 32);
+}
+
+static void setColor(struct Gpu3D* g, uint32_t c) {
+	g->colorR = expand(c & 0x1F);
+	g->colorG = expand((c >> 5) & 0x1F);
+	g->colorB = expand((c >> 10) & 0x1F);
+}
+
+static void addPolygon(struct NDS* nds, struct Vertex* in, int count);
+
+// Texture coordinate modes 2 and 3: ( x y z 1.0 ) times the texture matrix's two left columns, with
+// S and T in the bottom row ("DS 3D Texture Coordinates"). x, y, z have 12 fraction bits; the
+// result keeps 4.
+static void texCoordTransform(struct Gpu3D* g, int32_t x, int32_t y, int32_t z) {
+	const int32_t* m = g->texture;
+	int64_t s = ((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8]) >> 20;
+	int64_t t = ((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9]) >> 20;
+	g->texS = (int16_t) (s + g->rawS);
+	g->texT = (int16_t) (t + g->rawT);
+}
+
+static void vertex(struct NDS* nds, int32_t x, int32_t y, int32_t z) {
+	struct Gpu3D* g = nds->gpu3d;
+	g->vx = x;
+	g->vy = y;
+	g->vz = z;
+	if ((g->texParam >> 30) == 3) {
+		texCoordTransform(g, x, y, z);
+	}
+	// ( x y z 1.0 ) times the clip matrix.
+	const int32_t* m = g->clip;
+	struct Vertex v;
+	v.x = (int32_t) (((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8] + ((int64_t) m[12] << 12)) >> 12);
+	v.y = (int32_t) (((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9] + ((int64_t) m[13] << 12)) >> 12);
+	v.z = (int32_t) (((int64_t) x * m[2] + (int64_t) y * m[6] + (int64_t) z * m[10] + ((int64_t) m[14] << 12)) >> 12);
+	v.w = (int32_t) (((int64_t) x * m[3] + (int64_t) y * m[7] + (int64_t) z * m[11] + ((int64_t) m[15] << 12)) >> 12);
+	v.r = g->colorR;
+	v.g = g->colorG;
+	v.b = g->colorB;
+	v.s = g->texS;
+	v.t = g->texT;
+	v.sx = v.sy = 0;
+	v.depth = 0;
+	// Separate triangles and quads, triangle strips (every second one turned round) and quad strips.
+	g->strip[g->stripCount++] = v;
+	switch (g->primitive) {
+	case 0:
+		if (g->stripCount == 3) {
+			addPolygon(nds, g->strip, 3);
+			g->stripCount = 0;
+		}
+		break;
+	case 1:
+		if (g->stripCount == 4) {
+			addPolygon(nds, g->strip, 4);
+			g->stripCount = 0;
+		}
+		break;
+	case 2:
+		if (g->stripCount == 3) {
+			if (g->stripOdd) {
+				struct Vertex t[3] = { g->strip[1], g->strip[0], g->strip[2] };
+				addPolygon(nds, t, 3);
+			} else {
+				addPolygon(nds, g->strip, 3);
+			}
+			g->stripOdd = !g->stripOdd;
+			g->strip[0] = g->strip[1];
+			g->strip[1] = g->strip[2];
+			g->stripCount = 2;
+		}
+		break;
+	case 3:
+		if (g->stripCount == 4) {
+			struct Vertex q[4] = { g->strip[0], g->strip[1], g->strip[3], g->strip[2] };
+			addPolygon(nds, q, 4);
+			g->strip[0] = g->strip[2];
+			g->strip[1] = g->strip[3];
+			g->stripCount = 2;
+		}
+		break;
+	}
+}
+
+static int32_t component(const struct Vertex* v, int c) {
+	return c == 0 ? v->x : c == 1 ? v->y : v->z;
+}
+
+static struct Vertex lerpVertex(const struct Vertex* a, const struct Vertex* b, int64_t num, int64_t den) {
+	struct Vertex o;
+#define L(f) o.f = (int32_t) (a->f + (den ? ((int64_t) (b->f - a->f) * num) / den : 0))
+	L(x);
+	L(y);
+	L(z);
+	L(w);
+	L(r);
+	L(g);
+	L(b);
+	L(s);
+	L(t);
+#undef L
+	o.sx = o.sy = 0;
+	o.depth = 0;
+	return o;
+}
+
+// Clips a polygon to one side of the view volume: component c against +w or -w.
+static int clipPlane(const struct Vertex* in, int n, struct Vertex* out, int c, int sign) {
+	int count = 0;
+	for (int i = 0; i < n && count < 10; ++i) {
+		const struct Vertex* a = &in[i];
+		const struct Vertex* b = &in[(i + 1) % n];
+		int64_t da = (int64_t) a->w - sign * (int64_t) component(a, c);
+		int64_t db = (int64_t) b->w - sign * (int64_t) component(b, c);
+		bool insideA = da >= 0, insideB = db >= 0;
+		if (insideA) {
+			out[count++] = *a;
+		}
+		if (insideA != insideB && count < 10) {
+			out[count++] = lerpVertex(a, b, da, da - db);
+		}
+	}
+	return count;
+}
+
+static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
+	struct Gpu3D* g = nds->gpu3d;
+	int const buf = g->geometry;
+	uint32_t const attr = g->polyAttr;
+	// Facing, from the clip coordinates (its sign holds for w > 0 without dividing).
+	int64_t ax = in[1].x - in[0].x, ay = in[1].y - in[0].y, aw = in[1].w - in[0].w;
+	int64_t bx = in[2].x - in[0].x, by = in[2].y - in[0].y, bw = in[2].w - in[0].w;
+	int64_t cx = ay * bw - aw * by, cy = aw * bx - ax * bw, cw = ax * by - ay * bx;
+	int64_t dot = cx * in[0].x + cy * in[0].y + cw * in[0].w;
+	bool front = dot <= 0;
+	// Line segments (a vertex twice) have no sides and always render.
+	if (dot != 0 && !(front ? (attr & 0x80) : (attr & 0x40))) {
+		return;
+	}
+	// Far-plane intersecting polygons are hidden unless asked for.
+	if (!(attr & 0x1000)) {
+		for (int i = 0; i < count; ++i) {
+			if (in[i].z > in[i].w) {
+				return;
+			}
+		}
+	}
+	struct Vertex a[10], b[10];
+	memcpy(a, in, (size_t) count * sizeof(struct Vertex));
+	int n = count;
+	for (int c = 0; c < 3 && n; ++c) {
+		n = clipPlane(a, n, b, c, 1);
+		n = clipPlane(b, n, a, c, -1);
+	}
+	if (n < 3) {
+		return;
+	}
+	if (g->polyCount[buf] >= MAX_POLYGONS || g->vertexCount[buf] + n > MAX_VERTICES) {
+		nds->disp3dcnt |= 0x2000;
+		return;
+	}
+	struct Polygon* p = &g->polys[buf][g->polyCount[buf]++];
+	g->vertexCount[buf] += n;
+	p->count = n;
+	p->attr = attr;
+	p->texParam = g->texParam;
+	p->palette = g->palette;
+	p->front = front;
+	p->wBuffer = g->wBuffer[buf];
+	unsigned const alpha = (attr >> 16) & 0x1F;
+	unsigned const format = (g->texParam >> 26) & 7;
+	p->translucent = (alpha > 0 && alpha < 31) || format == 1 || format == 6;
+	// The viewport ("Notes on VTX commands"); its Y counts up from the bottom.
+	int const x1 = g->viewport & 0xFF, y1 = (g->viewport >> 8) & 0xFF;
+	int const x2 = (g->viewport >> 16) & 0xFF, y2 = (g->viewport >> 24) & 0xFF;
+	int const width = x2 - x1 + 1, height = y2 - y1 + 1;
+	p->minY = 192;
+	p->maxY = -1;
+	for (int i = 0; i < n; ++i) {
+		struct Vertex* v = &a[i];
+		int64_t w = v->w ? v->w : 1;
+		v->sx = (int32_t) (((int64_t) (v->x + w) * width) / (2 * w) + x1);
+		v->sy = 191 - (int32_t) (((int64_t) (v->y + w) * height) / (2 * w) + y1);
+		int64_t depth;
+		if (p->wBuffer) {
+			depth = w;
+		} else {
+			// z/w from -1..1 to 0..FFFFFFh, the range CLEAR_DEPTH expands to.
+			depth = (((int64_t) v->z << 14) / w + 0x3FFF) << 9;
+		}
+		v->depth = (uint32_t) (depth < 0 ? 0 : depth > 0xFFFFFF ? 0xFFFFFF : depth);
+		if (v->sy < p->minY) {
+			p->minY = v->sy;
+		}
+		if (v->sy > p->maxY) {
+			p->maxY = v->sy;
+		}
+		p->v[i] = *v;
+	}
+}
+
+// The NORMAL command's lighting ("Internal Operation on Normal Command").
+static void lighting(struct Gpu3D* g) {
+	uint32_t const da = g->difAmb, se = g->speEmi;
+	int32_t const dif[3] = { (int32_t) (da & 0x1F), (int32_t) ((da >> 5) & 0x1F), (int32_t) ((da >> 10) & 0x1F) };
+	int32_t const amb[3] = { (int32_t) ((da >> 16) & 0x1F), (int32_t) ((da >> 21) & 0x1F), (int32_t) ((da >> 26) & 0x1F) };
+	int32_t const spe[3] = { (int32_t) (se & 0x1F), (int32_t) ((se >> 5) & 0x1F), (int32_t) ((se >> 10) & 0x1F) };
+	int32_t const emi[3] = { (int32_t) ((se >> 16) & 0x1F), (int32_t) ((se >> 21) & 0x1F), (int32_t) ((se >> 26) & 0x1F) };
+	// Colors with 12 fraction bits, after products with the 5-bit light colors scaled back by 31.
+	int64_t out[3] = { (int64_t) emi[0] << 12, (int64_t) emi[1] << 12, (int64_t) emi[2] << 12 };
+	for (int i = 0; i < 4; ++i) {
+		if (!(g->polyAttr & (1u << i))) {
+			continue;
+		}
+		int32_t const lc[3] = { g->lightColor[i] & 0x1F, (g->lightColor[i] >> 5) & 0x1F, (g->lightColor[i] >> 10) & 0x1F };
+		int64_t d = -((int64_t) g->lightVec[i][0] * g->normal[0] + (int64_t) g->lightVec[i][1] * g->normal[1] + (int64_t) g->lightVec[i][2] * g->normal[2]) >> 12;
+		int64_t diffuse = d < 0 ? 0 : d > 0x1000 ? 0x1000 : d;
+		int64_t h = -((int64_t) g->halfVec[i][0] * g->normal[0] + (int64_t) g->halfVec[i][1] * g->normal[1] + (int64_t) g->halfVec[i][2] * g->normal[2]) >> 12;
+		if (h < 0) {
+			h = 0;
+		}
+		int64_t shine = (h * h) >> 12;
+		if (shine > 0x1000) {
+			shine = 0x1000;
+		}
+		if (se & 0x8000) {
+			// The table: entries 0..127 for 0..1.0, 8-bit fractions.
+			shine = (int64_t) g->shininess[(shine >> 5) > 127 ? 127 : (shine >> 5)] << 4;
+		}
+		for (int c = 0; c < 3; ++c) {
+			out[c] += (spe[c] * lc[c] * shine) / 31;
+			out[c] += (dif[c] * lc[c] * diffuse) / 31;
+			out[c] += ((int64_t) amb[c] * lc[c] << 12) / 31;
+		}
+	}
+	int32_t* dst[3] = { &g->colorR, &g->colorG, &g->colorB };
+	for (int c = 0; c < 3; ++c) {
+		int64_t v = out[c] >> 12;
+		*dst[c] = expand((uint32_t) (v > 31 ? 31 : v));
+	}
+}
+
+static void matrixCommand(struct Gpu3D* g, uint8_t cmd, const uint32_t* p) {
+	int32_t m[16];
+	identity(m);
+	switch (cmd) {
+	case 0x16:
+	case 0x18:
+		for (int i = 0; i < 16; ++i) {
+			m[i] = (int32_t) p[i];
+		}
+		break;
+	case 0x17:
+	case 0x19:
+		for (int r = 0; r < 4; ++r) {
+			for (int c = 0; c < 3; ++c) {
+				m[r * 4 + c] = (int32_t) p[r * 3 + c];
+			}
+		}
+		break;
+	case 0x1A:
+		for (int r = 0; r < 3; ++r) {
+			for (int c = 0; c < 3; ++c) {
+				m[r * 4 + c] = (int32_t) p[r * 3 + c];
+			}
+		}
+		break;
+	case 0x1B:
+		m[0] = (int32_t) p[0];
+		m[5] = (int32_t) p[1];
+		m[10] = (int32_t) p[2];
+		break;
+	case 0x1C:
+		m[12] = (int32_t) p[0];
+		m[13] = (int32_t) p[1];
+		m[14] = (int32_t) p[2];
+		break;
+	}
+	bool const load = cmd == 0x16 || cmd == 0x17;
+	// Mode 2 sets position and vector matrices together, except MTX_SCALE ("MTX_MODE").
+	int32_t* targets[2] = { NULL, NULL };
+	switch (g->mtxMode) {
+	case 0:
+		targets[0] = g->projection;
+		break;
+	case 1:
+		targets[0] = g->position;
+		break;
+	case 2:
+		targets[0] = g->position;
+		if (cmd != 0x1B) {
+			targets[1] = g->vector;
+		}
+		break;
+	case 3:
+		targets[0] = g->texture;
+		break;
+	}
+	for (int i = 0; i < 2; ++i) {
+		if (!targets[i]) {
+			continue;
+		}
+		if (load) {
+			memcpy(targets[i], m, sizeof(m));
+		} else {
+			multiply(targets[i], m, targets[i]);
+		}
+	}
+	if (g->mtxMode < 3) {
+		updateClip(g);
+	}
+}
+
+// The stack commands: in mode 1 they act on both position and vector stacks, as in mode 2.
+static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
+	int const mode = g->mtxMode;
+	if (mode == 0 || mode == 3) {
+		int32_t* current = mode == 0 ? g->projection : g->texture;
+		int32_t* stack = mode == 0 ? g->projStack : g->texStack;
+		int* sp = mode == 0 ? &g->projSp : &g->texSp;
+		switch (cmd) {
+		case 0x11:
+			if (mode == 0 && *sp > 0) {
+				g->gxstat |= 0x8000;
+			}
+			memcpy(stack, current, 16 * sizeof(int32_t));
+			*sp = (*sp + 1) & 1;
+			break;
+		case 0x12:
+			*sp = (*sp - 1) & 1;
+			memcpy(current, stack, 16 * sizeof(int32_t));
+			break;
+		case 0x13:
+			memcpy(stack, current, 16 * sizeof(int32_t));
+			break;
+		case 0x14:
+			memcpy(current, stack, 16 * sizeof(int32_t));
+			break;
+		}
+		if (mode == 0) {
+			updateClip(g);
+		}
+		return;
+	}
+	switch (cmd) {
+	case 0x11:
+		if (g->posSp >= 31) {
+			g->gxstat |= 0x8000;
+		}
+		memcpy(g->posStack[g->posSp & 31], g->position, sizeof(g->position));
+		memcpy(g->vecStack[g->posSp & 31], g->vector, sizeof(g->vector));
+		g->posSp = (g->posSp + 1) & 63;
+		break;
+	case 0x12: {
+		int offset = (int32_t) (param << 26) >> 26;
+		g->posSp = (g->posSp - offset) & 63;
+		if (g->posSp >= 31) {
+			g->gxstat |= 0x8000;
+		}
+		memcpy(g->position, g->posStack[g->posSp & 31], sizeof(g->position));
+		memcpy(g->vector, g->vecStack[g->posSp & 31], sizeof(g->vector));
+		break;
+	}
+	case 0x13:
+	case 0x14: {
+		int at = (int) (param & 31);
+		if (at == 31) {
+			g->gxstat |= 0x8000;
+		}
+		if (cmd == 0x13) {
+			memcpy(g->posStack[at], g->position, sizeof(g->position));
+			memcpy(g->vecStack[at], g->vector, sizeof(g->vector));
+		} else {
+			memcpy(g->position, g->posStack[at], sizeof(g->position));
+			memcpy(g->vector, g->vecStack[at], sizeof(g->vector));
+		}
+		break;
+	}
+	}
+	updateClip(g);
+}
+
+static int32_t clipComponent(const int32_t* m, int i, int32_t x, int32_t y, int32_t z) {
+	return (int32_t) (((int64_t) x * m[i] + (int64_t) y * m[4 + i] + (int64_t) z * m[8 + i] + ((int64_t) m[12 + i] << 12)) >> 12);
+}
+
+static void boxTest(struct Gpu3D* g, const uint32_t* p) {
+	int32_t const x = sign16(p[0]), y = sign16(p[0] >> 16), z = sign16(p[1]);
+	int32_t const w = sign16(p[1] >> 16), h = sign16(p[2]), d = sign16(p[2] >> 16);
+	int32_t corners[8][3];
+	for (int i = 0; i < 8; ++i) {
+		corners[i][0] = x + ((i & 1) ? w : 0);
+		corners[i][1] = y + ((i & 2) ? h : 0);
+		corners[i][2] = z + ((i & 4) ? d : 0);
+	}
+	static const int faces[6][4] = { { 0, 1, 3, 2 }, { 4, 5, 7, 6 }, { 0, 1, 5, 4 }, { 2, 3, 7, 6 }, { 0, 2, 6, 4 }, { 1, 3, 7, 5 } };
+	bool inside = false;
+	for (int f = 0; f < 6 && !inside; ++f) {
+		struct Vertex a[10], b[10];
+		memset(a, 0, sizeof(a));
+		for (int k = 0; k < 4; ++k) {
+			const int32_t* c = corners[faces[f][k]];
+			a[k].x = clipComponent(g->clip, 0, c[0], c[1], c[2]);
+			a[k].y = clipComponent(g->clip, 1, c[0], c[1], c[2]);
+			a[k].z = clipComponent(g->clip, 2, c[0], c[1], c[2]);
+			a[k].w = clipComponent(g->clip, 3, c[0], c[1], c[2]);
+		}
+		int n = 4;
+		for (int c = 0; c < 3 && n; ++c) {
+			n = clipPlane(a, n, b, c, 1);
+			n = clipPlane(b, n, a, c, -1);
+		}
+		inside = n > 0;
+	}
+	g->gxstat = (g->gxstat & ~2u) | (inside ? 2u : 0);
+}
+
+// Runs one command with its parameters.
+static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
+	struct Gpu3D* g = nds->gpu3d;
+	switch (cmd) {
+	case 0x10:
+		g->mtxMode = p[0] & 3;
+		break;
+	case 0x11:
+	case 0x12:
+	case 0x13:
+	case 0x14:
+		stackCommand(g, cmd, p[0]);
+		break;
+	case 0x15:
+		switch (g->mtxMode) {
+		case 0:
+			identity(g->projection);
+			break;
+		case 1:
+			identity(g->position);
+			break;
+		case 2:
+			identity(g->position);
+			identity(g->vector);
+			break;
+		case 3:
+			identity(g->texture);
+			break;
+		}
+		if (g->mtxMode < 3) {
+			updateClip(g);
+		}
+		break;
+	case 0x16:
+	case 0x17:
+	case 0x18:
+	case 0x19:
+	case 0x1A:
+	case 0x1B:
+	case 0x1C:
+		matrixCommand(g, cmd, p);
+		break;
+	case 0x20:
+		setColor(g, p[0]);
+		break;
+	case 0x21: {
+		// 9 fraction bits, kept with 12.
+		int32_t const n[3] = { sign10(p[0]) << 3, sign10(p[0] >> 10) << 3, sign10(p[0] >> 20) << 3 };
+		if ((g->texParam >> 30) == 2) {
+			texCoordTransform(g, n[0], n[1], n[2]);
+		}
+		const int32_t* m = g->vector;
+		for (int i = 0; i < 3; ++i) {
+			g->normal[i] = (int32_t) (((int64_t) n[0] * m[i] + (int64_t) n[1] * m[4 + i] + (int64_t) n[2] * m[8 + i]) >> 12);
+		}
+		lighting(g);
+		break;
+	}
+	case 0x22:
+		g->rawS = sign16(p[0]);
+		g->rawT = sign16(p[0] >> 16);
+		if ((g->texParam >> 30) == 1) {
+			// ( S T 1/16 1/16 ) times the texture matrix.
+			const int32_t* m = g->texture;
+			int64_t s = ((int64_t) g->rawS * m[0] + (int64_t) g->rawT * m[4] + (int64_t) m[8] + (int64_t) m[12]) >> 12;
+			int64_t t = ((int64_t) g->rawS * m[1] + (int64_t) g->rawT * m[5] + (int64_t) m[9] + (int64_t) m[13]) >> 12;
+			g->texS = (int16_t) s;
+			g->texT = (int16_t) t;
+		} else {
+			g->texS = g->rawS;
+			g->texT = g->rawT;
+		}
+		break;
+	case 0x23:
+		vertex(nds, sign16(p[0]), sign16(p[0] >> 16), sign16(p[1]));
+		break;
+	case 0x24:
+		vertex(nds, sign10(p[0]) << 6, sign10(p[0] >> 10) << 6, sign10(p[0] >> 20) << 6);
+		break;
+	case 0x25:
+		vertex(nds, sign16(p[0]), sign16(p[0] >> 16), g->vz);
+		break;
+	case 0x26:
+		vertex(nds, sign16(p[0]), g->vy, sign16(p[0] >> 16));
+		break;
+	case 0x27:
+		vertex(nds, g->vx, sign16(p[0]), sign16(p[0] >> 16));
+		break;
+	case 0x28:
+		vertex(nds, (int16_t) (g->vx + (sign10(p[0]) << 3)), (int16_t) (g->vy + (sign10(p[0] >> 10) << 3)), (int16_t) (g->vz + (sign10(p[0] >> 20) << 3)));
+		break;
+	case 0x29:
+		g->polyAttrPending = p[0];
+		break;
+	case 0x2A:
+		g->texParam = p[0];
+		break;
+	case 0x2B:
+		g->palette = p[0] & 0x1FFF;
+		break;
+	case 0x30:
+		g->difAmb = p[0];
+		if (p[0] & 0x8000) {
+			setColor(g, p[0]);
+		}
+		break;
+	case 0x31:
+		g->speEmi = p[0];
+		break;
+	case 0x32: {
+		int const light = (int) (p[0] >> 30);
+		int32_t const l[3] = { sign10(p[0]) << 3, sign10(p[0] >> 10) << 3, sign10(p[0] >> 20) << 3 };
+		const int32_t* m = g->vector;
+		for (int i = 0; i < 3; ++i) {
+			g->lightVec[light][i] = (int32_t) (((int64_t) l[0] * m[i] + (int64_t) l[1] * m[4 + i] + (int64_t) l[2] * m[8 + i]) >> 12);
+		}
+		// HalfVector = (LightVector + LineOfSight) / 2, the line of sight being (0,0,-1.0).
+		g->halfVec[light][0] = g->lightVec[light][0] / 2;
+		g->halfVec[light][1] = g->lightVec[light][1] / 2;
+		g->halfVec[light][2] = (g->lightVec[light][2] - 0x1000) / 2;
+		break;
+	}
+	case 0x33:
+		g->lightColor[p[0] >> 30] = (uint16_t) (p[0] & 0x7FFF);
+		break;
+	case 0x34:
+		for (int i = 0; i < 32; ++i) {
+			for (int b = 0; b < 4; ++b) {
+				g->shininess[i * 4 + b] = (uint8_t) (p[i] >> (8 * b));
+			}
+		}
+		break;
+	case 0x40:
+		g->primitive = p[0] & 3;
+		g->stripCount = 0;
+		g->stripOdd = false;
+		g->polyAttr = g->polyAttrPending;
+		break;
+	case 0x50:
+		g->swapPending = true;
+		g->swapParam = p[0] & 3;
+		break;
+	case 0x60:
+		g->viewport = p[0];
+		break;
+	case 0x70:
+		boxTest(g, p);
+		break;
+	case 0x71:
+		g->vx = sign16(p[0]);
+		g->vy = sign16(p[0] >> 16);
+		g->vz = sign16(p[1]);
+		for (int i = 0; i < 4; ++i) {
+			g->posResult[i] = clipComponent(g->clip, i, g->vx, g->vy, g->vz);
+		}
+		break;
+	case 0x72: {
+		int32_t const v[3] = { sign10(p[0]) << 3, sign10(p[0] >> 10) << 3, sign10(p[0] >> 20) << 3 };
+		const int32_t* m = g->vector;
+		for (int i = 0; i < 3; ++i) {
+			int32_t r = (int32_t) (((int64_t) v[0] * m[i] + (int64_t) v[1] * m[4 + i] + (int64_t) v[2] * m[8 + i]) >> 12);
+			// A 4-bit sign and 12-bit fraction.
+			g->vecResult[i] = (int16_t) ((int16_t) (r << 4) >> 4);
+		}
+		break;
+	}
+	}
+}
+
+// Runs the FIFO until it is empty or a SWAP_BUFFERS waits for VBlank.
+static void runFifo(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	while (g->fifoCount && !g->swapPending) {
+		uint8_t cmd = g->fifoCmd[g->fifoHead];
+		uint32_t param = g->fifoParam[g->fifoHead];
+		g->fifoHead = (g->fifoHead + 1) % FIFO_SIZE;
+		g->fifoCount--;
+		int need = paramCount(cmd);
+		if (need == 0) {
+			execute(nds, cmd, g->params);
+			continue;
+		}
+		if (g->paramCount == 0) {
+			g->cmd = cmd;
+		}
+		g->params[g->paramCount++] = param;
+		if (g->paramCount >= need) {
+			execute(nds, g->cmd, g->params);
+			g->paramCount = 0;
+		}
+	}
+}
+
+// The FIFO proper: the first four entries sit in the PIPE ("FIFO / PIPE Number of Entries").
+static unsigned fifoLevel(const struct Gpu3D* g) {
+	return g->fifoCount > 4 ? (unsigned) g->fifoCount - 4 : 0;
+}
+
+// The GXFIFO IRQ holds while its condition does ("DS 3D Status", GXSTAT bits 30-31).
+void gpu3dCheckIrq(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	unsigned const mode = g->gxstat >> 30;
+	unsigned const level = fifoLevel(g);
+	if ((mode == 1 && level < 128) || (mode == 2 && level == 0)) {
+		ndsRequestIrq9(nds, IRQ_GXFIFO);
+	}
+}
+
+// Geometry FIFO DMA runs while the FIFO is less than half full.
+void gpu3dCheckDma(struct NDS* nds) {
+	for (int guard = 0; guard < 1000000 && fifoLevel(nds->gpu3d) < 128; ++guard) {
+		bool any = false;
+		for (int i = 0; i < 4; ++i) {
+			uint32_t c = nds->io9.dma[i].control;
+			if ((c & 0x80000000u) && ((c >> 27) & 7) == 7) {
+				any = true;
+			}
+		}
+		if (!any) {
+			break;
+		}
+		dmaTrigger(nds, true, 7);
+	}
+}
+
+static void push(struct NDS* nds, uint8_t cmd, uint32_t param) {
+	struct Gpu3D* g = nds->gpu3d;
+	if (!validCommand(cmd)) {
+		return;
+	}
+	if (g->fifoCount >= FIFO_SIZE) {
+		// A full FIFO stalls the CPU until a SWAP_BUFFERS lets it drain at VBlank; the entry is held
+		// back instead.
+		return;
+	}
+	int const at = (g->fifoHead + g->fifoCount) % FIFO_SIZE;
+	g->fifoCmd[at] = cmd;
+	g->fifoParam[at] = param;
+	g->fifoCount++;
+	runFifo(nds);
+}
+
+// Unpacks words written to GXFIFO: a packed command word, then each command's parameters in turn
+// ("GXFIFO / Packed Commands").
+static void fifoWrite(struct NDS* nds, uint32_t value) {
+	struct Gpu3D* g = nds->gpu3d;
+	if (g->paramsLeft > 0) {
+		push(nds, g->packed[g->packedIndex], value);
+		if (--g->paramsLeft > 0) {
+			return;
+		}
+		g->packedIndex++;
+	} else {
+		g->packedCount = 0;
+		g->packedIndex = 0;
+		for (int i = 0; i < 4; ++i) {
+			g->packed[g->packedCount++] = (uint8_t) (value >> (8 * i));
+		}
+		// Trailing zero bytes mean no command.
+		while (g->packedCount > 1 && g->packed[g->packedCount - 1] == 0) {
+			g->packedCount--;
+		}
+	}
+	// Commands without parameters go in until one needs some.
+	while (g->packedIndex < g->packedCount) {
+		uint8_t cmd = g->packed[g->packedIndex];
+		int n = validCommand(cmd) ? paramCount(cmd) : 0;
+		if (n) {
+			g->paramsLeft = n;
+			return;
+		}
+		push(nds, cmd, 0);
+		g->packedIndex++;
+	}
 }
 
 void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
-	(void) nds;
-	(void) address;
-	(void) value;
-	(void) size;
+	struct Gpu3D* g = nds->gpu3d;
+	uint32_t const a = address & 0xFFF;
+	if (a >= 0x400 && a < 0x440) {
+		fifoWrite(nds, value);
+		gpu3dCheckIrq(nds);
+		return;
+	}
+	if (a >= 0x440 && a < 0x600) {
+		push(nds, (uint8_t) ((a - 0x400) >> 2), value);
+		gpu3dCheckIrq(nds);
+		return;
+	}
+	if (a == 0x600 || a == 0x602) {
+		// Bits 30-31 are writable; writing bit 15 clears the error and the projection stack.
+		uint32_t word = size == 4 ? value : (a == 0x602 ? value << 16 : value);
+		uint32_t mask = size == 4 ? 0xFFFFFFFF : (a == 0x602 ? 0xFFFF0000 : 0xFFFF);
+		if (mask & 0xC0000000u) {
+			g->gxstat = (g->gxstat & 0x3FFFFFFF) | (word & 0xC0000000u);
+		}
+		if ((mask & 0x8000) && (word & 0x8000)) {
+			g->gxstat &= ~0x8000u;
+			g->projSp = 0;
+			g->texSp = 0;
+		}
+		gpu3dCheckIrq(nds);
+		return;
+	}
+	for (int i = 0; i < size; ++i) {
+		uint32_t const o = a + (uint32_t) i;
+		uint8_t const b = (uint8_t) (value >> (8 * i));
+		if (o >= 0x330 && o < 0x340) {
+			uint16_t* e = &g->edgeColor[(o - 0x330) / 2];
+			*e = (uint16_t) ((o & 1) ? (*e & 0xFF) | b << 8 : (*e & 0xFF00) | b);
+		} else if (o == 0x340) {
+			g->alphaRef = b & 0x1F;
+		} else if (o >= 0x350 && o < 0x354) {
+			int s = (int) (o - 0x350) * 8;
+			g->clearColor = (g->clearColor & ~(0xFFu << s)) | (uint32_t) b << s;
+		} else if (o == 0x354 || o == 0x355) {
+			int s = (int) (o - 0x354) * 8;
+			g->clearDepth = (uint16_t) ((g->clearDepth & ~(0xFF << s)) | b << s);
+		} else if (o == 0x356 || o == 0x357) {
+			int s = (int) (o - 0x356) * 8;
+			g->clearOffset = (uint16_t) ((g->clearOffset & ~(0xFF << s)) | b << s);
+		} else if (o >= 0x358 && o < 0x35C) {
+			int s = (int) (o - 0x358) * 8;
+			g->fogColor = (g->fogColor & ~(0xFFu << s)) | (uint32_t) b << s;
+		} else if (o == 0x35C || o == 0x35D) {
+			int s = (int) (o - 0x35C) * 8;
+			g->fogOffset = (uint16_t) ((g->fogOffset & ~(0xFF << s)) | b << s);
+		} else if (o >= 0x360 && o < 0x380) {
+			g->fogTable[o - 0x360] = b & 0x7F;
+		} else if (o >= 0x380 && o < 0x3C0) {
+			uint16_t* t = &g->toonTable[(o - 0x380) / 2];
+			*t = (uint16_t) ((o & 1) ? (*t & 0xFF) | b << 8 : (*t & 0xFF00) | b);
+		} else if (o == 0x610 || o == 0x611) {
+			int s = (int) (o - 0x610) * 8;
+			g->oneDotDepth = (uint16_t) ((g->oneDotDepth & ~(0xFF << s)) | b << s);
+		}
+	}
+}
+
+uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
+	struct Gpu3D* g = nds->gpu3d;
+	uint32_t const a = address & 0xFFE;
+	uint32_t v = 0;
+	if (a == 0x600 || a == 0x602) {
+		unsigned const level = fifoLevel(g);
+		v = (g->gxstat & 0xC0008003u) | (uint32_t) (g->posSp & 31) << 8 | (uint32_t) (g->projSp & 1) << 13 | (level > 256 ? 256u : level) << 16;
+		if (level < 128) {
+			v |= 1u << 25;
+		}
+		if (level == 0) {
+			v |= 1u << 26;
+		}
+		if (g->fifoCount || g->swapPending) {
+			v |= 1u << 27;
+		}
+	} else if (a == 0x604 || a == 0x606) {
+		int const buf = g->geometry;
+		v = (uint32_t) g->polyCount[buf] | (uint32_t) g->vertexCount[buf] << 16;
+	} else if (a >= 0x620 && a < 0x630) {
+		v = (uint32_t) g->posResult[(a - 0x620) / 4];
+	} else if (a >= 0x630 && a < 0x636) {
+		return (uint16_t) g->vecResult[(a - 0x630) / 2];
+	} else if (a >= 0x640 && a < 0x680) {
+		v = (uint32_t) g->clip[(a - 0x640) / 4];
+	} else if (a >= 0x680 && a < 0x6A4) {
+		int const i = (int) (a - 0x680) / 4;
+		v = (uint32_t) g->vector[(i / 3) * 4 + i % 3];
+	} else if (a == 0x320) {
+		return 46;
+	}
+	if (size == 4) {
+		return v;
+	}
+	return (a & 2) ? v >> 16 : v & 0xFFFF;
 }
 
 void gpu3dVBlank(struct NDS* nds) {
-	(void) nds;
-}
-
-void gpu3dRender(struct NDS* nds) {
-	(void) nds;
+	struct Gpu3D* g = nds->gpu3d;
+	if (!g->swapPending) {
+		return;
+	}
+	g->geometry ^= 1;
+	g->polyCount[g->geometry] = 0;
+	g->vertexCount[g->geometry] = 0;
+	// SWAP_BUFFERS' bits apply to the polygons sent after it.
+	g->manualSort[g->geometry] = g->swapParam & 1;
+	g->wBuffer[g->geometry] = g->swapParam & 2;
+	g->swapPending = false;
+	runFifo(nds);
+	gpu3dCheckIrq(nds);
+	gpu3dCheckDma(nds);
 }
 
 void gpu3dEvent(struct NDS* nds) {
 	(void) nds;
 }
 
-void gpu3dCheckDma(struct NDS* nds) {
-	dmaTrigger(nds, true, 7);
+// The rendering engine.
+
+static uint32_t pack(int r, int gr, int b, int a) {
+	return (uint32_t) r | (uint32_t) gr << 6 | (uint32_t) b << 12 | (uint32_t) a << 24;
+}
+
+static const uint8_t* texByte(struct NDS* nds, uint32_t address) {
+	return vramAt(nds, nds->vramTexture, address & 0x7FFFF);
+}
+
+static uint16_t texWord16(struct NDS* nds, uint32_t address) {
+	const uint8_t* p = texByte(nds, address);
+	return p ? (uint16_t) (p[0] | p[1] << 8) : 0;
+}
+
+static uint16_t palColor(struct NDS* nds, uint32_t address) {
+	const uint8_t* p = vramAt(nds, nds->vramTexPalette, address & 0x1FFFF);
+	return p ? (uint16_t) (p[0] | p[1] << 8) : 0;
+}
+
+// A texel as 6-bit RGB and 5-bit alpha ("DS 3D Texture Formats").
+static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, int t, int* r, int* gr, int* b, int* a) {
+	int const format = (param >> 26) & 7;
+	int const width = 8 << ((param >> 20) & 7);
+	int const height = 8 << ((param >> 23) & 7);
+	// Repeat (with flip) or clamp, in each direction.
+	if (param & (1u << 16)) {
+		if ((param & (1u << 18)) && (s & width)) {
+			s = width - 1 - (s & (width - 1));
+		} else {
+			s &= width - 1;
+		}
+	} else {
+		s = s < 0 ? 0 : s >= width ? width - 1 : s;
+	}
+	if (param & (1u << 17)) {
+		if ((param & (1u << 19)) && (t & height)) {
+			t = height - 1 - (t & (height - 1));
+		} else {
+			t &= height - 1;
+		}
+	} else {
+		t = t < 0 ? 0 : t >= height ? height - 1 : t;
+	}
+	uint32_t const base = (param & 0xFFFF) * 8;
+	bool const zeroTransparent = param & (1u << 29);
+	uint32_t const pal = paletteBase * 16;
+	uint32_t const index = (uint32_t) (t * width + s);
+	uint16_t c = 0;
+	int alpha = 31;
+	switch (format) {
+	case 1: {
+		const uint8_t* p = texByte(nds, base + index);
+		uint8_t v = p ? *p : 0;
+		c = palColor(nds, pal + (v & 0x1Fu) * 2);
+		int a3 = v >> 5;
+		alpha = a3 * 4 + a3 / 2;
+		break;
+	}
+	case 2: {
+		const uint8_t* p = texByte(nds, base + index / 4);
+		int v = p ? (*p >> ((index & 3) * 2)) & 3 : 0;
+		if (!v && zeroTransparent) {
+			alpha = 0;
+		}
+		// The 4-color format's palette base is in 8-byte steps.
+		c = palColor(nds, paletteBase * 8 + (uint32_t) v * 2);
+		break;
+	}
+	case 3: {
+		const uint8_t* p = texByte(nds, base + index / 2);
+		int v = p ? (*p >> ((index & 1) * 4)) & 15 : 0;
+		if (!v && zeroTransparent) {
+			alpha = 0;
+		}
+		c = palColor(nds, pal + (uint32_t) v * 2);
+		break;
+	}
+	case 4: {
+		const uint8_t* p = texByte(nds, base + index);
+		int v = p ? *p : 0;
+		if (!v && zeroTransparent) {
+			alpha = 0;
+		}
+		c = palColor(nds, pal + (uint32_t) v * 2);
+		break;
+	}
+	case 5: {
+		// 4x4 blocks in slot 0 or 2; their palette data in slot 1, at half the offset (plus 64K for
+		// slot 2).
+		uint32_t const block = (uint32_t) ((t / 4) * (width / 4) + s / 4);
+		uint32_t const blockAddress = base + block * 4;
+		const uint8_t* p = texByte(nds, blockAddress + (uint32_t) (t & 3));
+		int const v = p ? (*p >> ((s & 3) * 2)) & 3 : 0;
+		uint32_t const slot1 = 0x20000 + ((blockAddress & 0x1FFFF) >> 1) + (blockAddress >= 0x40000 ? 0x10000 : 0);
+		uint16_t const info = texWord16(nds, slot1);
+		uint32_t const palAddress = pal + (info & 0x3FFFu) * 4;
+		int const mode = info >> 14;
+		uint16_t const c0 = palColor(nds, palAddress), c1 = palColor(nds, palAddress + 2);
+		if (v == 0) {
+			c = c0;
+		} else if (v == 1) {
+			c = c1;
+		} else if (v == 2 && (mode == 0 || mode == 2)) {
+			c = palColor(nds, palAddress + 4);
+		} else if (v == 3 && mode == 2) {
+			c = palColor(nds, palAddress + 6);
+		} else if (v == 3 && mode < 2) {
+			alpha = 0;
+		} else {
+			uint16_t m = 0;
+			for (int sh = 0; sh < 15; sh += 5) {
+				int x0 = (c0 >> sh) & 31, x1 = (c1 >> sh) & 31;
+				int x;
+				if (mode == 1) {
+					x = (x0 + x1) / 2;
+				} else if (v == 2) {
+					x = (x0 * 5 + x1 * 3) / 8;
+				} else {
+					x = (x0 * 3 + x1 * 5) / 8;
+				}
+				m |= (uint16_t) (x << sh);
+			}
+			c = m;
+		}
+		break;
+	}
+	case 6: {
+		const uint8_t* p = texByte(nds, base + index);
+		uint8_t v = p ? *p : 0;
+		c = palColor(nds, pal + (v & 7u) * 2);
+		alpha = v >> 3;
+		break;
+	}
+	case 7:
+		c = texWord16(nds, base + index * 2);
+		alpha = (c & 0x8000) ? 31 : 0;
+		break;
+	}
+	*r = expand(c & 0x1F);
+	*gr = expand((c >> 5) & 0x1F);
+	*b = expand((c >> 10) & 0x1F);
+	*a = alpha;
+}
+
+// A point on an edge for one line: position, and what is interpolated, divided by w for
+// perspective (depth is linear in screen space).
+struct Span {
+	int32_t x;
+	double iw, r, g, b, s, t, depth;
+};
+
+static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct Span* out) {
+	double const dy = (double) (b->sy - a->sy);
+	double const f = dy != 0 ? (double) (y - a->sy) / dy : 0.0;
+	double const iwa = 1.0 / (a->w ? (double) a->w : 1.0), iwb = 1.0 / (b->w ? (double) b->w : 1.0);
+	out->x = (int32_t) (a->sx + (b->sx - a->sx) * f + 0.5);
+	out->iw = iwa + (iwb - iwa) * f;
+	out->r = a->r * iwa + (b->r * iwb - a->r * iwa) * f;
+	out->g = a->g * iwa + (b->g * iwb - a->g * iwa) * f;
+	out->b = a->b * iwa + (b->b * iwb - a->b * iwa) * f;
+	out->s = a->s * iwa + (b->s * iwb - a->s * iwa) * f;
+	out->t = a->t * iwa + (b->t * iwb - a->t * iwa) * f;
+	out->depth = a->depth + ((double) b->depth - a->depth) * f;
+}
+
+static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
+	struct Gpu3D* g = nds->gpu3d;
+	uint16_t const d3 = nds->disp3dcnt;
+	uint32_t const attr = p->attr;
+	int const mode = (attr >> 4) & 3;
+	int const polyAlpha = (int) ((attr >> 16) & 0x1F);
+	int const id = (int) ((attr >> 24) & 0x3F);
+	bool const wire = polyAlpha == 0;
+	bool const textured = (d3 & 1) && ((p->texParam >> 26) & 7) != 0;
+	bool const depthEqual = attr & (1u << 14);
+	bool const updateDepth = attr & (1u << 11);
+	bool const fog = attr & (1u << 15);
+	int const n = p->count;
+	int const top = p->minY < 0 ? 0 : p->minY;
+	int const bottom = p->maxY > 191 ? 191 : p->maxY;
+	for (int y = top; y <= bottom; ++y) {
+		// The polygon's extent on this line, from where its edges cross it.
+		struct Span spans[20];
+		int found = 0;
+		for (int i = 0; i < n; ++i) {
+			const struct Vertex* a = &p->v[i];
+			const struct Vertex* b = &p->v[(i + 1) % n];
+			int y0 = a->sy < b->sy ? a->sy : b->sy;
+			int y1 = a->sy < b->sy ? b->sy : a->sy;
+			if (y < y0 || y > y1) {
+				continue;
+			}
+			if (y0 == y1) {
+				edgeAt(a, a, y, &spans[found++]);
+				edgeAt(b, b, y, &spans[found++]);
+			} else {
+				edgeAt(a, b, y, &spans[found++]);
+			}
+		}
+		if (found == 0) {
+			continue;
+		}
+		struct Span left = spans[0], right = spans[0];
+		for (int i = 1; i < found; ++i) {
+			if (spans[i].x < left.x) {
+				left = spans[i];
+			}
+			if (spans[i].x > right.x) {
+				right = spans[i];
+			}
+		}
+		int const x0 = left.x < 0 ? 0 : left.x;
+		int const x1 = right.x > 255 ? 255 : right.x;
+		double const width = (double) (right.x - left.x);
+		for (int x = x0; x <= x1; ++x) {
+			bool const edge = x == left.x || x == right.x || y == p->minY || y == p->maxY;
+			if (wire && !edge) {
+				continue;
+			}
+			double const f = width > 0 ? (x - left.x) / width : 0.0;
+			double iw = left.iw + (right.iw - left.iw) * f;
+			if (iw == 0) {
+				iw = 1e-9;
+			}
+			uint32_t const depth = (uint32_t) (left.depth + (right.depth - left.depth) * f);
+			uint32_t const old = g->depthBuf[y][x];
+			// "Equal" allows +/-200h.
+			bool const pass = depthEqual ? (depth + 0x200 >= old && depth <= old + 0x200) : depth < old;
+			if (mode == 3) {
+				// Shadow polygons: ID 0 marks the stencil where it passes the depth test; the others
+				// draw where it isn't marked, over pixels of another ID, clearing it as they go.
+				if (id == 0) {
+					if (pass) {
+						g->stencil[y][x] = 1;
+					}
+					continue;
+				}
+				if (g->stencil[y][x]) {
+					g->stencil[y][x] = 0;
+					continue;
+				}
+				if (!pass || g->attrId[y][x] == id) {
+					continue;
+				}
+			} else if (!pass) {
+				continue;
+			}
+			int const vr = (int) ((left.r + (right.r - left.r) * f) / iw);
+			int const vg = (int) ((left.g + (right.g - left.g) * f) / iw);
+			int const vb = (int) ((left.b + (right.b - left.b) * f) / iw);
+			int const va = wire ? 31 : polyAlpha;
+			int r = vr, gr = vg, b = vb, a = va;
+			// Toon and highlight shading take their color from the table at the red component.
+			int sr = vr, sg = vg, sb = vb;
+			if (mode == 2) {
+				uint16_t c = g->toonTable[(vr >> 1) & 31];
+				sr = expand(c & 0x1F);
+				sg = expand((c >> 5) & 0x1F);
+				sb = expand((c >> 10) & 0x1F);
+			}
+			int tr = 63, tg = 63, tb = 63, ta = 31;
+			if (textured) {
+				int ts = (int) ((left.s + (right.s - left.s) * f) / iw) >> 4;
+				int tt = (int) ((left.t + (right.t - left.t) * f) / iw) >> 4;
+				texel(nds, p->texParam, p->palette, ts, tt, &tr, &tg, &tb, &ta);
+			}
+			// Texture blending ("DS 3D Texture Blending"); alpha is 5-bit, so its product is over 32.
+			switch (mode) {
+			case 1:
+				if (textured) {
+					if (ta == 0) {
+						r = vr, gr = vg, b = vb;
+					} else if (ta == 31) {
+						r = tr, gr = tg, b = tb;
+					} else {
+						r = (tr * ta + vr * (63 - ta)) / 64;
+						gr = (tg * ta + vg * (63 - ta)) / 64;
+						b = (tb * ta + vb * (63 - ta)) / 64;
+					}
+				}
+				a = va;
+				break;
+			case 2:
+				r = ((tr + 1) * (sr + 1) - 1) / 64;
+				gr = ((tg + 1) * (sg + 1) - 1) / 64;
+				b = ((tb + 1) * (sb + 1) - 1) / 64;
+				if (d3 & 2) {
+					r = r + sr > 63 ? 63 : r + sr;
+					gr = gr + sg > 63 ? 63 : gr + sg;
+					b = b + sb > 63 ? 63 : b + sb;
+				}
+				a = ((ta + 1) * (va + 1) - 1) / 32;
+				break;
+			default:
+				if (textured) {
+					r = ((tr + 1) * (vr + 1) - 1) / 64;
+					gr = ((tg + 1) * (vg + 1) - 1) / 64;
+					b = ((tb + 1) * (vb + 1) - 1) / 64;
+					a = ((ta + 1) * (va + 1) - 1) / 32;
+				}
+				break;
+			}
+			// Alpha test; fully transparent pixels draw nothing.
+			if (a == 0 || ((d3 & 4) && a <= g->alphaRef)) {
+				continue;
+			}
+			if (a < 31) {
+				// Not twice over a translucent pixel of the same polygon ID.
+				if ((g->flags[y][x] & F_TRANS) && g->transId[y][x] == id) {
+					continue;
+				}
+				uint32_t const oldPixel = g->frame[y][x];
+				int const oa = (int) ((oldPixel >> 24) & 0x1F);
+				if ((d3 & 8) && oa != 0) {
+					int orr = (int) (oldPixel & 63), og = (int) ((oldPixel >> 6) & 63), ob = (int) ((oldPixel >> 12) & 63);
+					r = (r * (a + 1) + orr * (31 - a)) / 32;
+					gr = (gr * (a + 1) + og * (31 - a)) / 32;
+					b = (b * (a + 1) + ob * (31 - a)) / 32;
+					a = a > oa ? a : oa;
+				}
+				g->frame[y][x] = pack(r, gr, b, a);
+				// The fog flag ANDs with a translucent polygon's.
+				g->flags[y][x] = (uint8_t) ((g->flags[y][x] & (fog ? 0xFF : ~F_FOG)) | F_TRANS);
+				g->transId[y][x] = (uint8_t) id;
+				if (updateDepth) {
+					g->depthBuf[y][x] = depth;
+				}
+			} else {
+				g->frame[y][x] = pack(r, gr, b, 31);
+				g->depthBuf[y][x] = depth;
+				g->attrId[y][x] = (uint8_t) id;
+				g->flags[y][x] = (uint8_t) ((fog ? F_FOG : 0) | (edge ? F_EDGE : 0));
+			}
+		}
+	}
+}
+
+// Auto-sorted translucent polygons draw from the top of the screen down.
+static int compareTranslucent(const void* a, const void* b) {
+	const struct Polygon* pa = *(const struct Polygon* const*) a;
+	const struct Polygon* pb = *(const struct Polygon* const*) b;
+	if (pa->maxY != pb->maxY) {
+		return pa->maxY - pb->maxY;
+	}
+	if (pa->minY != pb->minY) {
+		return pa->minY - pb->minY;
+	}
+	return pa < pb ? -1 : pa > pb;
+}
+
+void gpu3dRender(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	int const buf = g->geometry ^ 1;
+	uint16_t const d3 = nds->disp3dcnt;
+	if (!(nds->powcnt1 & 4)) {
+		memset(g->frame, 0, sizeof(g->frame));
+		return;
+	}
+	// The rear plane: CLEAR_COLOR and CLEAR_DEPTH, or bitmaps in texture slots 2 and 3.
+	uint32_t const cc = g->clearColor;
+	int const clearAlpha = (int) ((cc >> 16) & 0x1F);
+	int const clearId = (int) ((cc >> 24) & 0x3F);
+	uint32_t const cd = g->clearDepth & 0x7FFF;
+	uint32_t const clearDepth = cd * 0x200 + ((cd + 1) / 0x8000) * 0x1FF;
+	for (int y = 0; y < 192; ++y) {
+		for (int x = 0; x < 256; ++x) {
+			if (d3 & 0x4000) {
+				int bx = (x + (g->clearOffset & 0xFF)) & 255;
+				int by = (y + ((g->clearOffset >> 8) & 0xFF)) & 255;
+				uint32_t off = (uint32_t) (by * 256 + bx) * 2;
+				uint16_t c = texWord16(nds, 0x40000 + off);
+				uint16_t dd = texWord16(nds, 0x60000 + off);
+				uint32_t d = dd & 0x7FFFu;
+				g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
+				g->depthBuf[y][x] = d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
+				g->flags[y][x] = (dd & 0x8000) ? F_FOG : 0;
+			} else {
+				g->frame[y][x] = pack(expand(cc & 0x1F), expand((cc >> 5) & 0x1F), expand((cc >> 10) & 0x1F), clearAlpha);
+				g->depthBuf[y][x] = clearDepth;
+				g->flags[y][x] = (cc & 0x8000) ? F_FOG : 0;
+			}
+			g->attrId[y][x] = (uint8_t) clearId;
+			g->transId[y][x] = 0xFF;
+			g->stencil[y][x] = 0;
+		}
+	}
+	int const count = g->polyCount[buf];
+	struct Polygon* polys = g->polys[buf];
+	// Opaque polygons in order, then the translucent ones.
+	static const struct Polygon* translucent[MAX_POLYGONS];
+	int nt = 0;
+	for (int i = 0; i < count; ++i) {
+		if (polys[i].translucent || ((polys[i].attr >> 4) & 3) == 3) {
+			translucent[nt++] = &polys[i];
+		} else {
+			renderPolygon(nds, &polys[i]);
+		}
+	}
+	if (!g->manualSort[buf]) {
+		qsort(translucent, (size_t) nt, sizeof(translucent[0]), compareTranslucent);
+	}
+	for (int i = 0; i < nt; ++i) {
+		renderPolygon(nds, translucent[i]);
+	}
+	// Edge marking: opaque polygon edges next to a pixel of another ID further away; at the screen
+	// edges, against the rear plane's ID.
+	if (d3 & 0x20) {
+		static const int dx[4] = { -1, 1, 0, 0 }, dy[4] = { 0, 0, -1, 1 };
+		for (int y = 0; y < 192; ++y) {
+			for (int x = 0; x < 256; ++x) {
+				if (!(g->flags[y][x] & F_EDGE)) {
+					continue;
+				}
+				int const id = g->attrId[y][x];
+				uint32_t const dep = g->depthBuf[y][x];
+				bool mark = false;
+				for (int k = 0; k < 4 && !mark; ++k) {
+					int nx = x + dx[k], ny = y + dy[k];
+					int nid = clearId;
+					uint32_t ndep = clearDepth;
+					if (nx >= 0 && nx < 256 && ny >= 0 && ny < 192) {
+						nid = g->attrId[ny][nx];
+						ndep = g->depthBuf[ny][nx];
+					}
+					mark = nid != id && dep < ndep;
+				}
+				if (mark) {
+					uint16_t c = g->edgeColor[id >> 3];
+					int a = (int) ((g->frame[y][x] >> 24) & 0x1F);
+					g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), a);
+				}
+			}
+		}
+	}
+	// Fog by depth through the density table, interpolated between its boundaries.
+	if (d3 & 0x80) {
+		int const shift = (d3 >> 8) & 15;
+		uint32_t const step = 0x400u >> shift;
+		uint32_t const fc = g->fogColor;
+		int const fr = expand(fc & 0x1F), fg = expand((fc >> 5) & 0x1F), fb = expand((fc >> 10) & 0x1F);
+		int const fa = (int) ((fc >> 16) & 0x1F);
+		for (int y = 0; y < 192; ++y) {
+			for (int x = 0; x < 256; ++x) {
+				if (!(g->flags[y][x] & F_FOG)) {
+					continue;
+				}
+				uint32_t const z = g->depthBuf[y][x] >> 9;
+				int density;
+				if (!step) {
+					density = z <= g->fogOffset ? g->fogTable[0] : g->fogTable[31];
+				} else if (z <= (uint32_t) g->fogOffset + step) {
+					density = g->fogTable[0];
+				} else {
+					uint32_t pos = (z - g->fogOffset) / step - 1;
+					uint32_t frac = (z - g->fogOffset) % step;
+					density = pos >= 31 ? g->fogTable[31] : (int) ((g->fogTable[pos] * (step - frac) + g->fogTable[pos + 1] * frac) / step);
+				}
+				if (density >= 127) {
+					density = 128;
+				}
+				uint32_t const px = g->frame[y][x];
+				int r = (int) (px & 63), gg = (int) ((px >> 6) & 63), b = (int) ((px >> 12) & 63), a = (int) ((px >> 24) & 0x1F);
+				if (!(d3 & 0x40)) {
+					r = (fr * density + r * (128 - density)) / 128;
+					gg = (fg * density + gg * (128 - density)) / 128;
+					b = (fb * density + b * (128 - density)) / 128;
+				}
+				a = (fa * density + a * (128 - density)) / 128;
+				g->frame[y][x] = pack(r, gg, b, a);
+			}
+		}
+	}
 }
 
 const uint32_t* gpu3dLine(struct NDS* nds, int line) {
-	(void) line;
-	return nds->gpu3d->line;
+	return nds->gpu3d->frame[line < 0 ? 0 : line > 191 ? 191 : line];
 }

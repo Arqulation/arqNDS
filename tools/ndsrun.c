@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "cart.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -192,7 +194,7 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (status) {
-		printf("arm9 pc %08x cpsr %08x halted %d | arm7 pc %08x cpsr %08x halted %d | frame %u\n", nds->arm9.r[15], nds->arm9.cpsr, nds->arm9.halted, nds->arm7.r[15], nds->arm7.cpsr, nds->arm7.halted, nds->frame);
+		printf("arm9 pc %08x cpsr %08x halted %d | arm7 pc %08x cpsr %08x halted %d | frame %u | undef9 %u undef7 %u abort9 %u | save %d\n", nds->arm9.r[15], nds->arm9.cpsr, nds->arm9.halted, nds->arm7.r[15], nds->arm7.cpsr, nds->arm7.halted, nds->frame, nds->undefined9, nds->undefined7, nds->aborts9, nds->cart ? (int) nds->cart->saveType : -1);
 	}
 	if (dumpPath) {
 		FILE* f = fopen(dumpPath, "wb");

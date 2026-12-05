@@ -234,10 +234,11 @@ static void dmaRun(struct NDS* nds, bool arm9, int channel) {
 		cpu->time = nds->now;
 	}
 	cpu->time += cost + 4;
+	// A geometry FIFO DMA goes on 112 words at a time while the FIFO is less than half full
+	// (gpu3dCheckDma).
 	if (arm9 && mode == 7) {
 		d->nowCount -= units;
 		if (d->nowCount) {
-			gpu3dCheckDma(nds);
 			return;
 		}
 	}
@@ -251,9 +252,6 @@ static void dmaRun(struct NDS* nds, bool arm9, int channel) {
 	}
 	if (c & (1u << 30)) {
 		requestIrq(nds, arm9, (uint32_t) IRQ_DMA0 << channel);
-	}
-	if (arm9 && mode == 7 && (d->control & 0x80000000u)) {
-		gpu3dCheckDma(nds);
 	}
 }
 

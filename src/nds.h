@@ -301,6 +301,9 @@ struct NDS {
 	struct Gpu3D* gpu3d;
 	struct Spu* spu;
 
+	// For testing: how often each CPU reached its undefined instruction and abort vectors.
+	uint32_t undefined9, undefined7, aborts9;
+
 	// Output: a frame's audio, stereo 16-bit at 32768 Hz.
 	int16_t* audio;
 	int audioCount;

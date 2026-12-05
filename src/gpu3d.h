@@ -20,6 +20,8 @@ void gpu3dVBlank(struct NDS*);
 void gpu3dRender(struct NDS*);
 void gpu3dEvent(struct NDS*);
 void gpu3dCheckDma(struct NDS*);
+// The GXFIFO IRQ holds while its condition does.
+void gpu3dCheckIrq(struct NDS*);
 // The rendered 3D line for engine A's BG0: 256 pixels, alpha in bits 24-28 (0 = transparent), RGB
 // in 6 bits each.
 const uint32_t* gpu3dLine(struct NDS*, int line);
