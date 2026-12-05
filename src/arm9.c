@@ -635,7 +635,7 @@ static uint32_t codeAt(struct NDS* nds, uint32_t address, int size) {
 #define ARM_BLOCK_ADDRESS(nds, address) ((address) & ~3u)
 #define ARM_IRQ_LINE(nds) ndsIrqLine9(nds)
 #define ARM_IRQ_TAKEN(nds, pc) ((void) 0)
-#define ARM_STEP_HOOK(nds) ndsTrace(nds, &(nds)->arm9, 9)
+#define ARM_STEP_HOOK(nds) ndsStepHook(nds, &(nds)->arm9, 9)
 #define ARM_DECODED(nds, address) (&(nds)->decoded9[((address) >> 1) & (DECODE_SLOTS - 1)])
 #define ARM_STEP_TRAP(nds, pc) ((void) 0)
 #define ARM_VECTOR_BASE(nds) (((nds)->cp15.control & (1u << 13)) ? 0xFFFF0000u : 0)

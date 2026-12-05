@@ -375,6 +375,28 @@ bool ndsIrqLine7(const struct NDS*);
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the
 // time, from frame NDS_TRACE_FRAME on, for NDS_TRACE_COUNT instructions.
 void ndsTrace(struct NDS*, const struct ArmCpu*, int which);
+extern bool ndsTracing;
+
+// Before each instruction: counts entries to the undefined-instruction and abort vectors (for
+// --status), and traces when asked.
+static inline void ndsStepHook(struct NDS* nds, const struct ArmCpu* cpu, int which) {
+	uint32_t const at = cpu->r[15] - ((cpu->cpsr & 0x20) ? 2 : 4);
+	uint32_t const vectors = which == 9 && (nds->cp15.control & (1u << 13)) ? 0xFFFF0000u : 0;
+	if (at - vectors <= 0x10) {
+		if (at == vectors + 4) {
+			if (which == 9) {
+				nds->undefined9++;
+			} else {
+				nds->undefined7++;
+			}
+		} else if (which == 9 && (at == vectors + 0xC || at == vectors + 0x10)) {
+			nds->aborts9++;
+		}
+	}
+	if (ndsTracing) {
+		ndsTrace(nds, cpu, which);
+	}
+}
 
 void arm9Reset(struct NDS*, uint32_t entry);
 void arm7Reset(struct NDS*, uint32_t entry);
