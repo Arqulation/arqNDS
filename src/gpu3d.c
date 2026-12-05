@@ -1212,6 +1212,10 @@ struct Span {
 	double iw, r, g, b, s, t, depth;
 };
 
+// Two doubles at a time (SSE2 on x86-64, NEON on AArch64): each lane rounds as the same scalar
+// operation would.
+typedef double f64x2 __attribute__((vector_size(16)));
+
 static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct Span* out) {
 	double const dy = (double) (b->sy - a->sy);
 	double const f = dy != 0 ? (double) (y - a->sy) / dy : 0.0;
@@ -1347,6 +1351,8 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
 		double const width = (double) (right.x - left.x);
+		f64x2 const leftRG = { left.r, left.g }, stepRG = { right.r - left.r, right.g - left.g };
+		f64x2 const leftBS = { left.b, left.s }, stepBS = { right.b - left.b, right.s - left.s };
 		for (int x = x0; x <= x1; ++x) {
 			bool const edge = x <= left.x || x >= right.x || y == p->minY || y == p->maxY;
 			if (wire && !edge) {
@@ -1381,9 +1387,11 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 			} else if (!pass) {
 				continue;
 			}
-			int const vr = (int) ((left.r + (right.r - left.r) * f) / iw);
-			int const vg = (int) ((left.g + (right.g - left.g) * f) / iw);
-			int const vb = (int) ((left.b + (right.b - left.b) * f) / iw);
+			f64x2 const rg = (leftRG + stepRG * f) / iw;
+			f64x2 const bs = (leftBS + stepBS * f) / iw;
+			int const vr = (int) rg[0];
+			int const vg = (int) rg[1];
+			int const vb = (int) bs[0];
 			int const va = wire ? 31 : polyAlpha;
 			int r = vr, gr = vg, b = vb, a = va;
 			// Toon and highlight shading take their color from the table at the red component.
@@ -1396,7 +1404,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p) {
 			}
 			int tr = 63, tg = 63, tb = 63, ta = 31;
 			if (textured) {
-				int ts = (int) ((left.s + (right.s - left.s) * f) / iw) >> 4;
+				int ts = (int) bs[1] >> 4;
 				int tt = (int) ((left.t + (right.t - left.t) * f) / iw) >> 4;
 				texel(nds, p->texParam, p->palette, ts, tt, &tr, &tg, &tb, &ta);
 				if (debug3d.pixel && debugPolygon >= 0) {
