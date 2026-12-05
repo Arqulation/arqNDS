@@ -35,6 +35,17 @@ static void placeSlots(struct NDS* nds, uint16_t* table, int count, int bank, in
 	}
 }
 
+static uint32_t bankOffset(const struct NDS* nds, int bank, uint32_t offset);
+
+// Within a 16K page a bank is contiguous, so a page's pointer and the offset in the page find what
+// vramAt finds.
+static void pagePointers(const struct NDS* nds, const uint16_t* pages, int count, const uint8_t** out) {
+	for (int i = 0; i < count; ++i) {
+		uint16_t const mask = pages[i];
+		out[i] = mask ? &nds->vram[bankOffset(nds, __builtin_ctz(mask), (uint32_t) i << 14)] : NULL;
+	}
+}
+
 void vramRemap(struct NDS* nds) {
 	gpu3dSync(nds);
 	video2dSync(nds);
@@ -178,6 +189,12 @@ void vramRemap(struct NDS* nds) {
 			break;
 		}
 	}
+	pagePointers(nds, nds->vramBgA, 32, nds->vramPageBgA);
+	pagePointers(nds, nds->vramBgB, 8, nds->vramPageBgB);
+	pagePointers(nds, nds->vramObjA, 16, nds->vramPageObjA);
+	pagePointers(nds, nds->vramObjB, 8, nds->vramPageObjB);
+	pagePointers(nds, nds->vramTexture, 32, nds->vramPageTexture);
+	pagePointers(nds, nds->vramTexPalette, 8, nds->vramPageTexPalette);
 }
 
 // Where `offset` in an area falls in a bank that is mapped there.

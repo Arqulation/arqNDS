@@ -147,8 +147,8 @@ struct Gpu3D {
 		uint8_t fogTable[32];
 		uint16_t toonTable[32];
 		uint16_t disp3dcnt;
-		uint16_t texture[32];
-		uint16_t texPalette[8];
+		const uint8_t* texture[32];
+		const uint8_t* texPalette[8];
 		int buffer;
 		uint32_t frame;
 	} r;
@@ -1155,7 +1155,8 @@ static uint32_t pack(int r, int gr, int b, int a) {
 }
 
 static const uint8_t* texByte(struct NDS* nds, uint32_t address) {
-	return vramAt(nds, nds->gpu3d->r.texture, address & 0x7FFFF);
+	const uint8_t* page = nds->gpu3d->r.texture[(address >> 14) & 31];
+	return page ? page + (address & 0x3FFF) : NULL;
 }
 
 static uint16_t texWord16(struct NDS* nds, uint32_t address) {
@@ -1164,7 +1165,8 @@ static uint16_t texWord16(struct NDS* nds, uint32_t address) {
 }
 
 static uint16_t palColor(struct NDS* nds, uint32_t address) {
-	const uint8_t* p = vramAt(nds, nds->gpu3d->r.texPalette, address & 0x1FFFF);
+	const uint8_t* page = nds->gpu3d->r.texPalette[(address >> 14) & 7];
+	const uint8_t* p = page ? page + (address & 0x3FFF) : NULL;
 	return p ? (uint16_t) (p[0] | p[1] << 8) : 0;
 }
 
@@ -1920,8 +1922,8 @@ void gpu3dRender(struct NDS* nds) {
 	memcpy(g->r.fogTable, g->fogTable, sizeof(g->r.fogTable));
 	memcpy(g->r.toonTable, g->toonTable, sizeof(g->r.toonTable));
 	g->r.disp3dcnt = nds->disp3dcnt;
-	memcpy(g->r.texture, nds->vramTexture, sizeof(g->r.texture));
-	memcpy(g->r.texPalette, nds->vramTexPalette, sizeof(g->r.texPalette));
+	memcpy(g->r.texture, nds->vramPageTexture, sizeof(g->r.texture));
+	memcpy(g->r.texPalette, nds->vramPageTexPalette, sizeof(g->r.texPalette));
 	g->r.buffer = g->geometry ^ 1;
 	g->r.frame = nds->frame;
 	struct RenderThread* t = g->thread;

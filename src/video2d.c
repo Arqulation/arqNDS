@@ -84,7 +84,9 @@ static struct {
 } queue;
 
 static const uint8_t* bgVram(struct NDS* nds, bool b, uint32_t offset) {
-	return vramAt(nds, b ? nds->vramBgB : nds->vramBgA, offset & (b ? 0x1FFFF : 0x7FFFF));
+	offset &= b ? 0x1FFFF : 0x7FFFF;
+	const uint8_t* page = (b ? nds->vramPageBgB : nds->vramPageBgA)[offset >> 14];
+	return page ? page + (offset & 0x3FFF) : NULL;
 }
 
 static uint16_t bgVram16(struct NDS* nds, bool b, uint32_t offset) {
@@ -306,7 +308,9 @@ static const uint8_t objWidths[4][4] = { { 8, 16, 32, 64 }, { 16, 32, 32, 64 }, 
 static const uint8_t objHeights[4][4] = { { 8, 16, 32, 64 }, { 8, 8, 16, 32 }, { 16, 32, 32, 64 }, { 8, 8, 8, 8 } };
 
 static const uint8_t* objVram(struct NDS* nds, bool b, uint32_t offset) {
-	return vramAt(nds, b ? nds->vramObjB : nds->vramObjA, offset & (b ? 0x1FFFF : 0x3FFFF));
+	offset &= b ? 0x1FFFF : 0x3FFFF;
+	const uint8_t* page = (b ? nds->vramPageObjB : nds->vramPageObjA)[offset >> 14];
+	return page ? page + (offset & 0x3FFF) : NULL;
 }
 
 static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struct Line* l) {

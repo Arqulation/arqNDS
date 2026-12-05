@@ -233,6 +233,7 @@ void ndsReset(struct NDS* nds) {
 	struct Inst* decoded7 = nds->decoded7;
 	struct Jit* jit = nds->jit;
 	bool fast = nds->fast;
+	int fastSlice = nds->fastSlice;
 	uint8_t bios9[SIZE_BIOS9];
 	uint8_t bios7[SIZE_BIOS7];
 	memcpy(bios9, nds->bios9, sizeof(bios9));
@@ -258,6 +259,7 @@ void ndsReset(struct NDS* nds) {
 	nds->decoded7 = decoded7;
 	nds->jit = jit;
 	nds->fast = fast;
+	nds->fastSlice = fastSlice;
 	if (nds->fast && !nds->jit) {
 		jitCreate(nds);
 	} else if (!nds->fast && nds->jit) {
@@ -337,6 +339,8 @@ void ndsReset(struct NDS* nds) {
 
 void ndsSetFast(struct NDS* nds, bool fast) {
 	nds->fast = fast;
+	const char* slice = getenv("NDS_FAST_SLICE");
+	nds->fastSlice = slice ? atoi(slice) : 64;
 }
 
 void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {
@@ -512,7 +516,7 @@ void ndsRunFrame(struct NDS* nds) {
 	nds->frameDone = false;
 	nds->audioCount = 0;
 	while (!nds->frameDone) {
-		int64_t target = nds->now + SLICE;
+		int64_t target = nds->now + (nds->jit ? nds->fastSlice : SLICE);
 		if (nds->nextEvent < target) {
 			target = nds->nextEvent;
 		}

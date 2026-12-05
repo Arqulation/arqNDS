@@ -240,6 +240,14 @@ struct NDS {
 	uint16_t vramTexPalette[8];
 	// Where each bank starts in the space it is mapped to (in 16K pages), for its offset there.
 	int vramBankBase[9];
+	// The same areas as host pointers per 16K page, to the first bank mapped there (as vramAt reads),
+	// or NULL: for the renderers.
+	const uint8_t* vramPageBgA[32];
+	const uint8_t* vramPageBgB[8];
+	const uint8_t* vramPageObjA[16];
+	const uint8_t* vramPageObjB[8];
+	const uint8_t* vramPageTexture[32];
+	const uint8_t* vramPageTexPalette[8];
 
 	// Keys: the GBA set (bit set = released), and X, Y, debug, pen and hinge.
 	uint16_t keys;
@@ -333,6 +341,8 @@ struct NDS {
 	// code pages blocks were compiled from.
 	bool fast;
 	bool jitExit;
+	// How far one CPU runs ahead of the other in Fast mode.
+	int fastSlice;
 	// Blocks go on to the next without returning while the running CPU's time is below this.
 	int64_t jitUntil;
 	struct Jit* jit;
