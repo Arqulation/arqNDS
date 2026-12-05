@@ -643,12 +643,12 @@ static uint8_t* systemFile(struct Fat* f, const char* dirName, const char* base0
 		*size = size1;
 		return b;
 	}
-	free(b);
-	*size = size0;
 	if (!a) {
 		*size = size1;
 		return b;
 	}
+	free(b);
+	*size = size0;
 	return a;
 }
 
