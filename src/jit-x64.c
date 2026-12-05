@@ -20,6 +20,7 @@
 // branches are compiled; the rest calls the interpreter's ARM(stepExecute) for that instruction.
 
 enum {
+	MAX_INSTS_COMPILED = 64,
 	CODE_SIZE = 64 << 20,
 	// Room a block's code may take: the largest instruction's code times MAX_INSTS, with margin.
 	BLOCK_ROOM = 64 << 10,
@@ -92,6 +93,9 @@ struct Gen {
 	struct JitEntry* entries;
 	// Where a reading loop goes round again, past its entry's reset.
 	uint8_t* loop;
+	// Whether the instruction being compiled has to write its flags back: false when a later one
+	// in the block writes them all before anything reads them.
+	bool flagsLive;
 };
 
 // movzx eax, ah: AH is register 4 only without a REX prefix.
@@ -284,7 +288,8 @@ static void alu(struct Gen* g, const struct Inst* in) {
 	int const op = in->op;
 	bool const arithmetic = !(op == ALU_AND || op == ALU_EOR || op == ALU_TST || op == ALU_TEQ || op == ALU_ORR || op == ALU_MOV || op == ALU_BIC || op == ALU_MVN);
 	int carry;
-	shifter(g, in, in->setFlags && !arithmetic, &carry);
+	bool const pack = in->setFlags && g->flagsLive;
+	shifter(g, in, pack && !arithmetic, &carry);
 	if (op != ALU_MOV && op != ALU_MVN) {
 		loadReg(g, RAX, in->rn, in);
 	}
@@ -345,7 +350,7 @@ static void alu(struct Gen* g, const struct Inst* in) {
 	}
 	// mov leaves the flags alone.
 	xMovRR(e, 4, RDX, RAX);
-	if (in->setFlags) {
+	if (pack) {
 		if (arithmetic) {
 			packArithmetic(g);
 		} else {
@@ -663,7 +668,7 @@ static void mul(struct Gen* g, const struct Inst* in) {
 		xAluRM(e, X_ADD, 4, RAX, reg(in->rn));
 	}
 	xMovRR(e, 4, RDX, RAX);
-	if (in->setFlags) {
+	if (in->setFlags && g->flagsLive) {
 		packLogical(g, CARRY_SAME);
 	}
 	xStore(e, 4, reg(in->rd), RDX);
@@ -858,6 +863,65 @@ static void branch(struct Gen* g, const struct Inst* in, const struct Inst* bl1)
 	}
 }
 
+enum { FLAG_V = 1, FLAG_C = 2, FLAG_Z = 4, FLAG_N = 8, FLAGS = 15 };
+
+// The flags an instruction compiled here writes (0 for the ones handed to the interpreter).
+static int flagsWritten(const struct Gen* g, const struct Inst* in) {
+	switch (in->kind) {
+	case I_ALU: {
+		if (!in->setFlags || !aluCompiles(in) || in->rd == 15) {
+			return 0;
+		}
+		int const op = in->op;
+		bool const logical = op == ALU_AND || op == ALU_EOR || op == ALU_TST || op == ALU_TEQ || op == ALU_ORR || op == ALU_MOV || op == ALU_BIC || op == ALU_MVN;
+		if (!logical) {
+			return FLAGS;
+		}
+		bool const carry = in->op2.isImm ? in->op2.immRotated : !(in->op2.type == SHIFT_LSL && in->op2.amount == 0);
+		return FLAG_N | FLAG_Z | (carry ? FLAG_C : 0);
+	}
+	case I_MUL:
+		return in->setFlags && mulCompiles(g, in) ? FLAG_N | FLAG_Z : 0;
+	case I_MSR:
+		return msrCompiles(g, in) && (in->fieldMask & 0xF0000000u) ? FLAGS : 0;
+	default:
+		return 0;
+	}
+}
+
+// The flags an instruction reads, counting as reads anything that may leave the block or hand the
+// CPU to the interpreter (the CPSR must then be whole).
+static int flagsRead(const struct Gen* g, const struct Inst* in) {
+	if (in->cond != COND_AL) {
+		return FLAGS;
+	}
+	switch (in->kind) {
+	case I_ALU:
+		if (!aluCompiles(in) || in->rd == 15) {
+			return FLAGS;
+		}
+		if (in->op == ALU_ADC || in->op == ALU_SBC || in->op == ALU_RSC) {
+			return FLAG_C;
+		}
+		return !in->op2.isImm && in->op2.type == SHIFT_ROR && in->op2.amount == 0 ? FLAG_C : 0;
+	case I_MEM:
+		if (!memCompiles(in) || !in->load) {
+			return FLAGS;
+		}
+		return !in->op2.isImm && in->op2.type == SHIFT_ROR && in->op2.amount == 0 ? FLAG_C : 0;
+	case I_BLOCK:
+		return blockCompiles(in) && in->load && !(in->list & 0x8000) ? 0 : FLAGS;
+	case I_MUL:
+		return mulCompiles(g, in) ? 0 : FLAGS;
+	case I_BL1:
+		return 0;
+	case I_MSR:
+		return msrCompiles(g, in) ? 0 : FLAGS;
+	default:
+		return FLAGS;
+	}
+}
+
 bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* ops, struct JitBlockCode* block, uintptr_t* pages, struct JitEntry* entries) {
 	(void) nds;
 	if (x->used + BLOCK_ROOM > x->code + CODE_SIZE) {
@@ -895,11 +959,24 @@ bool x64Compile(struct X64* x, struct NDS* nds, int core, const struct JitCpu* o
 	xMovI64(e, RAX, (uint64_t) (uintptr_t) block->valid);
 	xAluI(e, X_CMP, 1, M(RAX, 0), 0);
 	uint8_t* invalid = xJcc(e, CC_E, NULL);
+	// Which instructions' flags are read before being written again, from the end back.
+	bool live[MAX_INSTS_COMPILED];
+	int liveFlags = FLAGS;
+	for (int i = count - 1; i >= 0; --i) {
+		const struct Inst* in = &insts[i].in;
+		int const written = flagsWritten(g, in);
+		live[i] = (written & liveFlags) != 0;
+		if (in->cond == COND_AL) {
+			liveFlags &= ~written;
+		}
+		liveFlags |= flagsRead(g, in);
+	}
 	bool ended = false;
 	const struct Inst* bl1 = NULL;
 	for (int i = 0; i < count && !ended; ++i) {
 		const struct Inst* in = &insts[i].in;
 		g->pending += insts[i].cost;
+		g->flagsLive = live[i];
 		const struct Inst* before = bl1;
 		bl1 = NULL;
 		switch (in->kind) {
