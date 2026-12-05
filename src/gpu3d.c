@@ -183,6 +183,11 @@ struct Gpu3D {
 		int buffer;
 		uint32_t frame;
 	} r;
+	// Fog density per depth (Z >> 9), and the registers it was worked out from.
+	uint8_t fogDensity[0x8000];
+	uint16_t fogKey[3];
+	uint8_t fogKeyTable[32];
+	bool fogValid;
 	// What the last frame was drawn from: when a frame has the same, it comes out the same.
 	struct RenderRegs lastR;
 	struct Polygon* lastPolys;
@@ -1557,6 +1562,12 @@ struct Span {
 
 // Four 32-bit lanes (SSE2, NEON).
 typedef uint32_t u32x4 __attribute__((vector_size(16)));
+typedef uint16_t u16x8 __attribute__((vector_size(16)));
+
+// A multiply of lanes whose product fits 16 bits: the 16-bit multiply, which SSE2 and NEON have.
+static inline u32x4 mul16u(u32x4 a, u32x4 b) {
+	return (u32x4) ((u16x8) a * (u16x8) b);
+}
 
 // Two doubles at a time (SSE2 on x86-64, NEON on AArch64): each lane rounds as the same scalar
 // operation would.
@@ -2029,6 +2040,15 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 		static const int dx[4] = { -1, 1, 0, 0 }, dy[4] = { 0, 0, -1, 1 };
 		for (int y = top; y <= bottom; ++y) {
 			for (int x = 0; x < 256; ++x) {
+				// Eight pixels at a time without an edge among them.
+				if (!(x & 7)) {
+					uint64_t flags8;
+					memcpy(&flags8, &g->flags[y][x], 8);
+					if (!(flags8 & 0x0101010101010101ull * F_EDGE)) {
+						x += 7;
+						continue;
+					}
+				}
 				if (!(g->flags[y][x] & F_EDGE)) {
 					continue;
 				}
@@ -2063,41 +2083,38 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 			}
 		}
 	}
-	// Fog by depth through the density table, interpolated between its boundaries.
+	// Fog by depth through the density table (worked out per depth in fogTableFor), four pixels at
+	// a time.
 	if (d3 & 0x80) {
-		int const shift = (d3 >> 8) & 15;
-		uint32_t const step = 0x400u >> shift;
 		uint32_t const fc = g->r.fogColor;
-		int const fr = expand(fc & 0x1F), fg = expand((fc >> 5) & 0x1F), fb = expand((fc >> 10) & 0x1F);
-		int const fa = (int) ((fc >> 16) & 0x1F);
+		uint32_t const fr = (uint32_t) expand(fc & 0x1F), fg = (uint32_t) expand((fc >> 5) & 0x1F), fb = (uint32_t) expand((fc >> 10) & 0x1F);
+		uint32_t const fa = (fc >> 16) & 0x1F;
+		u32x4 const colorR = { fr, fr, fr, fr }, colorG = { fg, fg, fg, fg }, colorB = { fb, fb, fb, fb }, colorA = { fa, fa, fa, fa };
+		bool const alphaOnly = d3 & 0x40;
 		for (int y = top; y <= bottom; ++y) {
-			for (int x = 0; x < 256; ++x) {
-				if (!(g->flags[y][x] & F_FOG)) {
+			for (int x = 0; x < 256; x += 4) {
+				uint32_t flags4;
+				memcpy(&flags4, &g->flags[y][x], 4);
+				if (!(flags4 & 0x01010101u * F_FOG)) {
 					continue;
 				}
-				uint32_t const z = g->depthBuf[y][x] >> 9;
-				int density;
-				if (!step) {
-					density = z <= g->r.fogOffset ? g->r.fogTable[0] : g->r.fogTable[31];
-				} else if (z <= (uint32_t) g->r.fogOffset + step) {
-					density = g->r.fogTable[0];
-				} else {
-					uint32_t pos = (z - g->r.fogOffset) / step - 1;
-					uint32_t frac = (z - g->r.fogOffset) % step;
-					density = pos >= 31 ? g->r.fogTable[31] : (int) ((g->r.fogTable[pos] * (step - frac) + g->r.fogTable[pos + 1] * frac) / step);
+				u32x4 const fogged = { g->flags[y][x] & F_FOG, g->flags[y][x + 1] & F_FOG, g->flags[y][x + 2] & F_FOG, g->flags[y][x + 3] & F_FOG };
+				u32x4 const d = { g->fogDensity[g->depthBuf[y][x] >> 9], g->fogDensity[g->depthBuf[y][x + 1] >> 9], g->fogDensity[g->depthBuf[y][x + 2] >> 9], g->fogDensity[g->depthBuf[y][x + 3] >> 9] };
+				u32x4 const inv = 128 - d;
+				u32x4 px;
+				memcpy(&px, &g->frame[y][x], sizeof(px));
+				u32x4 r = px & 63, gg = (px >> 6) & 63, b = (px >> 12) & 63, a = (px >> 24) & 0x1F;
+				// Below 2^16 in every lane, so 16-bit multiplies do.
+				if (!alphaOnly) {
+					r = (mul16u(colorR, d) + mul16u(r, inv)) >> 7;
+					gg = (mul16u(colorG, d) + mul16u(gg, inv)) >> 7;
+					b = (mul16u(colorB, d) + mul16u(b, inv)) >> 7;
 				}
-				if (density >= 127) {
-					density = 128;
-				}
-				uint32_t const px = g->frame[y][x];
-				int r = (int) (px & 63), gg = (int) ((px >> 6) & 63), b = (int) ((px >> 12) & 63), a = (int) ((px >> 24) & 0x1F);
-				if (!(d3 & 0x40)) {
-					r = (fr * density + r * (128 - density)) / 128;
-					gg = (fg * density + gg * (128 - density)) / 128;
-					b = (fb * density + b * (128 - density)) / 128;
-				}
-				a = (fa * density + a * (128 - density)) / 128;
-				g->frame[y][x] = pack(r, gg, b, a);
+				a = (mul16u(colorA, d) + mul16u(a, inv)) >> 7;
+				u32x4 const out = r | gg << 6 | b << 12 | a << 24;
+				u32x4 const mask = (u32x4) (fogged != 0);
+				px = (out & mask) | (px & ~mask);
+				memcpy(&g->frame[y][x], &px, sizeof(px));
 			}
 		}
 	}
@@ -2197,6 +2214,33 @@ static void bandsRun(struct NDS* nds, int phase) {
 	}
 }
 
+// The fog density for each depth, interpolated between the table's boundaries; kept while the fog
+// registers stay the same.
+static void fogTableFor(struct Gpu3D* g, uint16_t d3) {
+	int const shift = (d3 >> 8) & 15;
+	uint16_t const key[3] = { (uint16_t) shift, g->r.fogOffset, 0 };
+	if (g->fogValid && !memcmp(key, g->fogKey, sizeof(key)) && !memcmp(g->r.fogTable, g->fogKeyTable, 32)) {
+		return;
+	}
+	memcpy(g->fogKey, key, sizeof(key));
+	memcpy(g->fogKeyTable, g->r.fogTable, 32);
+	g->fogValid = true;
+	uint32_t const step = 0x400u >> shift;
+	for (uint32_t z = 0; z < 0x8000; ++z) {
+		int density;
+		if (!step) {
+			density = z <= g->r.fogOffset ? g->r.fogTable[0] : g->r.fogTable[31];
+		} else if (z <= (uint32_t) g->r.fogOffset + step) {
+			density = g->r.fogTable[0];
+		} else {
+			uint32_t pos = (z - g->r.fogOffset) / step - 1;
+			uint32_t frac = (z - g->r.fogOffset) % step;
+			density = pos >= 31 ? g->r.fogTable[31] : (int) ((g->r.fogTable[pos] * (step - frac) + g->r.fogTable[pos + 1] * frac) / step);
+		}
+		g->fogDensity[z] = (uint8_t) (density >= 127 ? 128 : density);
+	}
+}
+
 static void renderFrame(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	int const buf = g->r.buffer;
@@ -2248,6 +2292,9 @@ static void renderFrame(struct NDS* nds) {
 			}
 		}
 		fclose(f);
+	}
+	if (d3 & 0x80) {
+		fogTableFor(g, d3);
 	}
 	bandsRun(nds, 1);
 }
