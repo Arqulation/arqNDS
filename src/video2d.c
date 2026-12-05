@@ -7,6 +7,9 @@
 #include "gpu3d.h"
 #include "video.h"
 
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -48,6 +51,36 @@ static struct Line lines[2];
 // Window vertical states, latched per line as the hardware compares VCOUNT's low 8 bits.
 static bool winVertical[2][2];
 static bool capturing;
+
+// A line as the renderer needs it: the registers when its HBlank began. The memories it reads
+// (VRAM, palette, OAM) and the VRAM mapping don't change while lines wait (see video2dSync).
+struct LineJob {
+	int line;
+	bool capturing;
+	bool winVertical[2][2];
+	uint16_t powcnt1;
+	uint32_t dispcapcnt;
+	struct Engine2D a, b;
+};
+
+// The window states of the line being drawn.
+static bool drawWinVertical[2][2];
+
+// Lines are drawn on a thread of their own, in the order they were queued.
+enum { QUEUE = 256, SPINS = 4000, YIELDS = 2000 };
+static struct {
+	bool enabled;
+	bool started;
+	struct NDS* nds;
+	struct LineJob jobs[QUEUE];
+	atomic_uint queued;
+	atomic_uint drawn;
+	atomic_bool sleeping;
+	atomic_bool quit;
+	pthread_t thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+} queue;
 
 static const uint8_t* bgVram(struct NDS* nds, bool b, uint32_t offset) {
 	return vramAt(nds, b ? nds->vramBgB : nds->vramBgA, offset & (b ? 0x1FFFF : 0x7FFFF));
@@ -253,7 +286,7 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 // 3D as engine A's BG0: 256 pixels then 256 transparent, scrolled by BG0HOFS ("DS 3D Final 2D
 // Output").
 static void bg3d(struct NDS* nds, struct Engine2D* e, int line, uint32_t* out) {
-	const uint32_t* src = gpu3dLine(nds, line);
+	const uint32_t* src = gpu3dFrameLine(nds, line);
 	for (int px = 0; px < 256; ++px) {
 		unsigned x = (unsigned) (px + e->bghofs[0]) & 511;
 		if (x >= 256) {
@@ -546,7 +579,7 @@ static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, u
 		}
 	}
 	for (int w = 1; w >= 0; --w) {
-		if (!(dispcnt & (0x2000u << w)) || !winVertical[b][w]) {
+		if (!(dispcnt & (0x2000u << w)) || !drawWinVertical[b][w]) {
 			continue;
 		}
 		int x1 = e->winh[w] >> 8, x2 = e->winh[w] & 0xFF;
@@ -674,8 +707,7 @@ static void masterBright(const struct Engine2D* e, uint32_t* line) {
 }
 
 // Display capture into a VRAM bank ("DS Video Capture and Main Memory Display Mode").
-static void capture(struct NDS* nds, int line, const uint32_t* graphics, const uint16_t* vramLine) {
-	uint32_t const c = nds->dispcapcnt;
+static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graphics, const uint16_t* vramLine) {
 	static const int heights[4] = { 128, 64, 128, 192 };
 	static const int widths[4] = { 128, 256, 256, 256 };
 	int const size = (c >> 20) & 3;
@@ -688,7 +720,7 @@ static void capture(struct NDS* nds, int line, const uint32_t* graphics, const u
 	}
 	uint32_t const writeOffset = ((c >> 18) & 3) * 0x8000;
 	bool const a3d = c & (1u << 24);
-	const uint32_t* a3dLine = a3d ? gpu3dLine(nds, line) : NULL;
+	const uint32_t* a3dLine = a3d ? gpu3dFrameLine(nds, line) : NULL;
 	int const source = (c >> 29) & 3;
 	int eva = c & 0x1F, evb = (c >> 8) & 0x1F;
 	eva = eva > 16 ? 16 : eva;
@@ -722,41 +754,32 @@ static void capture(struct NDS* nds, int line, const uint32_t* graphics, const u
 	}
 }
 
-void video2dReset(struct NDS* nds) {
-	memset(lines, 0, sizeof(lines));
-	memset(winVertical, 0, sizeof(winVertical));
-	capturing = false;
-	(void) nds;
+static void relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+	__asm__ volatile("yield");
+#endif
 }
 
-void video2dFrameStart(struct NDS* nds) {
-	for (int b = 0; b < 2; ++b) {
-		struct Engine2D* e = b ? &nds->engineB : &nds->engineA;
-		for (int i = 0; i < 2; ++i) {
-			e->bgxNow[i] = e->bgx[i];
-			e->bgyNow[i] = e->bgy[i];
-		}
-	}
-	// A capture asked for during the frame starts at line 0.
-	capturing = nds->dispcapcnt & 0x80000000u;
-}
-
-void video2dRenderLine(struct NDS* nds, int line) {
-	bool const swap = nds->powcnt1 & 0x8000;
+static void drawLine(struct NDS* nds, const struct LineJob* job) {
+	int const line = job->line;
+	memcpy(drawWinVertical, job->winVertical, sizeof(drawWinVertical));
+	bool const swap = job->powcnt1 & 0x8000;
 	uint32_t* outA = (swap ? nds->screenTop : nds->screenBottom) + line * NDS_WIDTH;
 	uint32_t* outB = (swap ? nds->screenBottom : nds->screenTop) + line * NDS_WIDTH;
 	uint32_t graphics[256];
 	uint16_t vramLine[256];
 	// Engine A.
-	struct Engine2D* e = &nds->engineA;
-	int const displayMode = (e->dispcnt >> 16) & 3;
-	int const readBank = (e->dispcnt >> 18) & 3;
-	uint32_t const readOffset = displayMode == 2 ? 0 : ((nds->dispcapcnt >> 26) & 3) * 0x8000;
+	struct Engine2D e = job->a;
+	int const displayMode = (e.dispcnt >> 16) & 3;
+	int const readBank = (e.dispcnt >> 18) & 3;
+	uint32_t const readOffset = displayMode == 2 ? 0 : ((job->dispcapcnt >> 26) & 3) * 0x8000;
 	for (int x = 0; x < 256; ++x) {
 		vramLine[x] = read16(nds->vram + readBank * 0x20000 + ((readOffset + (uint32_t) (line * 256 + x) * 2) & 0x1FFFF));
 	}
-	if ((displayMode == 1 || capturing) && (nds->powcnt1 & 2)) {
-		compose(nds, false, e, line, graphics);
+	if ((displayMode == 1 || job->capturing) && (job->powcnt1 & 2)) {
+		compose(nds, false, &e, line, graphics);
 	} else {
 		for (int x = 0; x < 256; ++x) {
 			graphics[x] = 0x3FFFF;
@@ -779,27 +802,114 @@ void video2dRenderLine(struct NDS* nds, int line) {
 			break;
 		}
 	}
-	if (capturing) {
-		capture(nds, line, graphics, vramLine);
-		if (line == 191) {
-			capturing = false;
-			nds->dispcapcnt &= ~0x80000000u;
-		}
+	if (job->capturing) {
+		capture(nds, job->dispcapcnt, line, graphics, vramLine);
 	}
-	masterBright(e, a);
+	masterBright(&e, a);
 	toRgb888(a, outA);
 	// Engine B.
-	e = &nds->engineB;
+	e = job->b;
 	uint32_t bl[256];
-	if (((e->dispcnt >> 16) & 1) && (nds->powcnt1 & 0x200)) {
-		compose(nds, true, e, line, bl);
+	if (((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200)) {
+		compose(nds, true, &e, line, bl);
 	} else {
 		for (int x = 0; x < 256; ++x) {
 			bl[x] = 0x3FFFF;
 		}
 	}
-	masterBright(e, bl);
+	masterBright(&e, bl);
 	toRgb888(bl, outB);
+}
+
+static void* drawThread(void* argument) {
+	(void) argument;
+	unsigned next = 0;
+	for (;;) {
+		int spins = 0;
+		while (atomic_load_explicit(&queue.queued, memory_order_acquire) == next) {
+			if (atomic_load(&queue.quit)) {
+				return NULL;
+			}
+			if (++spins < SPINS) {
+				relax();
+			} else if (spins < SPINS + YIELDS) {
+				sched_yield();
+			} else {
+				pthread_mutex_lock(&queue.mutex);
+				atomic_store(&queue.sleeping, true);
+				while (atomic_load(&queue.queued) == next && !atomic_load(&queue.quit)) {
+					pthread_cond_wait(&queue.cond, &queue.mutex);
+				}
+				atomic_store(&queue.sleeping, false);
+				pthread_mutex_unlock(&queue.mutex);
+				spins = 0;
+			}
+		}
+		drawLine(queue.nds, &queue.jobs[next % QUEUE]);
+		++next;
+		atomic_store_explicit(&queue.drawn, next, memory_order_release);
+	}
+}
+
+void video2dSync(struct NDS* nds) {
+	(void) nds;
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	while (atomic_load_explicit(&queue.drawn, memory_order_acquire) != queued) {
+		relax();
+	}
+}
+
+void video2dReset(struct NDS* nds) {
+	video2dSync(nds);
+	memset(lines, 0, sizeof(lines));
+	memset(winVertical, 0, sizeof(winVertical));
+	capturing = false;
+	if (!queue.nds) {
+		const char* env = getenv("NDS_2D_THREAD");
+		queue.enabled = !env || atoi(env) != 0;
+	}
+	queue.nds = nds;
+}
+
+void video2dStop(void) {
+	if (!queue.started) {
+		return;
+	}
+	pthread_mutex_lock(&queue.mutex);
+	atomic_store(&queue.quit, true);
+	pthread_cond_broadcast(&queue.cond);
+	pthread_mutex_unlock(&queue.mutex);
+	pthread_join(queue.thread, NULL);
+	queue.started = false;
+	atomic_store(&queue.quit, false);
+}
+
+void video2dFrameStart(struct NDS* nds) {
+	gpu3dSync(nds);
+	for (int b = 0; b < 2; ++b) {
+		struct Engine2D* e = b ? &nds->engineB : &nds->engineA;
+		for (int i = 0; i < 2; ++i) {
+			e->bgxNow[i] = e->bgx[i];
+			e->bgyNow[i] = e->bgy[i];
+		}
+	}
+	// A capture asked for during the frame starts at line 0.
+	capturing = nds->dispcapcnt & 0x80000000u;
+}
+
+void video2dRenderLine(struct NDS* nds, int line) {
+	struct LineJob job;
+	job.line = line;
+	job.capturing = capturing;
+	memcpy(job.winVertical, winVertical, sizeof(job.winVertical));
+	job.powcnt1 = nds->powcnt1;
+	job.dispcapcnt = nds->dispcapcnt;
+	job.a = nds->engineA;
+	job.b = nds->engineB;
+	if (capturing && line == 191) {
+		capturing = false;
+		nds->dispcapcnt &= ~0x80000000u;
+	}
 	// The affine reference points move on by PB and PD each line.
 	for (int b = 0; b < 2; ++b) {
 		struct Engine2D* en = b ? &nds->engineB : &nds->engineA;
@@ -807,5 +917,32 @@ void video2dRenderLine(struct NDS* nds, int line) {
 			en->bgxNow[i] += en->bgpb[i];
 			en->bgyNow[i] += en->bgpd[i];
 		}
+	}
+	// A capture writes VRAM that the CPUs may read back, so those frames are drawn here.
+	if (!queue.enabled || job.capturing) {
+		video2dSync(nds);
+		drawLine(nds, &job);
+		return;
+	}
+	if (!queue.started) {
+		pthread_mutex_init(&queue.mutex, NULL);
+		pthread_cond_init(&queue.cond, NULL);
+		if (pthread_create(&queue.thread, NULL, drawThread, NULL) != 0) {
+			queue.enabled = false;
+			drawLine(nds, &job);
+			return;
+		}
+		queue.started = true;
+	}
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	while (queued - atomic_load_explicit(&queue.drawn, memory_order_acquire) >= QUEUE) {
+		relax();
+	}
+	queue.jobs[queued % QUEUE] = job;
+	atomic_store_explicit(&queue.queued, queued + 1, memory_order_release);
+	if (atomic_load(&queue.sleeping)) {
+		pthread_mutex_lock(&queue.mutex);
+		pthread_cond_broadcast(&queue.cond);
+		pthread_mutex_unlock(&queue.mutex);
 	}
 }

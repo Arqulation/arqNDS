@@ -60,6 +60,8 @@ void ndsDestroy(struct NDS* nds) {
 	if (!nds) {
 		return;
 	}
+	video2dSync(nds);
+	video2dStop();
 	cartUnload(nds);
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
@@ -502,6 +504,7 @@ void ndsRunFrame(struct NDS* nds) {
 		nds->now = target;
 		runEvents(nds);
 	}
+	video2dSync(nds);
 }
 
 static FILE* traceFiles[2];

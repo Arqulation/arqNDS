@@ -1751,6 +1751,7 @@ void gpu3dSync(struct NDS* nds) {
 void gpu3dRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	gpu3dSync(nds);
+	video2dSync(nds);
 	readDebug3d();
 	if (!(nds->powcnt1 & 4)) {
 		memset(g->frame, 0, sizeof(g->frame));
@@ -1791,6 +1792,10 @@ void gpu3dRender(struct NDS* nds) {
 	pthread_cond_broadcast(&t->cond);
 	pthread_mutex_unlock(&t->mutex);
 	g->inFlight = true;
+}
+
+const uint32_t* gpu3dFrameLine(struct NDS* nds, int line) {
+	return nds->gpu3d->frame[line < 0 ? 0 : line > 191 ? 191 : line];
 }
 
 const uint32_t* gpu3dLine(struct NDS* nds, int line) {

@@ -440,6 +440,10 @@ void sqrtWrite(struct NDS*);
 
 void videoLine(struct NDS*);
 void video2dRenderLine(struct NDS*, int line);
+// Waits for the queued lines to be drawn: before VRAM, palette, OAM or the VRAM mapping change, and
+// before the screens are read.
+void video2dSync(struct NDS*);
+void video2dStop(void);
 void video2dReset(struct NDS*);
 void video2dFrameStart(struct NDS*);
 void video2dWindowLine(struct NDS*, int line);

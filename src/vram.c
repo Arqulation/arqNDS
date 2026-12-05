@@ -37,6 +37,7 @@ static void placeSlots(struct NDS* nds, uint16_t* table, int count, int bank, in
 
 void vramRemap(struct NDS* nds) {
 	gpu3dSync(nds);
+	video2dSync(nds);
 	memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
 	memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
 	memset(nds->vramObjA, 0, sizeof(nds->vramObjA));
@@ -201,6 +202,7 @@ uint32_t vramRead(const struct NDS* nds, const uint16_t* pages, uint32_t offset,
 }
 
 void vramWrite(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t value, int size) {
+	video2dSync(nds);
 	uint16_t mask = pages[offset >> 14];
 	while (mask) {
 		int bank = __builtin_ctz(mask);

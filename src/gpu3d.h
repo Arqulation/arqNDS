@@ -27,5 +27,7 @@ void gpu3dCheckIrq(struct NDS*);
 // The rendered 3D line for engine A's BG0: 256 pixels, alpha in bits 24-28 (0 = transparent), RGB
 // in 6 bits each.
 const uint32_t* gpu3dLine(struct NDS*, int line);
+// The same, for the 2D engines' thread, which runs only while no frame is rendering.
+const uint32_t* gpu3dFrameLine(struct NDS*, int line);
 
 #endif
