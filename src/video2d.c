@@ -629,11 +629,19 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 	}
 	bool const objOn = dispcnt & 0x1000;
 	u32x4 const zero = { 0, 0, 0, 0 };
+	uint32_t target1[6], target2[6];
+	for (int layer = 0; layer < 6; ++layer) {
+		target1[layer] = (bldcnt >> layer) & 1 ? ~0u : 0;
+		target2[layer] = (bldcnt >> (layer + 8)) & 1 ? ~0u : 0;
+	}
 	for (int x = 0; x < 256; x += 4) {
 		u32x4 const w = widen4(win + x);
 		// The top two layers: by priority, OBJ before BGs and lower BGs first at equal priority.
 		u32x4 top = zero + backdrop, second = top;
-		u32x4 topLayer = zero + 5, secondLayer = topLayer;
+		u32x4 topLayer = zero + 5;
+		// Whether the top layer is a 1st target and the second a 2nd target (BLDCNT), starting with
+		// the backdrop.
+		u32x4 topTarget = zero + target1[5], secondTarget = zero + target2[5];
 		u32x4 found0 = zero, found1 = zero;
 		u32x4 const obj = load4(l->obj + x);
 		u32x4 const objPriority = widen4(l->objPriority + x);
@@ -654,17 +662,17 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 				}
 				u32x4 const asTop = there & ~found0;
 				u32x4 const asSecond = there & found0 & ~found1;
+				// What was on top moves to second where something new goes on top.
+				second = pick(asSecond, candidate, second);
+				secondTarget = pick(asSecond, zero + target2[layer], secondTarget);
 				top = pick(asTop, candidate, top);
 				topLayer = pick(asTop, zero + layer, topLayer);
-				second = pick(asSecond, candidate, second);
-				secondLayer = pick(asSecond, zero + layer, secondLayer);
+				topTarget = pick(asTop, zero + target1[layer], topTarget);
 				found1 |= asSecond;
 				found0 |= asTop;
 			}
 		}
 		u32x4 const effects = nonzero(w & 0x20);
-		u32x4 const secondTarget = nonzero(((zero + bldcnt) >> (secondLayer + 8)) & 1);
-		u32x4 const topTarget = nonzero(((zero + bldcnt) >> topLayer) & 1);
 		// Semi-transparent and bitmap OBJs blend whatever the effect selected.
 		u32x4 const objBlend = effects & equal(topLayer, 4) & nonzero(top & (uint32_t) (PX_SEMI | PX_BITMAP)) & secondTarget;
 		// 3D over a 2nd target blends by its own alpha, EVA=A/2 and EVB=16-A/2 (GBATEK "DS 3D Final
