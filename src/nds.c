@@ -145,6 +145,7 @@ void ndsReset(struct NDS* nds) {
 	struct Spu* spu = nds->spu;
 	int16_t* audio = nds->audio;
 	int audioCapacity = nds->audioCapacity;
+	int64_t rtcBase = nds->rtcBase;
 	uint8_t bios9[SIZE_BIOS9];
 	uint8_t bios7[SIZE_BIOS7];
 	memcpy(bios9, nds->bios9, sizeof(bios9));
@@ -164,6 +165,7 @@ void ndsReset(struct NDS* nds) {
 	nds->spu = spu;
 	nds->audio = audio;
 	nds->audioCapacity = audioCapacity;
+	nds->rtcBase = rtcBase;
 	memcpy(nds->bios9, bios9, sizeof(bios9));
 	memcpy(nds->bios7, bios7, sizeof(bios7));
 	if (firmware) {
