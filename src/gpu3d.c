@@ -1550,6 +1550,12 @@ typedef uint32_t u32x4 __attribute__((vector_size(16)));
 // Two doubles at a time (SSE2 on x86-64, NEON on AArch64): each lane rounds as the same scalar
 // operation would.
 typedef double f64x2 __attribute__((vector_size(16)));
+typedef int64_t i64x2 __attribute__((vector_size(16)));
+
+// Lanes of a where the comparison held, else of b.
+static inline f64x2 pick2(i64x2 mask, f64x2 a, f64x2 b) {
+	return (f64x2) (((i64x2) a & mask) | ((i64x2) b & ~mask));
+}
 
 static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct Span* out) {
 	double const dy = (double) (b->sy - a->sy);
@@ -1690,18 +1696,37 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 		double const width = (double) (right.x - left.x);
 		f64x2 const leftRG = { left.r, left.g }, stepRG = { right.r - left.r, right.g - left.g };
 		f64x2 const leftBS = { left.b, left.s }, stepBS = { right.b - left.b, right.s - left.s };
+		// The span's position, 1/W and depth along it, two pixels at a time.
+		double fs[258], iws[258], depths[258];
+		{
+			f64x2 const zero = { 0, 0 }, one = { 1, 1 }, tiny = { 1e-9, 1e-9 };
+			f64x2 const w2 = { width, width };
+			f64x2 const iwLeft = { left.iw, left.iw }, iwStep = { right.iw - left.iw, right.iw - left.iw };
+			f64x2 const dLeft = { left.depth, left.depth }, dStep = { right.depth - left.depth, right.depth - left.depth };
+			for (int x = x0; x <= x1; x += 2) {
+				f64x2 f = zero;
+				if (width > 0) {
+					f64x2 const along = { (double) (x - left.x), (double) (x + 1 - left.x) };
+					f = along / w2;
+				}
+				f = pick2(f < zero, zero, f);
+				f = pick2(f > one, one, f);
+				f64x2 iw = iwLeft + iwStep * f;
+				iw = pick2(iw == zero, tiny, iw);
+				f64x2 const d = dLeft + dStep * f;
+				memcpy(&fs[x], &f, sizeof(f));
+				memcpy(&iws[x], &iw, sizeof(iw));
+				memcpy(&depths[x], &d, sizeof(d));
+			}
+		}
 		for (int x = x0; x <= x1; ++x) {
 			bool const edge = x <= left.x || x >= right.x || y == p->minY || y == p->maxY;
 			if (wire && !edge) {
 				continue;
 			}
-			double f = width > 0 ? (x - left.x) / width : 0.0;
-			f = f < 0 ? 0 : f > 1 ? 1 : f;
-			double iw = left.iw + (right.iw - left.iw) * f;
-			if (iw == 0) {
-				iw = 1e-9;
-			}
-			uint32_t const depth = (uint32_t) (left.depth + (right.depth - left.depth) * f);
+			double const f = fs[x];
+			double const iw = iws[x];
+			uint32_t const depth = (uint32_t) depths[x];
 			uint32_t const old = g->depthBuf[y][x];
 			// "Equal" allows +/-200h.
 			bool const pass = depthEqual ? (depth + 0x200 >= old && depth <= old + 0x200) : depth < old;
