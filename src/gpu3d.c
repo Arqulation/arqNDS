@@ -93,6 +93,7 @@ struct Gpu3D {
 	// Matrices (4x4, 20.12, row-major) and stacks.
 	int mtxMode;
 	int32_t projection[16], position[16], vector[16], texture[16], clip[16];
+	bool clipDirty;
 	int32_t projStack[16], posStack[32][16], vecStack[32][16], texStack[16];
 	int projSp, posSp, texSp;
 
@@ -248,8 +249,17 @@ static void multiply(int32_t* out, const int32_t* a, const int32_t* b) {
 }
 
 // ClipMatrix = PositionMatrix * ProjectionMatrix ("CLIPMTX_RESULT").
+// The clip matrix is worked out when next used after a change of either matrix.
 static void updateClip(struct Gpu3D* g) {
-	multiply(g->clip, g->position, g->projection);
+	g->clipDirty = true;
+}
+
+static const int32_t* clipMatrix(struct Gpu3D* g) {
+	if (g->clipDirty) {
+		multiply(g->clip, g->position, g->projection);
+		g->clipDirty = false;
+	}
+	return g->clip;
 }
 
 void gpu3dReset(struct NDS* nds) {
@@ -342,7 +352,7 @@ static void vertex(struct NDS* nds, int32_t x, int32_t y, int32_t z) {
 		texCoordTransform(g, x, y, z);
 	}
 	// ( x y z 1.0 ) times the clip matrix.
-	const int32_t* m = g->clip;
+	const int32_t* m = clipMatrix(g);
 	struct Vertex v;
 	v.x = (int32_t) (((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8] + ((int64_t) m[12] << 12)) >> 12);
 	v.y = (int32_t) (((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9] + ((int64_t) m[13] << 12)) >> 12);
@@ -721,10 +731,10 @@ static void boxTest(struct Gpu3D* g, const uint32_t* p) {
 		memset(a, 0, sizeof(a));
 		for (int k = 0; k < 4; ++k) {
 			const int32_t* c = corners[faces[f][k]];
-			a[k].x = clipComponent(g->clip, 0, c[0], c[1], c[2]);
-			a[k].y = clipComponent(g->clip, 1, c[0], c[1], c[2]);
-			a[k].z = clipComponent(g->clip, 2, c[0], c[1], c[2]);
-			a[k].w = clipComponent(g->clip, 3, c[0], c[1], c[2]);
+			a[k].x = clipComponent(clipMatrix(g), 0, c[0], c[1], c[2]);
+			a[k].y = clipComponent(clipMatrix(g), 1, c[0], c[1], c[2]);
+			a[k].z = clipComponent(clipMatrix(g), 2, c[0], c[1], c[2]);
+			a[k].w = clipComponent(clipMatrix(g), 3, c[0], c[1], c[2]);
 		}
 		int n = 4;
 		for (int c = 0; c < 3 && n; ++c) {
@@ -897,7 +907,7 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 		g->vy = sign16(p[0] >> 16);
 		g->vz = sign16(p[1]);
 		for (int i = 0; i < 4; ++i) {
-			g->posResult[i] = clipComponent(g->clip, i, g->vx, g->vy, g->vz);
+			g->posResult[i] = clipComponent(clipMatrix(g), i, g->vx, g->vy, g->vz);
 		}
 		break;
 	case 0x72: {
@@ -1113,7 +1123,7 @@ uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 	} else if (a >= 0x630 && a < 0x636) {
 		return (uint16_t) g->vecResult[(a - 0x630) / 2];
 	} else if (a >= 0x640 && a < 0x680) {
-		v = (uint32_t) g->clip[(a - 0x640) / 4];
+		v = (uint32_t) clipMatrix(g)[(a - 0x640) / 4];
 	} else if (a >= 0x680 && a < 0x6A4) {
 		int const i = (int) (a - 0x680) / 4;
 		v = (uint32_t) g->vector[(i / 3) * 4 + i % 3];
