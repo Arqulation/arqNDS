@@ -225,7 +225,7 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 		return;
 	}
 	for (int px = 0; px < 256; ++px) {
-		int sx = px - px % mh;
+		int sx = mh == 1 ? px : px - px % mh;
 		unsigned x = (unsigned) (e->bghofs[bg] + sx) & (width - 1);
 		unsigned block = (x >> 8) + (y >> 8) * (width >> 8);
 		uint32_t at = screenBase + block * 0x800 + ((y & 255) >> 3) * 64 + ((x & 255) >> 3) * 2;
@@ -291,7 +291,7 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 	bool const mosaic = control & 0x40;
 	int const mh = mosaic ? (e->mosaic & 0xF) + 1 : 1;
 	for (int px = 0; px < 256; ++px) {
-		int sx = px - px % mh;
+		int sx = mh == 1 ? px : px - px % mh;
 		int32_t cx = e->bgxNow[i] + pa * sx;
 		int32_t cy = e->bgyNow[i] + pc * sx;
 		int32_t ix = cx >> 8, iy = cy >> 8;
@@ -385,11 +385,16 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 	int const omv = (e->mosaic >> 12) & 0xF;
 	for (int n = 0; n < 128; ++n) {
 		const uint8_t* o = oam + n * 8;
-		uint16_t a0 = read16(o), a1 = read16(o + 2), a2 = read16(o + 4);
+		uint16_t a0 = read16(o);
 		bool affine = a0 & 0x100;
 		if (!affine && (a0 & 0x200)) {
 			continue;
 		}
+		// Most OBJs are nowhere near the line: no OBJ is taller than 64 lines, 128 doubled.
+		if (((line - (a0 & 0xFF)) & 0xFF) >= ((a0 & 0x300) == 0x300 ? 128 : 64)) {
+			continue;
+		}
+		uint16_t a1 = read16(o + 2), a2 = read16(o + 4);
 		int mode = (a0 >> 10) & 3;
 		int shape = (a0 >> 14) & 3, size = (a1 >> 14) & 3;
 		int w = objWidths[shape][size], h = objHeights[shape][size];
