@@ -18,13 +18,14 @@ plainly.
 | 3D | The geometry engine (matrices, lighting, clipping, the FIFO and its timing) and a rasterizer with textures, toon and highlight shading, fog, edge marking, alpha blending and shadow polygons. A frame can render on a thread of its own |
 | Sound | The 16 channels (PCM8, PCM16, IMA-ADPCM, PSG and noise), the mixer and both capture units, at 32,768 Hz |
 | Game cards | KEY1 and KEY2 encryption, saves on EEPROM, FLASH or FRAM (the chip and its size found from what the game does), NAND cards, and the infrared port's prefix (the cards' sensors read as still) |
-| The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the power manager and the firmware |
+| The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the microphone (sound the frontend gives), the power manager and the firmware |
+| GBA slot | Empty, reading back what an empty slot does at each access time, or a Rumble Pak, whose motor the frontend's controller follows |
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, or a picture the frontend gives), the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: the DSi's DSP (a few DSi titles wait on it), the microphone, the 3D engine's
-anti-aliasing, wifi with other consoles (local play between two emulators, or the internet), the
-DSi's newer wifi, and the firmware's user settings other than the language.
+Not there yet: the DSi's DSP (a few DSi titles wait on it), the DSi's own microphone registers, the
+3D engine's anti-aliasing, wifi with other consoles (local play between two emulators, or the
+internet), the DSi's newer wifi, and the firmware's user settings other than the language.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -90,12 +91,13 @@ game is closed.
 | L2 | Swaps the screens (or which one shows, in a single-screen layout) |
 | Right stick | Moves a cursor over the bottom screen |
 | R2 or R3 | Touches the bottom screen at the cursor |
+| L3 | Blows into the microphone |
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
-The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode and the firmware's
-language under System, the screens' layout and the gap between them under Video, and the stick's
-cursor under Input. With the language on Auto, a DSi title made only for other regions gets its
-region's language.
+The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's
+language and what is in the GBA slot (nothing, or a Rumble Pak) under System, the screens' layout and
+the gap between them under Video, the stick's cursor and the microphone under Input. With the language
+on Auto, a DSi title made only for other regions gets its region's language.
 
 ## Sources
 

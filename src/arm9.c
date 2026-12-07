@@ -351,19 +351,18 @@ static const uint16_t* vramArea9(struct NDS* nds, uint32_t address, uint32_t* of
 	}
 }
 
-// The GBA slot without a cartridge: its ROM reads back address/2, its RAM FFh, and 0 for the CPU
-// that doesn't own it ("DS Memory Control - Cartridges and Main RAM").
-static uint32_t gbaSlot(uint32_t address, int size, bool owner) {
+// The GBA slot without a cartridge: its ROM reads back what ndsGbaSlotRom says, its RAM FFh, and 0
+// for the CPU that doesn't own it ("DS Memory Control - Cartridges and Main RAM").
+static uint32_t gbaSlot(const struct NDS* nds, uint32_t address, int size, bool owner) {
 	if (!owner) {
 		return 0;
 	}
 	if ((address >> 24) >= 0x0A) {
 		return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
 	}
-	uint32_t half = (address >> 1) & 0xFFFF;
-	uint32_t word = half | ((half + 1) & 0xFFFF) << 16;
+	uint16_t const half = ndsGbaSlotRom(nds, address & ~1u, nds->io9.exmem);
 	if (size == 4) {
-		return word;
+		return half | (uint32_t) ndsGbaSlotRom(nds, (address & ~1u) + 2, nds->io9.exmem) << 16;
 	}
 	if (size == 2) {
 		return half;
@@ -401,7 +400,7 @@ uint32_t ndsBusRead9(struct NDS* nds, uint32_t address, int size) {
 			// The DSi has no GBA slot: its areas read FFh ("DSi Basic Differences to NDS").
 			return !(nds->io9.exmem & 0x80) ? (size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF) : 0;
 		}
-		return gbaSlot(address, size, !(nds->io9.exmem & 0x80));
+		return gbaSlot(nds, address, size, !(nds->io9.exmem & 0x80));
 	case 0x0C:
 	case 0x0D:
 		// The 16MB setting mirrors main RAM here (SCFG_EXT9 bit14-15).
@@ -462,6 +461,15 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	case 0x04:
 		io9Write(nds, address, value, size);
+		return;
+	case 0x08:
+	case 0x09:
+		if (!(nds->io9.exmem & 0x80) && size > 1) {
+			ndsGbaSlotWrite(nds, value);
+			if (size == 4) {
+				ndsGbaSlotWrite(nds, value >> 16);
+			}
+		}
 		return;
 	case 0x05:
 		// Palette, VRAM and OAM ignore 8-bit writes.

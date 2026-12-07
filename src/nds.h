@@ -299,6 +299,11 @@ struct NDS {
 	bool touching;
 	uint16_t touchX;
 	uint16_t touchY;
+	// The microphone's sound for the frame under way (ndsSetMicrophone): signed samples at
+	// NDS_MIC_RATE from micStart, the frame's first cycle.
+	int16_t mic[1024];
+	int micCount;
+	int64_t micStart;
 
 	// Maths unit.
 	uint16_t divControl;
@@ -369,6 +374,11 @@ struct NDS {
 	// as loaded, which each reset starts from.
 	int language;
 	uint8_t userSettings[0x200];
+	// A Rumble Pak in the GBA slot (ndsSetRumblePak); the motor's input (bit 1 of the last halfword
+	// written to the slot's ROM area), and how many times it has switched (ndsRumble).
+	bool rumblePak;
+	uint8_t rumbleLatch;
+	uint32_t rumbleSwitches;
 
 	struct Gpu3D* gpu3d;
 	struct Spu* spu;
@@ -430,6 +440,10 @@ void ndsReset(struct NDS*);
 void ndsRunFrame(struct NDS*);
 void ndsSetKeys(struct NDS*, uint16_t keys, uint16_t extKeys);
 void ndsSetTouch(struct NDS*, bool touching, int x, int y);
+// What the microphone hears during the next frame: mono signed 16-bit samples at NDS_MIC_RATE, given
+// before each ndsRunFrame (about 548 a frame; none, or too few, is quiet for the rest of it).
+enum { NDS_MIC_RATE = 32768 };
+void ndsSetMicrophone(struct NDS*, const int16_t* samples, int count);
 // Saves, as the frontend's files hold them. NDS_SAVE_GAME is the card's backup chip, a NAND card's
 // read/write region or a DSi title's public.sav; NDS_SAVE_PRIVATE is a DSi title's private.sav.
 // ndsSetSave goes after ndsLoadGame and before ndsReset, and refuses a save of a size the game
@@ -486,6 +500,34 @@ enum {
 	NDS_LANGUAGE_CHINESE,
 };
 void ndsSetLanguage(struct NDS*, int language);
+
+// A DS Rumble Pak in the GBA slot, for DS games (set before ndsReset; the DSi has no GBA slot). Its
+// motor turns while the game keeps switching it: ndsRumble counts the switches, and a frontend
+// rumbles while the count moves.
+void ndsSetRumblePak(struct NDS*, bool inserted);
+uint32_t ndsRumble(const struct NDS*);
+// A halfword the CPU owning the GBA slot writes to its ROM area (arm9.c, arm7.c).
+void ndsGbaSlotWrite(struct NDS*, uint32_t value);
+// A halfword read from the GBA slot's ROM area with no cartridge in it. What comes back depends on
+// the owner's ROM first-access time, bits 2-3 of EXMEMCNT (or the ARM7's EXMEMSTAT): at 6 or 8
+// clocks the address lines still hold address/2, at 10 clocks some bits read high (address/2 OR
+// FE08h), and at 18 clocks nothing drives the bus (FFFFh) (GBATEK "DS Cart Rumble Pak"). A Rumble
+// Pak pulls AD1 low.
+static inline uint16_t ndsGbaSlotRom(const struct NDS* nds, uint32_t address, uint16_t exmem) {
+	uint16_t half;
+	switch ((exmem >> 2) & 3) {
+	case 3:
+		half = 0xFFFF;
+		break;
+	case 0:
+		half = (uint16_t) ((address >> 1) | 0xFE08);
+		break;
+	default:
+		half = (uint16_t) (address >> 1);
+		break;
+	}
+	return nds->rumblePak ? (uint16_t) (half & 0xFFFD) : half;
+}
 
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the
 // time, from frame NDS_TRACE_FRAME on, for NDS_TRACE_COUNT instructions.

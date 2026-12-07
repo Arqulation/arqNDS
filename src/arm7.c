@@ -75,9 +75,9 @@ static uint32_t gbaSlot7(const struct NDS* nds, uint32_t address, int size) {
 	if ((address >> 24) >= 0x0A) {
 		return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
 	}
-	uint32_t half = (address >> 1) & 0xFFFF;
+	uint16_t const half = ndsGbaSlotRom(nds, address & ~1u, nds->io7.exmem);
 	if (size == 4) {
-		return half | ((half + 1) & 0xFFFF) << 16;
+		return half | (uint32_t) ndsGbaSlotRom(nds, (address & ~1u) + 2, nds->io7.exmem) << 16;
 	}
 	return size == 2 ? half : (address & 1) ? half >> 8 : half & 0xFF;
 }
@@ -155,6 +155,15 @@ void ndsWrite7(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	case 0x04:
 		io7Write(nds, address, value, size);
+		return;
+	case 0x08:
+	case 0x09:
+		if ((nds->io9.exmem & 0x80) && size > 1) {
+			ndsGbaSlotWrite(nds, value);
+			if (size == 4) {
+				ndsGbaSlotWrite(nds, value >> 16);
+			}
+		}
 		return;
 	case 0x06:
 		// VRAM given to the ARM7 takes byte writes too.

@@ -28,6 +28,8 @@
 //   --save-state F FILE    a save state of the machine after F frames
 //   --load-state FILE      starts from a save state (at its frame) instead of the game's start
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
+//   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
+//   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
 
 static uint8_t* readFile(const char* path, size_t* size) {
 	FILE* f = fopen(path, "rb");
@@ -174,7 +176,8 @@ int main(int argc, char** argv) {
 	const char* prefix = NULL;
 	const char* keys = NULL;
 	const char* touch = NULL;
-	bool hash = false, status = false, fast = false;
+	const char* blow = NULL;
+	bool hash = false, status = false, fast = false, rumble = false;
 	int language = NDS_LANGUAGE_AUTO;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
@@ -195,6 +198,8 @@ int main(int argc, char** argv) {
 			hash = true;
 		} else if (!strcmp(argv[i], "--keys") && i + 1 < argc) {
 			keys = addToList(keys, argv[++i]);
+		} else if (!strcmp(argv[i], "--blow") && i + 1 < argc) {
+			blow = addToList(blow, argv[++i]);
 		} else if (!strcmp(argv[i], "--touch") && i + 1 < argc) {
 			touch = addToList(touch, argv[++i]);
 		} else if ((!strcmp(argv[i], "--dump9") || !strcmp(argv[i], "--dump7")) && i + 3 < argc) {
@@ -228,6 +233,8 @@ int main(int argc, char** argv) {
 			fast = true;
 		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
 			language = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--rumble")) {
+			rumble = true;
 		}
 	}
 	if (!bios9 || !bios7 || !firmware || !rom) {
@@ -238,6 +245,7 @@ int main(int argc, char** argv) {
 	if (nds) {
 		ndsSetFast(nds, fast);
 		ndsSetLanguage(nds, language);
+		ndsSetRumblePak(nds, rumble);
 	}
 	if (!nds || !ndsLoadSystem(nds, bios9, bios7, firmware, nf) || !ndsLoadGame(nds, rom, nr)) {
 		fprintf(stderr, "can't load\n");
@@ -354,6 +362,25 @@ int main(int argc, char** argv) {
 			}
 		}
 		ndsSetTouch(nds, touching, tx, ty);
+		bool blowing = false;
+		for (const char* p = blow; p && *p;) {
+			long start = strtol(p, (char**) &p, 10);
+			long len = strtol(p + 1, (char**) &p, 10);
+			blowing |= f >= start && f < start + len;
+			if (*p == ',') {
+				++p;
+			}
+		}
+		if (blowing) {
+			// Noise as loud as the microphone takes, from a fixed generator so runs repeat.
+			static int16_t noise[600];
+			static uint32_t seed = 1;
+			for (int i = 0; i < 600; ++i) {
+				seed = seed * 1103515245u + 12345u;
+				noise[i] = (int16_t) ((int32_t) (seed >> 16 & 0xFFFF) - 0x8000);
+			}
+			ndsSetMicrophone(nds, noise, 600);
+		}
 		ndsRunFrame(nds);
 		if (wav) {
 			fwrite(nds->audio, 4, (size_t) nds->audioCount, wav);
@@ -385,6 +412,9 @@ int main(int argc, char** argv) {
 	}
 	if (status) {
 		printf("arm9 pc %08x cpsr %08x halted %d | arm7 pc %08x cpsr %08x halted %d | frame %u | undef9 %u undef7 %u abort9 %u | save %d\n", nds->arm9.r[15], nds->arm9.cpsr, nds->arm9.halted, nds->arm7.r[15], nds->arm7.cpsr, nds->arm7.halted, nds->frame, nds->undefined9, nds->undefined7, nds->aborts9, nds->cart ? (int) nds->cart->saveType : -1);
+	}
+	if (rumble) {
+		printf("rumble switches %u\n", ndsRumble(nds));
 	}
 	if (wav) {
 		// The mixer runs at the bus clock / 1024.

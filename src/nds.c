@@ -263,6 +263,7 @@ void ndsReset(struct NDS* nds) {
 	bool fast = nds->fast;
 	int fastSlice = nds->fastSlice;
 	int language = nds->language;
+	bool rumblePak = nds->rumblePak;
 	uint8_t settings[sizeof(nds->userSettings)];
 	memcpy(settings, nds->userSettings, sizeof(settings));
 	uint8_t bios9[SIZE_BIOS9];
@@ -292,6 +293,7 @@ void ndsReset(struct NDS* nds) {
 	nds->fast = fast;
 	nds->fastSlice = fastSlice;
 	nds->language = language;
+	nds->rumblePak = rumblePak;
 	memcpy(nds->userSettings, settings, sizeof(settings));
 	if (nds->fast && !nds->jit) {
 		jitCreate(nds);
@@ -384,6 +386,23 @@ void ndsSetLanguage(struct NDS* nds, int language) {
 	nds->language = language >= NDS_LANGUAGE_JAPANESE && language <= NDS_LANGUAGE_CHINESE ? language : NDS_LANGUAGE_AUTO;
 }
 
+void ndsSetRumblePak(struct NDS* nds, bool inserted) {
+	nds->rumblePak = inserted;
+}
+
+uint32_t ndsRumble(const struct NDS* nds) {
+	return nds->rumbleSwitches;
+}
+
+// The Rumble Pak latches data bit 1 (its AD1 line) on each write ("DS Cart Rumble Pak").
+void ndsGbaSlotWrite(struct NDS* nds, uint32_t value) {
+	uint8_t const latch = (value >> 1) & 1;
+	if (nds->rumblePak && !nds->dsiMode && latch != nds->rumbleLatch) {
+		nds->rumbleLatch = latch;
+		nds->rumbleSwitches++;
+	}
+}
+
 void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {
 	nds->keys = keys & 0x3FF;
 	nds->extKeys = (nds->extKeys & ~0x03) | (extKeys & 0x03);
@@ -413,6 +432,14 @@ void ndsSetTouch(struct NDS* nds, bool touching, int x, int y) {
 	nds->touchY = (uint16_t) (y < 0 ? 0 : y > 191 ? 191 : y);
 	// Pen down shows in EXTKEYIN bit 6.
 	nds->extKeys = touching ? (nds->extKeys & ~0x40) : (nds->extKeys | 0x40);
+}
+
+void ndsSetMicrophone(struct NDS* nds, const int16_t* samples, int count) {
+	int const room = (int) (sizeof(nds->mic) / sizeof(nds->mic[0]));
+	nds->micCount = !samples || count < 0 ? 0 : count > room ? room : count;
+	if (nds->micCount) {
+		memcpy(nds->mic, samples, (size_t) nds->micCount * sizeof(nds->mic[0]));
+	}
 }
 
 static void lineStart(struct NDS* nds, int64_t when) {
@@ -559,6 +586,7 @@ static void runEvents(struct NDS* nds) {
 void ndsRunFrame(struct NDS* nds) {
 	nds->frameDone = false;
 	nds->audioCount = 0;
+	nds->micStart = nds->now;
 	while (!nds->frameDone) {
 		int64_t target = nds->now + (nds->jit ? nds->fastSlice : SLICE);
 		if (nds->nextEvent < target) {
@@ -573,6 +601,8 @@ void ndsRunFrame(struct NDS* nds) {
 		runEvents(nds);
 	}
 	video2dSync(nds);
+	// The frontend gives each frame its own sound.
+	nds->micCount = 0;
 }
 
 static FILE* traceFiles[2];

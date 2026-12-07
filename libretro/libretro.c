@@ -57,6 +57,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		{ { "auto", "Auto" }, { "japanese", "Japanese" }, { "english", "English" }, { "french", "French" }, { "german", "German" },
 			{ "italian", "Italian" }, { "spanish", "Spanish" }, { "chinese", "Chinese" }, { NULL, NULL } },
 		"auto" },
+	{ "arq_nds_slot2", "GBA Slot", NULL,
+		"What is in the GBA slot for DS games. A Rumble Pak shakes the controller when a game that knows it "
+		"switches its motor. Applies on Restart.",
+		NULL, "system", { { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { NULL, NULL } }, "empty" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them.",
 		NULL, "video",
@@ -71,6 +75,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The right stick moves a cursor over the bottom screen, and R2 or R3 touches where it points. A mouse or "
 		"a touchscreen touches too, whatever this is.",
 		NULL, "input", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
+	{ "arq_nds_mic", "Microphone", NULL,
+		"What the console's microphone hears. Holding L3 blows into it, for games that ask for a breath. Host "
+		"Microphone also passes on the frontend's microphone, for games that listen for words or sounds.",
+		NULL, "input", { { "button", "L3 Only" }, { "host", "Host Microphone" }, { NULL, NULL } }, "button" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { optionCategories, optionDefinitions };
@@ -86,6 +94,74 @@ static int language(void) {
 		{ "spanish", NDS_LANGUAGE_SPANISH }, { "chinese", NDS_LANGUAGE_CHINESE },
 	};
 	return optionChoice(environ_cb, "arq_nds_language", choices, sizeof(choices) / sizeof(choices[0]), NDS_LANGUAGE_AUTO);
+}
+
+static bool rumblePak(void) {
+	return optionIs(environ_cb, "arq_nds_slot2", "rumble");
+}
+
+// The controller's rumble, on while the Rumble Pak's motor switched during the frame.
+static struct retro_rumble_interface rumble;
+static uint32_t rumbleSeen;
+static bool rumbling;
+
+static void updateRumble(void) {
+	uint32_t const now = ndsRumble(nds);
+	bool const on = now != rumbleSeen;
+	rumbleSeen = now;
+	if (on != rumbling && rumble.set_rumble_state) {
+		rumble.set_rumble_state(0, RETRO_RUMBLE_STRONG, on ? 0xFFFF : 0);
+		rumble.set_rumble_state(0, RETRO_RUMBLE_WEAK, on ? 0xFFFF : 0);
+	}
+	rumbling = on;
+}
+
+// The microphone: the frontend's, when it has one and the option asks for it, and L3 held as a
+// breath of noise.
+static struct retro_microphone_interface micInterface;
+static retro_microphone_t* mic;
+static uint32_t micSeed = 1;
+static int64_t micOwed;
+
+static void micOpen(void) {
+	bool const want = optionIs(environ_cb, "arq_nds_mic", "host");
+	if (want && !mic && micInterface.open_mic) {
+		retro_microphone_params_t params = { NDS_MIC_RATE };
+		mic = micInterface.open_mic(&params);
+		if (mic) {
+			micInterface.set_mic_state(mic, true);
+		}
+	} else if (!want && mic) {
+		micInterface.close_mic(mic);
+		mic = NULL;
+	}
+}
+
+static void micClose(void) {
+	if (mic) {
+		micInterface.close_mic(mic);
+		mic = NULL;
+	}
+}
+
+static void feedMicrophone(bool blowing) {
+	// NDS_MIC_RATE samples a second, at the console's 59.83 frames a second: 547 or 548 a frame.
+	static int16_t samples[1024];
+	micOwed += (int64_t) NDS_MIC_RATE * NDS_CYCLES_PER_FRAME;
+	int const count = (int) (micOwed / (2 * (int64_t) NDS_BUS_HZ));
+	micOwed -= (int64_t) count * 2 * NDS_BUS_HZ;
+	int got = mic ? micInterface.read_mic(mic, samples, (size_t) count) : 0;
+	for (int i = got < 0 ? 0 : got; i < count; ++i) {
+		samples[i] = 0;
+	}
+	if (blowing) {
+		for (int i = 0; i < count; ++i) {
+			micSeed = micSeed * 1103515245u + 12345u;
+			int const v = samples[i] + (int) ((micSeed >> 16) & 0xFFFF) - 0x8000;
+			samples[i] = (int16_t) (v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+		}
+	}
+	ndsSetMicrophone(nds, samples, count);
 }
 
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
@@ -518,6 +594,18 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (nds) {
 		ndsSetFast(nds, fastMode());
 		ndsSetLanguage(nds, language());
+		ndsSetRumblePak(nds, rumblePak());
+		if (!environ_cb(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble)) {
+			rumble.set_rumble_state = NULL;
+		}
+		rumbleSeen = 0;
+		rumbling = false;
+		memset(&micInterface, 0, sizeof(micInterface));
+		micInterface.interface_version = RETRO_MICROPHONE_INTERFACE_VERSION;
+		if (!environ_cb(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface)) {
+			memset(&micInterface, 0, sizeof(micInterface));
+		}
+		micOwed = 0;
 	}
 	bool ok = nds && ndsLoadSystem(nds, bios9, bios7, firmware, nf) && ndsLoadGame(nds, rom, nr);
 	free(bios9);
@@ -596,6 +684,12 @@ void retro_unload_game(void) {
 	if (ndsSaveWrites(nds) != saveWritten) {
 		writeSaves();
 	}
+	if (rumbling && rumble.set_rumble_state) {
+		rumble.set_rumble_state(0, RETRO_RUMBLE_STRONG, 0);
+		rumble.set_rumble_state(0, RETRO_RUMBLE_WEAK, 0);
+	}
+	rumbling = false;
+	micClose();
 	ndsDestroy(nds);
 	nds = NULL;
 }
@@ -606,7 +700,9 @@ void retro_reset(void) {
 			writeSaves();
 		}
 		ndsSetLanguage(nds, language());
+		ndsSetRumblePak(nds, rumblePak());
 		ndsReset(nds);
+		rumbleSeen = 0;
 		saveSeen = saveWritten = ndsSaveWrites(nds);
 	}
 }
@@ -657,7 +753,10 @@ void retro_run(void) {
 	touch(&touching, &tx, &ty);
 	ndsSetKeys(nds, keys, ext);
 	ndsSetTouch(nds, touching, tx, ty);
+	micOpen();
+	feedMicrophone(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) != 0);
 	ndsRunFrame(nds);
+	updateRumble();
 	compose();
 	video_cb(out, outW, outH, outW * sizeof(uint32_t));
 	if (nds->audioCount) {
@@ -690,7 +789,12 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	return nds && ndsLoadState(nds, data, size);
+	if (!nds || !ndsLoadState(nds, data, size)) {
+		return false;
+	}
+	// The motor's count comes from the state: no rumble for the jump.
+	rumbleSeen = ndsRumble(nds);
+	return true;
 }
 
 void retro_cheat_reset(void) {

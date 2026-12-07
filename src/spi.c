@@ -178,6 +178,18 @@ static uint16_t calibrated(const uint8_t* settings, bool y, int screen) {
 	return (uint16_t) (adc < 0 ? 0 : adc > 0xFFF ? 0xFFF : adc);
 }
 
+// The microphone (the AUX channel) through its amplifier, power manager register 2 bit 0: the
+// frontend's sound at this moment of the frame, around the middle of the range.
+static uint16_t microphone(const struct NDS* nds) {
+	if (!(nds->pmRegs[2] & 1)) {
+		return 0x800;
+	}
+	int64_t const t = (nds->arm7.time > nds->now ? nds->arm7.time : nds->now) - nds->micStart;
+	int64_t const at = t < 0 ? 0 : t * NDS_MIC_RATE / (2 * (int64_t) NDS_BUS_HZ);
+	int const sample = at < nds->micCount ? nds->mic[at] : 0;
+	return (uint16_t) (0x800 + sample / 16);
+}
+
 // A conversion on one channel, as 12 bits.
 static uint16_t convert(struct NDS* nds, int channel) {
 	uint8_t settings[0x70];
@@ -195,8 +207,7 @@ static uint16_t convert(struct NDS* nds, int channel) {
 	case 4:
 		return nds->touching ? 0xE00 : 0xFFF;
 	case 6:
-		// The microphone at rest.
-		return 0x800;
+		return microphone(nds);
 	case 0:
 		return 0x34C;
 	case 7:
