@@ -152,15 +152,7 @@ uint8_t* ndsGetSave(struct NDS* nds, int which, size_t* size) {
 	return copy;
 }
 
-void ndsSchedule(struct NDS* nds, enum Event event, int64_t when) {
-	nds->events[event] = when;
-	if (when < nds->nextEvent) {
-		nds->nextEvent = when;
-	}
-}
-
-void ndsUnschedule(struct NDS* nds, enum Event event) {
-	nds->events[event] = INT64_MAX;
+static void nextEvent(struct NDS* nds) {
 	int64_t next = INT64_MAX;
 	for (int i = 0; i < EV_COUNT; ++i) {
 		if (nds->events[i] < next) {
@@ -168,6 +160,22 @@ void ndsUnschedule(struct NDS* nds, enum Event event) {
 		}
 	}
 	nds->nextEvent = next;
+}
+
+void ndsSchedule(struct NDS* nds, enum Event event, int64_t when) {
+	int64_t const old = nds->events[event];
+	nds->events[event] = when;
+	if (when < nds->nextEvent) {
+		nds->nextEvent = when;
+	} else if (old == nds->nextEvent && when > old) {
+		// The earliest event moved later: another may now be first.
+		nextEvent(nds);
+	}
+}
+
+void ndsUnschedule(struct NDS* nds, enum Event event) {
+	nds->events[event] = INT64_MAX;
+	nextEvent(nds);
 }
 
 bool ndsIrqLine9(const struct NDS* nds) {
