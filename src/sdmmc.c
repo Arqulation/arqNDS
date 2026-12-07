@@ -447,8 +447,12 @@ static uint16_t read16(struct NDS* nds, uint32_t a) {
 	case 0x0A:
 		return sd->blockCountLeft ? sd->blockCountLeft : sd->blockCount;
 	case 0x1C: {
-		// The eMMC is always there and writable; DATA0 high when idle.
-		uint32_t s = sd->irqStatus | SD_INSERTED | SD_WRITABLE | (1u << 23);
+		// The eMMC (port 1) is always there and writable; the SD slot (port 0) is empty. DATA0 high
+		// when idle.
+		uint32_t s = sd->irqStatus | (1u << 23);
+		if (sd->portSelect & 1) {
+			s |= SD_INSERTED | SD_WRITABLE;
+		}
 		if (!sd->busy) {
 			s |= 1u << 29;
 		}
