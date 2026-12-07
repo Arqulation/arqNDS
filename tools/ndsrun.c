@@ -211,6 +211,11 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "can't load\n");
 		return 1;
 	}
+	// The emulator keeps its own copy of the game.
+	free(rom);
+	free(bios9);
+	free(bios7);
+	free(firmware);
 	// DSi titles run in DSi mode with the DSi files from the same folder.
 	size_t d9, d7, df, dn;
 	uint8_t* dsi9 = systemFile(argv[1], "dsi_bios9.bin", &d9);
