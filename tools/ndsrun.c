@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#define _POSIX_C_SOURCE 200809L
 #include "nds.h"
 #include "dsi.h"
 
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // Runs a game without a frontend: ndsrun <bios dir> <game.nds> <frames> [options]
 //   --ppm-every N PREFIX   both screens (top over bottom) every N frames, as PREFIX-FFFFF.ppm
@@ -30,6 +32,19 @@
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
+//   --time                 how long each frame took to run: the mean, median, 95th percentile and worst
+//   --time-from F          the same, counting only frames from F on (past a game's start)
+
+static double milliseconds(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double) t.tv_sec * 1e3 + (double) t.tv_nsec / 1e6;
+}
+
+static int compareTimes(const void* a, const void* b) {
+	double const x = *(const double*) a, y = *(const double*) b;
+	return (x > y) - (x < y);
+}
 
 static uint8_t* readFile(const char* path, size_t* size) {
 	FILE* f = fopen(path, "rb");
@@ -177,7 +192,8 @@ int main(int argc, char** argv) {
 	const char* keys = NULL;
 	const char* touch = NULL;
 	const char* blow = NULL;
-	bool hash = false, status = false, fast = false, rumble = false;
+	bool hash = false, status = false, fast = false, rumble = false, timing = false;
+	long timeFrom = 0;
 	int language = NDS_LANGUAGE_AUTO;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
@@ -235,6 +251,11 @@ int main(int argc, char** argv) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
 			rumble = true;
+		} else if (!strcmp(argv[i], "--time")) {
+			timing = true;
+		} else if (!strcmp(argv[i], "--time-from") && i + 1 < argc) {
+			timing = true;
+			timeFrom = atol(argv[++i]);
 		}
 	}
 	if (!bios9 || !bios7 || !firmware || !rom) {
@@ -305,6 +326,8 @@ int main(int argc, char** argv) {
 		free(state);
 		first = (long) nds->frame;
 	}
+	double* times = timing && frames >= first ? malloc((size_t) (frames - first + 1) * sizeof(double)) : NULL;
+	size_t timed = 0;
 	for (long f = first; f <= frames; ++f) {
 		if (stateOut && f == stateAt) {
 			size_t const size = ndsStateSize(nds);
@@ -381,7 +404,11 @@ int main(int argc, char** argv) {
 			}
 			ndsSetMicrophone(nds, noise, 600);
 		}
+		double const start = times ? milliseconds() : 0;
 		ndsRunFrame(nds);
+		if (times && f >= timeFrom) {
+			times[timed++] = milliseconds() - start;
+		}
 		if (wav) {
 			fwrite(nds->audio, 4, (size_t) nds->audioCount, wav);
 			wavBytes += (uint32_t) nds->audioCount * 4;
@@ -416,6 +443,16 @@ int main(int argc, char** argv) {
 	if (rumble) {
 		printf("rumble switches %u\n", ndsRumble(nds));
 	}
+	if (times && timed) {
+		double total = 0;
+		for (size_t i = 0; i < timed; ++i) {
+			total += times[i];
+		}
+		qsort(times, timed, sizeof(double), compareTimes);
+		printf("time %zu frames %.3f s: mean %.2f ms, median %.2f, p95 %.2f, worst %.2f\n", timed, total / 1e3, total / (double) timed,
+			times[timed / 2], times[timed * 95 / 100], times[timed - 1]);
+	}
+	free(times);
 	if (wav) {
 		// The mixer runs at the bus clock / 1024.
 		uint32_t rate = NDS_BUS_HZ / 1024;
