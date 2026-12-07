@@ -82,8 +82,8 @@ struct Cart {
 	bool infrared;
 	int irMode;
 	int irStep;
-	// A DSi title's public.sav and private.sav from save files (of the header's sizes), put on the
-	// eMMC at the next boot.
+	// A DSiware title's public.sav and private.sav from save files (of the header's sizes), put on
+	// the eMMC at the next boot.
 	uint8_t* dsiSave[2];
 };
 
@@ -91,6 +91,12 @@ bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);
 void cartUnload(struct NDS*);
 // Copies the boot code into memory and sets up what the BIOS and firmware leave behind.
 void cartDirectBoot(struct NDS*);
+// What the firmware or the DSi launcher leaves about a card it started, at base + 800h-887h and
+// base + C00h-C41h (base 27FF000h on the DS, 2FFF000h in DSi mode), and the card in its data mode.
+void cartBootInfo(struct NDS*, uint32_t base);
+// A DSi title installed on the eMMC rather than on a game card: its saves are public.sav and
+// private.sav, not a backup chip.
+bool cartDsiWare(const struct Cart*);
 // Decrypts a secure area (the 2K at ROM 4000h) with KEY1; false when "encryObj" doesn't come out.
 bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area);
 // The backup chip's contents, or a NAND card's read/write region. A save file's size picks the

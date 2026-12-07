@@ -216,6 +216,10 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	if (!cart->isNand) {
 		cart->chipId = 0xC2 | sizeByte << 8 | (megabytes >= 128 ? 0x80000000u : 0);
 	}
+	// DSi cartridges (unit code bit 1, DSi-enhanced or DSi-only) set the ID's DSi flag, bit 30.
+	if (rom[0x12] & 2) {
+		cart->chipId |= 0x40000000u;
+	}
 	cart->saveType = SAVE_UNKNOWN;
 	nds->cart = cart;
 	return true;
@@ -266,23 +270,35 @@ void cartDirectBoot(struct NDS* nds) {
 	for (int i = 0; i < 0x170; i += 4) {
 		ndsWrite9(nds, 0x027FFE00 + i, read32(h + i), 4);
 	}
-	ndsWrite9(nds, 0x027FF800, cart->chipId, 4);
-	ndsWrite9(nds, 0x027FF804, cart->chipId, 4);
-	ndsWrite9(nds, 0x027FF808, read32(h + 0x15C) >> 16 | (uint32_t) (h[0x6C] | h[0x6D] << 8) << 16, 4);
-	ndsWrite9(nds, 0x027FF810, 0x0000FFFF, 4);
-	ndsWrite9(nds, 0x027FF850, 0x5835, 2);
-	ndsWrite9(nds, 0x027FF880, 7, 4);
-	ndsWrite9(nds, 0x027FF884, 6, 4);
-	ndsWrite9(nds, 0x027FFC00, cart->chipId, 4);
-	ndsWrite9(nds, 0x027FFC04, cart->chipId, 4);
-	ndsWrite9(nds, 0x027FFC08, read32(h + 0x15C) >> 16 | (uint32_t) (h[0x6C] | h[0x6D] << 8) << 16, 4);
-	ndsWrite9(nds, 0x027FFC10, 0x5835, 2);
-	ndsWrite9(nds, 0x027FFC40, 1, 2);
+	cartBootInfo(nds, 0x027FF000);
 	ndsWrite9(nds, 0x027FFE24, read32(h + 0x24), 4);
 	ndsWrite9(nds, 0x027FFE34, read32(h + 0x34), 4);
+}
+
+void cartBootInfo(struct NDS* nds, uint32_t base) {
+	struct Cart* cart = nds->cart;
+	const uint8_t* h = cart->rom;
+	ndsWrite9(nds, base + 0x800, cart->chipId, 4);
+	ndsWrite9(nds, base + 0x804, cart->chipId, 4);
+	ndsWrite9(nds, base + 0x808, read32(h + 0x15C) >> 16 | (uint32_t) (h[0x6C] | h[0x6D] << 8) << 16, 4);
+	ndsWrite9(nds, base + 0x810, 0x0000FFFF, 4);
+	ndsWrite9(nds, base + 0x850, 0x5835, 2);
+	ndsWrite9(nds, base + 0x880, 7, 4);
+	ndsWrite9(nds, base + 0x884, 6, 4);
+	ndsWrite9(nds, base + 0xC00, cart->chipId, 4);
+	ndsWrite9(nds, base + 0xC04, cart->chipId, 4);
+	ndsWrite9(nds, base + 0xC08, read32(h + 0x15C) >> 16 | (uint32_t) (h[0x6C] | h[0x6D] << 8) << 16, 4);
+	ndsWrite9(nds, base + 0xC10, 0x5835, 2);
+	// The boot indicator: started from the card.
+	ndsWrite9(nds, base + 0xC40, 1, 2);
 	// The card is left in its main data mode, at the header's data transfer setting.
 	cart->romControl = (read32(h + 0x60) & ~0x80800000u) | 0x20000000;
 	cart->auxSpiControl = 0;
+}
+
+bool cartDsiWare(const struct Cart* cart) {
+	// Unit code 03h (DSi only), and a title ID whose file type (header 234h) isn't 00h, the game card.
+	return cart->rom[0x12] == 3 && cart->rom[0x234] != 0;
 }
 
 // The ROM as command B7 reads it: 0..7FFFh is not readable and redirects to 8000h + (addr AND

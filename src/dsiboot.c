@@ -802,11 +802,12 @@ void dsiDirectBoot(struct NDS* nds) {
 	dsi->soundExt = 0x8008;
 	dsi->tscDsiMode = h[0x1BF] & 1;
 
-	// The title on the eMMC.
+	// A DSiware title goes on the eMMC; a game card stays in the slot.
+	bool const card = !cartDsiWare(cart);
 	char appName[13] = "00000000.app";
 	struct Fat fat;
 	bool const haveFat = fatOpen(&fat, dsi, now);
-	if (haveFat && !installTitle(&fat, cart, appName)) {
+	if (haveFat && !card && !installTitle(&fat, cart, appName)) {
 		fprintf(stderr, "arqNDS: the title couldn't be installed on the eMMC\n");
 	}
 
@@ -830,12 +831,19 @@ void dsiDirectBoot(struct NDS* nds) {
 	loadArea(nds, cart, read32(h + 0x1D0), read32(h + 0x1DC), read32(h + 0x1D8), false);
 	modcrypt(nds, h);
 
-	// Headers: the DSi header at 2FFE000h, the short one at 2FFFE00h; no cartridge in the slot.
+	// Headers: the DSi header at 2FFE000h, the short one at 2FFFE00h. A game card is left powered
+	// on in slot 1 (SCFG_MC: inserted, power state 2) with its chip ID and the boot indicator 1 as
+	// for a DS card; a DSiware title has the slot empty and the indicator 3.
 	putBytes(nds, 0x02FFE000, h, 0x1000);
 	putBytes(nds, 0x02FFFE00, h, 0x160);
 	static const uint8_t gbaHeader[12] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 	putBytes(nds, 0x02FFFC30, gbaHeader, 12);
-	put8(nds, 0x02FFFC40, 3);
+	if (card) {
+		cartBootInfo(nds, 0x02FFF000);
+		dsi->scfgCard = 0x0018;
+	} else {
+		put8(nds, 0x02FFFC40, 3);
+	}
 
 	// eMMC information at 2FFD7BCh: CID, CSD, OCR, SCR, RCA 1, MMC, the card in "tran" state, the
 	// controller settings, device 1.

@@ -104,7 +104,7 @@ bool ndsLoadGame(struct NDS* nds, const uint8_t* rom, size_t size) {
 }
 
 static bool dsiTitle(const struct NDS* nds) {
-	return nds->cart && nds->cart->rom[0x12] == 3;
+	return nds->cart && cartDsiWare(nds->cart);
 }
 
 bool ndsSetSave(struct NDS* nds, int which, const uint8_t* data, size_t size) {
