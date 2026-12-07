@@ -55,6 +55,7 @@ struct NDS* ndsCreate(void) {
 	nds->decoded9 = ndsDecodeSlots();
 	nds->decoded7 = ndsDecodeSlots();
 	nds->audioCapacity = 4096;
+	nds->language = NDS_LANGUAGE_AUTO;
 	nds->audio = calloc((size_t) nds->audioCapacity * 2, sizeof(int16_t));
 	if (!nds->decoded9 || !nds->decoded7 || !nds->main || !nds->vram || !nds->screenTop || !nds->screenBottom || !nds->cp15.cachable || !nds->gpu3d || !nds->spu || !nds->audio) {
 		ndsDestroy(nds);
@@ -100,6 +101,7 @@ bool ndsLoadSystem(struct NDS* nds, const uint8_t* bios9, const uint8_t* bios7, 
 	memcpy(nds->bios9, bios9, SIZE_BIOS9);
 	memcpy(nds->bios7, bios7, SIZE_BIOS7);
 	memcpy(nds->firmware, firmware, SIZE_FIRMWARE);
+	memcpy(nds->userSettings, firmwareUserSettings(nds->firmware, SIZE_FIRMWARE), sizeof(nds->userSettings));
 	return true;
 }
 
@@ -220,11 +222,14 @@ void ndsRequestIrq7Ext(struct NDS* nds, uint32_t flags2) {
 	wake(nds);
 }
 
-// The firmware's user settings at 27FFC80h: the newer of its two copies at 3FE00h and 3FF00h, by
-// update counter ("DS Firmware User Settings").
+// The firmware's user settings, with the language asked for, and at 27FFC80h the newer of the two
+// copies by update counter ("DS Firmware User Settings").
 static void userSettings(struct NDS* nds) {
-	uint32_t const base = (uint32_t) (nds->firmware[0x20] | nds->firmware[0x21] << 8) * 8;
-	const uint8_t* a = nds->firmware + ((base + 0x200 <= SIZE_FIRMWARE) ? base : 0x3FE00);
+	uint8_t* const a = firmwareUserSettings(nds->firmware, SIZE_FIRMWARE);
+	memcpy(a, nds->userSettings, sizeof(nds->userSettings));
+	if (nds->language != NDS_LANGUAGE_AUTO) {
+		firmwareSetLanguage(a, nds->language);
+	}
 	const uint8_t* b = a + 0x100;
 	uint16_t ca = a[0x70] | a[0x71] << 8;
 	uint16_t cb = b[0x70] | b[0x71] << 8;
@@ -256,6 +261,9 @@ void ndsReset(struct NDS* nds) {
 	struct Jit* jit = nds->jit;
 	bool fast = nds->fast;
 	int fastSlice = nds->fastSlice;
+	int language = nds->language;
+	uint8_t settings[sizeof(nds->userSettings)];
+	memcpy(settings, nds->userSettings, sizeof(settings));
 	uint8_t bios9[SIZE_BIOS9];
 	uint8_t bios7[SIZE_BIOS7];
 	memcpy(bios9, nds->bios9, sizeof(bios9));
@@ -282,6 +290,8 @@ void ndsReset(struct NDS* nds) {
 	nds->jit = jit;
 	nds->fast = fast;
 	nds->fastSlice = fastSlice;
+	nds->language = language;
+	memcpy(nds->userSettings, settings, sizeof(settings));
 	if (nds->fast && !nds->jit) {
 		jitCreate(nds);
 	} else if (!nds->fast && nds->jit) {
@@ -366,6 +376,10 @@ void ndsSetFast(struct NDS* nds, bool fast) {
 	nds->fast = fast;
 	const char* slice = getenv("NDS_FAST_SLICE");
 	nds->fastSlice = slice ? atoi(slice) : 512;
+}
+
+void ndsSetLanguage(struct NDS* nds, int language) {
+	nds->language = language >= NDS_LANGUAGE_JAPANESE && language <= NDS_LANGUAGE_CHINESE ? language : NDS_LANGUAGE_AUTO;
 }
 
 void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {

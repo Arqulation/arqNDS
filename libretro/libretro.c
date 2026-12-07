@@ -49,6 +49,14 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"recompiled code a few hundred cycles at a time: several times faster, and a game that depends on fine "
 		"timing between the processors may behave a little differently.",
 		NULL, "system", { { "Fast", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
+	{ "arq_nds_language", "Language", NULL,
+		"The language in the console's settings, which most games show their text in. Auto keeps the "
+		"firmware's own, except that a DSi title made only for other regions gets its region's language. "
+		"Applies on Restart.",
+		NULL, "system",
+		{ { "auto", "Auto" }, { "japanese", "Japanese" }, { "english", "English" }, { "french", "French" }, { "german", "German" },
+			{ "italian", "Italian" }, { "spanish", "Spanish" }, { "chinese", "Chinese" }, { NULL, NULL } },
+		"auto" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them.",
 		NULL, "video",
@@ -69,6 +77,15 @@ static struct retro_core_options_v2 options = { optionCategories, optionDefiniti
 
 static bool fastMode(void) {
 	return !optionIs(environ_cb, "arq_nds_mode", "Exact");
+}
+
+static int language(void) {
+	static const struct OptionChoice choices[] = {
+		{ "auto", NDS_LANGUAGE_AUTO }, { "japanese", NDS_LANGUAGE_JAPANESE }, { "english", NDS_LANGUAGE_ENGLISH },
+		{ "french", NDS_LANGUAGE_FRENCH }, { "german", NDS_LANGUAGE_GERMAN }, { "italian", NDS_LANGUAGE_ITALIAN },
+		{ "spanish", NDS_LANGUAGE_SPANISH }, { "chinese", NDS_LANGUAGE_CHINESE },
+	};
+	return optionChoice(environ_cb, "arq_nds_language", choices, sizeof(choices) / sizeof(choices[0]), NDS_LANGUAGE_AUTO);
 }
 
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
@@ -500,6 +517,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	nds = ndsCreate();
 	if (nds) {
 		ndsSetFast(nds, fastMode());
+		ndsSetLanguage(nds, language());
 	}
 	bool ok = nds && ndsLoadSystem(nds, bios9, bios7, firmware, nf) && ndsLoadGame(nds, rom, nr);
 	free(bios9);
@@ -587,6 +605,7 @@ void retro_reset(void) {
 		if (ndsSaveWrites(nds) != saveWritten) {
 			writeSaves();
 		}
+		ndsSetLanguage(nds, language());
 		ndsReset(nds);
 		saveSeen = saveWritten = ndsSaveWrites(nds);
 	}

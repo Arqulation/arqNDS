@@ -257,6 +257,8 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	nds->jit = live->jit;
 	nds->fast = live->fast;
 	nds->fastSlice = live->fastSlice;
+	nds->language = live->language;
+	memcpy(nds->userSettings, live->userSettings, sizeof(nds->userSettings));
 	nds->jitUntil = 0;
 	nds->jitExit = false;
 	memcpy(nds->bios9, live->bios9, sizeof(nds->bios9));

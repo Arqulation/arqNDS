@@ -338,6 +338,11 @@ struct NDS {
 	bool rtcReading;
 	int64_t rtcBase;
 
+	// The language ndsReset sets in the firmware (ndsSetLanguage), and the firmware's user settings
+	// as loaded, which each reset starts from.
+	int language;
+	uint8_t userSettings[0x200];
+
 	struct Gpu3D* gpu3d;
 	struct Spu* spu;
 
@@ -439,6 +444,21 @@ static inline void ndsCodeWritten(struct NDS* nds, int page, uint32_t offset) {
 // switches a running game).
 void ndsSetFast(struct NDS*, bool fast);
 
+// The language in the firmware's user settings, which games show their text in; ndsReset sets it.
+// NDS_LANGUAGE_AUTO leaves the console's own, except that a DSi title made only for other regions
+// than the console's, none of which offers that language, gets its first region's language.
+enum {
+	NDS_LANGUAGE_AUTO = -1,
+	NDS_LANGUAGE_JAPANESE,
+	NDS_LANGUAGE_ENGLISH,
+	NDS_LANGUAGE_FRENCH,
+	NDS_LANGUAGE_GERMAN,
+	NDS_LANGUAGE_ITALIAN,
+	NDS_LANGUAGE_SPANISH,
+	NDS_LANGUAGE_CHINESE,
+};
+void ndsSetLanguage(struct NDS*, int language);
+
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the
 // time, from frame NDS_TRACE_FRAME on, for NDS_TRACE_COUNT instructions.
 void ndsTrace(struct NDS*, const struct ArmCpu*, int which);
@@ -535,6 +555,11 @@ void video2dWindowLine(struct NDS*, int line);
 
 void spiWrite(struct NDS*, uint8_t value);
 void spiControlWrite(struct NDS*, uint16_t value);
+// The firmware's user settings ("DS Firmware User Settings"): two 100h-byte copies, at the header's
+// offset (20h, in units of 8 bytes) or in the last 200h bytes.
+uint8_t* firmwareUserSettings(uint8_t* firmware, uint32_t size);
+// Sets the language (NDS_LANGUAGE_*) in each intact copy of the user settings, with their CRCs.
+void firmwareSetLanguage(uint8_t* settings, int language);
 void rtcWrite(struct NDS*, uint8_t value);
 uint8_t rtcRead(struct NDS*);
 

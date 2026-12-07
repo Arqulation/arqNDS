@@ -13,6 +13,47 @@
 
 enum { DEV_POWER, DEV_FIRMWARE, DEV_TOUCH };
 
+uint8_t* firmwareUserSettings(uint8_t* firmware, uint32_t size) {
+	uint32_t const base = (uint32_t) (firmware[0x20] | firmware[0x21] << 8) * 8;
+	return firmware + (base + 0x200 <= size ? base : size - 0x200);
+}
+
+// The user settings' checksums: CRC16, starting from FFFFh.
+static uint16_t crc16(const uint8_t* data, uint32_t size) {
+	uint16_t crc = 0xFFFF;
+	for (uint32_t i = 0; i < size; ++i) {
+		crc ^= data[i];
+		for (int bit = 0; bit < 8; ++bit) {
+			crc = (crc & 1) ? (uint16_t) ((crc >> 1) ^ 0xA001) : (uint16_t) (crc >> 1);
+		}
+	}
+	return crc;
+}
+
+static void putCrc(uint8_t* at, uint16_t crc) {
+	at[0] = (uint8_t) crc;
+	at[1] = (uint8_t) (crc >> 8);
+}
+
+void firmwareSetLanguage(uint8_t* settings, int language) {
+	for (int i = 0; i < 2; ++i) {
+		uint8_t* u = settings + i * 0x100;
+		if (crc16(u, 0x70) != (u[0x72] | u[0x73] << 8)) {
+			continue;
+		}
+		// Entry 064h holds 0..5; for Chinese it holds English, and 075h the language.
+		u[0x64] = (uint8_t) ((u[0x64] & ~7) | (language < NDS_LANGUAGE_CHINESE ? language : NDS_LANGUAGE_ENGLISH));
+		putCrc(u + 0x72, crc16(u, 0x70));
+		// The DSi's and iQue's extended settings (074h is 01h): the language, and the mask of those
+		// the console offers, which then has it.
+		if (u[0x74] == 0x01 && crc16(u + 0x74, 0x8A) == (u[0xFE] | u[0xFF] << 8)) {
+			u[0x75] = (uint8_t) language;
+			u[0x76] |= (uint8_t) (1u << language);
+			putCrc(u + 0xFE, crc16(u + 0x74, 0x8A));
+		}
+	}
+}
+
 static uint8_t powerByte(struct NDS* nds, uint8_t value) {
 	if (!nds->pmHaveIndex) {
 		nds->pmIndex = value;

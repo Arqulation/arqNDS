@@ -26,6 +26,7 @@
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 //   --save-state F FILE    a save state of the machine after F frames
 //   --load-state FILE      starts from a save state (at its frame) instead of the game's start
+//   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 
 static uint8_t* readFile(const char* path, size_t* size) {
 	FILE* f = fopen(path, "rb");
@@ -157,6 +158,7 @@ int main(int argc, char** argv) {
 	const char* keys = NULL;
 	const char* touch = NULL;
 	bool hash = false, status = false, fast = false;
+	int language = NDS_LANGUAGE_AUTO;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
 	const char* cameraPaths[2] = { NULL, NULL };
@@ -207,6 +209,8 @@ int main(int argc, char** argv) {
 			status = true;
 		} else if (!strcmp(argv[i], "--fast")) {
 			fast = true;
+		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
+			language = atoi(argv[++i]);
 		}
 	}
 	if (!bios9 || !bios7 || !firmware || !rom) {
@@ -216,6 +220,7 @@ int main(int argc, char** argv) {
 	struct NDS* nds = ndsCreate();
 	if (nds) {
 		ndsSetFast(nds, fast);
+		ndsSetLanguage(nds, language);
 	}
 	if (!nds || !ndsLoadSystem(nds, bios9, bios7, firmware, nf) || !ndsLoadGame(nds, rom, nr)) {
 		fprintf(stderr, "can't load\n");

@@ -41,6 +41,7 @@ bool dsiLoadSystem(struct NDS* nds, const uint8_t* bios9, const uint8_t* bios7, 
 	memcpy(dsi->bios9, bios9, SIZE_DSI_BIOS);
 	memcpy(dsi->bios7, bios7, SIZE_DSI_BIOS);
 	memcpy(dsi->firmware, firmware, SIZE_DSI_FIRMWARE);
+	memcpy(dsi->userSettings, firmwareUserSettings(dsi->firmware, SIZE_DSI_FIRMWARE), sizeof(dsi->userSettings));
 	const uint8_t* footer = nand + nandSize - 0x40;
 	memcpy(dsi->cid, footer + 0x10, 16);
 	dsi->consoleId[0] = read32(footer + 0x20);

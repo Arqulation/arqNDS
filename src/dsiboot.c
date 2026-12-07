@@ -673,14 +673,44 @@ static uint8_t bcd(int v) {
 }
 
 // The user settings (DS Firmware User Settings), the newer of the two copies.
-static const uint8_t* userSettings(const struct NDS* nds) {
-	const uint8_t* fw = nds->dsi->firmware;
-	uint32_t const base = (uint32_t) (fw[0x20] | fw[0x21] << 8) * 8;
-	const uint8_t* a = fw + (base + 0x200 <= SIZE_DSI_FIRMWARE ? base : SIZE_DSI_FIRMWARE - 0x200);
+static const uint8_t* userSettings(struct NDS* nds) {
+	const uint8_t* a = firmwareUserSettings(nds->dsi->firmware, SIZE_DSI_FIRMWARE);
 	const uint8_t* b = a + 0x100;
 	uint16_t const ca = (uint16_t) (a[0x70] | a[0x71] << 8);
 	uint16_t const cb = (uint16_t) (b[0x70] | b[0x71] << 8);
 	return ((uint16_t) (cb - ca) & 0x7F) == 1 ? b : a;
+}
+
+// The language a DSi title starts with (ndsSetLanguage), or NDS_LANGUAGE_AUTO for the console's own.
+// With NDS_LANGUAGE_AUTO the console keeps its own unless the title is made only for other regions
+// ("DSi Cartridge Header" 1B0h) and none of them offers that language: then the title gets the first
+// region's language. What a region offers is its consoles' mask of languages (HWINFO_S 088h).
+static int titleLanguage(const struct NDS* nds, const uint8_t* h, int region, int language) {
+	if (nds->language != NDS_LANGUAGE_AUTO) {
+		return nds->language;
+	}
+	// Japan, the USA, Europe, Australia, China, Korea. Europe's (3Eh) and China's (42h) are GBATEK's,
+	// the USA's a US console's; Japan's and Australia's are taken as their one language, and Korea's
+	// isn't known.
+	static const uint8_t offered[6] = { 0x01, 0x26, 0x3E, 0x02, 0x42, 0x00 };
+	static const int8_t own[6] = {
+		NDS_LANGUAGE_JAPANESE, NDS_LANGUAGE_ENGLISH, NDS_LANGUAGE_ENGLISH, NDS_LANGUAGE_ENGLISH, NDS_LANGUAGE_CHINESE, NDS_LANGUAGE_AUTO,
+	};
+	uint32_t const regions = read32(h + 0x1B0);
+	if (region < 0 || region > 5 || language < 0 || language > 7 || (regions >> region & 1)) {
+		return NDS_LANGUAGE_AUTO;
+	}
+	for (int r = 0; r < 6; ++r) {
+		if ((regions >> r & 1) && (offered[r] >> language & 1)) {
+			return NDS_LANGUAGE_AUTO;
+		}
+	}
+	for (int r = 0; r < 6; ++r) {
+		if (regions >> r & 1) {
+			return own[r];
+		}
+	}
+	return NDS_LANGUAGE_AUTO;
 }
 
 static void modcrypt(struct NDS* nds, const uint8_t* h) {
@@ -872,13 +902,8 @@ void dsiDirectBoot(struct NDS* nds) {
 	put8(nds, 0x02FFD840, 1);
 	putBytes(nds, 0x02FFD850, h + 0x230, 8);
 
-	// User settings, Wifi address and channels from the SPI FLASH.
-	putBytes(nds, 0x02FFFC80, userSettings(nds), 0x70);
-	putBytes(nds, 0x02FFFCF4, dsi->firmware + 0x36, 6);
-	put8(nds, 0x02FFFCFA, 0x41);
-	put8(nds, 0x02FFFCFB, 0x10);
-
-	// System settings and hardware info from the eMMC.
+	// System settings and hardware info from the eMMC, with the console's language and region.
+	int language = NDS_LANGUAGE_AUTO, region = -1;
 	if (haveFat) {
 		uint32_t size;
 		uint8_t* cfg = systemFile(&fat, "SHARED1", "TWLCFG0", "TWLCFG1", &size);
@@ -887,11 +912,13 @@ void dsiDirectBoot(struct NDS* nds) {
 			for (uint32_t i = 0x20; i < 0x30; ++i) {
 				put8(nds, 0x02000400 + i, 0);
 			}
+			language = cfg[0x8E];
 		}
 		free(cfg);
 		uint8_t* hw = systemFile(&fat, "SYS", "HWINFO_S", NULL, &size);
 		if (hw && size >= 0xA0) {
 			putBytes(nds, 0x02FFFD68, hw + 0x88, 0x18);
+			region = hw[0x90];
 		}
 		free(hw);
 		hw = systemFile(&fat, "SYS", "HWINFO_N", NULL, &size);
@@ -901,6 +928,21 @@ void dsiDirectBoot(struct NDS* nds) {
 		free(hw);
 		fatClose(&fat);
 	}
+
+	// User settings, Wifi address and channels from the SPI FLASH. A language for the title goes into
+	// the user settings, the system settings and the console's languages.
+	uint8_t* const user = firmwareUserSettings(dsi->firmware, SIZE_DSI_FIRMWARE);
+	memcpy(user, dsi->userSettings, sizeof(dsi->userSettings));
+	language = titleLanguage(nds, h, region, language);
+	if (language != NDS_LANGUAGE_AUTO) {
+		firmwareSetLanguage(user, language);
+		put8(nds, 0x02000406, (uint8_t) language);
+		put8(nds, 0x02FFFD68, (uint8_t) (ndsRead9(nds, 0x02FFFD68, 1) | 1u << language));
+	}
+	putBytes(nds, 0x02FFFC80, userSettings(nds), 0x70);
+	putBytes(nds, 0x02FFFCF4, dsi->firmware + 0x36, 6);
+	put8(nds, 0x02FFFCFA, 0x41);
+	put8(nds, 0x02FFFCFB, 0x10);
 
 	// The RTC at boot, SCFG copies, the cold boot flag, the pointer to the settings.
 	time_t t = (time_t) now;

@@ -145,8 +145,10 @@ struct Sdmmc {
 struct Dsi {
 	uint8_t bios9[SIZE_DSI_BIOS];
 	uint8_t bios7[SIZE_DSI_BIOS];
-	// The SPI FLASH (Wifi calibration and user settings), 128K on the DSi.
+	// The SPI FLASH (Wifi calibration and user settings), 128K on the DSi, and its user settings as
+	// loaded, which each start of a title begins from.
 	uint8_t firmware[SIZE_DSI_FIRMWARE];
+	uint8_t userSettings[0x200];
 	// The eMMC image as the emulator works on it (the user's file is never written).
 	uint8_t* nand;
 	uint32_t nandSize;
