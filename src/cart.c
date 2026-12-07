@@ -180,11 +180,16 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	cart->mirrorMask = mirror - 1;
 	memcpy(cart->gameCode, rom + 0xC, 4);
 	cart->infrared = cart->gameCode[0] == 'I';
-	// The NAND carts, by game code (their chips are 128 MB Samsung NAND, ID bit 27 set).
-	if (!memcmp(cart->gameCode, "UXB", 3) || !memcmp(cart->gameCode, "UOR", 3)) {
+	// The NAND carts (128 MB Samsung NAND, ID bit 27 set): the header gives the end of their ROM area
+	// and the start of their read/write area at 94h and 96h, in 20000h-byte units on the DS and
+	// 80000h-byte units on DSi cartridges ("DS Cartridge Header"); other cards leave them zero. DSi
+	// ones also take commands B5h and D6h (ID bit 29).
+	uint32_t const nandUnit = (rom[0x12] & 2) ? 0x80000 : 0x20000;
+	bool const nandHeader = rom[0x94] | rom[0x95] | rom[0x96] | rom[0x97];
+	if (nandHeader || !memcmp(cart->gameCode, "UXB", 3) || !memcmp(cart->gameCode, "UOR", 3)) {
 		cart->isNand = true;
-		cart->chipId = 0xEC | 0x7F << 8 | (cart->gameCode[1] == 'X' ? 1u : 0u) << 16 | 0x88u << 24;
-		uint32_t rwStart = (uint32_t) (rom[0x96] | rom[0x97] << 8) * 0x20000;
+		cart->chipId = 0xEC | 0x7F << 8 | (cart->gameCode[1] == 'X' ? 1u : 0u) << 16 | 0x88u << 24 | ((rom[0x12] & 2) ? 0x20000000u : 0);
+		uint32_t rwStart = (uint32_t) (rom[0x96] | rom[0x97] << 8) * nandUnit;
 		if (!rwStart) {
 			// The oldest NAND title leaves the header's region entries zero; its RW region is 8MB below
 			// the reserved region at 7A00000h.
