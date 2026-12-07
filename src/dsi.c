@@ -124,6 +124,7 @@ uint8_t* dsiWram7(struct NDS* nds, uint32_t address) {
 }
 
 void dsiNandWriting(struct Dsi* dsi, uint32_t offset, uint32_t length) {
+	++dsi->nandWrites;
 	uint32_t const sectors = dsi->nandSize / 512;
 	if (!dsi->nandOldSlot) {
 		dsi->nandOldSlot = calloc(sectors, sizeof(uint32_t));

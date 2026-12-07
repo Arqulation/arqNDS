@@ -305,3 +305,34 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	}
 	return true;
 }
+
+bool ndsSwitchFast(struct NDS* nds, bool fast) {
+	if (nds->fast == fast) {
+		return true;
+	}
+	size_t const size = ndsStateSize(nds);
+	uint8_t* state = malloc(size);
+	if (!state || !ndsSaveState(nds, state, size)) {
+		free(state);
+		return false;
+	}
+	ndsSetFast(nds, fast);
+	if (fast && !nds->jit) {
+		jitCreate(nds);
+	} else if (!fast && nds->jit) {
+		jitDestroy(nds);
+	}
+	bool ok = ndsLoadState(nds, state, size);
+	if (!ok) {
+		// It came from this machine a moment ago, so this doesn't happen; if it does, back as it was.
+		ndsSetFast(nds, !fast);
+		if (nds->fast && !nds->jit) {
+			jitCreate(nds);
+		} else if (!nds->fast && nds->jit) {
+			jitDestroy(nds);
+		}
+		ndsLoadState(nds, state, size);
+	}
+	free(state);
+	return ok;
+}

@@ -374,6 +374,7 @@ static void startTransfer(struct NDS* nds, struct Cart* cart) {
 					cart->nand[at + i] = cart->nandBuffer[i];
 				}
 				cart->saveDirty = true;
+				cart->saveWrites++;
 			}
 			cart->nandStatus &= ~0x10;
 			break;
@@ -632,6 +633,7 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 				memset(cart->save + base, 0xFF, length);
 				saveUse(cart, base + length);
 				cart->saveDirty = true;
+				cart->saveWrites++;
 			}
 		}
 		return 0xFF;
@@ -668,6 +670,7 @@ static uint8_t saveByte(struct Cart* cart, uint8_t value) {
 		saveUse(cart, base + (offset & (page - 1)) + 1);
 		cart->saveAddress = (cart->saveAddress & ~(page - 1)) | ((offset + 1) & (page - 1));
 		cart->saveDirty = true;
+		cart->saveWrites++;
 	}
 	return 0xFF;
 }

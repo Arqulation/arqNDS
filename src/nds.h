@@ -404,6 +404,9 @@ void ndsSetTouch(struct NDS*, bool touching, int x, int y);
 enum { NDS_SAVE_GAME, NDS_SAVE_PRIVATE };
 bool ndsSetSave(struct NDS*, int which, const uint8_t* data, size_t size);
 uint8_t* ndsGetSave(struct NDS*, int which, size_t* size);
+// A count that changes whenever the game writes to its save (a frontend writes its files after the
+// count has stopped changing for a while).
+uint32_t ndsSaveWrites(const struct NDS*);
 
 // Save states: the whole machine at the end of a frame, for this build of the emulator, with the
 // same game and system files; a state from either mode loads in either. ndsStateSize is the size of
@@ -413,6 +416,9 @@ uint8_t* ndsGetSave(struct NDS*, int which, size_t* size);
 size_t ndsStateSize(struct NDS*);
 bool ndsSaveState(struct NDS*, uint8_t* out, size_t capacity);
 bool ndsLoadState(struct NDS*, const uint8_t* state, size_t size);
+// Moves a running game to Fast mode or the interpreter, through a save state; false (and nothing
+// changed) when it can't.
+bool ndsSwitchFast(struct NDS*, bool fast);
 
 // Inside the emulator.
 void ndsSchedule(struct NDS*, enum Event, int64_t when);
@@ -429,7 +435,8 @@ static inline void ndsCodeWritten(struct NDS* nds, int page, uint32_t offset) {
 	}
 }
 
-// Fast mode runs the CPUs through the recompiler (cpu/jit.h); set before ndsReset.
+// Fast mode runs the CPUs through the recompiler (cpu/jit.h); set before ndsReset (ndsSwitchFast
+// switches a running game).
 void ndsSetFast(struct NDS*, bool fast);
 
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the

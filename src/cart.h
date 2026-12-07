@@ -49,6 +49,8 @@ struct Cart {
 	uint8_t* save;
 	uint32_t saveSize;
 	bool saveDirty;
+	// Counts writes to the save, for a frontend to see when to write its file (ndsSaveWrites).
+	uint32_t saveWrites;
 	// For the size of the save file: the end of the highest address used, whether the game asked
 	// for the FLASH ID, and whether the size came from a loaded save file.
 	uint32_t saveUsed;

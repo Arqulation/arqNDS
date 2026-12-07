@@ -163,6 +163,8 @@ struct Dsi {
 	uint8_t* nandOld;
 	uint32_t nandOldCount;
 	uint32_t nandOldCapacity;
+	// Counts the eMMC writes (a DSi title's saves are files there), for ndsSaveWrites.
+	uint32_t nandWrites;
 
 	// System control (SCFG).
 	uint16_t scfgRom;

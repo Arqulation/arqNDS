@@ -152,6 +152,10 @@ uint8_t* ndsGetSave(struct NDS* nds, int which, size_t* size) {
 	return copy;
 }
 
+uint32_t ndsSaveWrites(const struct NDS* nds) {
+	return (nds->cart ? nds->cart->saveWrites : 0) + (nds->dsi ? nds->dsi->nandWrites : 0);
+}
+
 static void nextEvent(struct NDS* nds) {
 	int64_t next = INT64_MAX;
 	for (int i = 0; i < EV_COUNT; ++i) {
