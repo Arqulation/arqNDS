@@ -668,13 +668,10 @@ static void emitAlu(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
-// Hands one instruction to the interpreter with the CPU whole.
-static void emitInterpret(struct Compiler* c, const struct Inst* in) {
+// The interpreter's run of one instruction, r15 set to pc: the CPU spilled for it and reloaded
+// after, then on to where it went.
+static void interpretCall(struct Compiler* c, const struct Inst* in, uint32_t pc) {
 	struct Emitter* e = &c->e;
-	uint32_t const pc = pcRead(in);
-	flush(c);
-	xStoreI(e, 4, regSlot(c->core, 15), pc);
-	uint8_t* skip = condSkip(c, in->cond);
 	xCall(e, c->jc->spill);
 	xMovRR(e, 8, RDI, NDS_REG);
 	xMovI64(e, RSI, (uint64_t) (uintptr_t) in);
@@ -685,6 +682,16 @@ static void emitInterpret(struct Compiler* c, const struct Inst* in) {
 	xAluI(e, X_CMP, 4, regSlot(c->core, 15), (int32_t) pc);
 	// A jump that may have restored the CPSR goes back to the run loop, which looks at IRQs.
 	xJcc(e, CC_NE, restoresCpsr(in) ? c->jc->exit : c->jc->dispatchCpu);
+}
+
+// Hands one instruction to the interpreter with the CPU whole.
+static void emitInterpret(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t const pc = pcRead(in);
+	flush(c);
+	xStoreI(e, 4, regSlot(c->core, 15), pc);
+	uint8_t* skip = condSkip(c, in->cond);
+	interpretCall(c, in, pc);
 	if (skip) {
 		patchHere(e, skip);
 	}
@@ -977,6 +984,65 @@ static void emitMsrFlags(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
+// MSR to the control byte (msrControlCompiles). Where the mode and instruction set stay and the CPU
+// isn't in User mode, the new I and F (and the flags, when written) go straight into the CPSR, and
+// unmasking IRQs with one waiting leaves for the run loop, as the interpreter's path does (its
+// jitMustStop); otherwise the interpreter runs it.
+static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t const pc = pcRead(in);
+	uint32_t const mask = 0xC0 | ((in->fieldMask & 0xFF000000) ? (c->core ? 0xF0000000u : 0xF8000000u) : 0);
+	flush(c);
+	uint8_t* skip = condSkip(c, in->cond);
+	xCall(e, c->jc->flagsOut);
+	if (in->op2.isImm) {
+		xMovI(e, RCX, in->op2.imm);
+	} else {
+		loadGuest(c, RCX, in->op2.rm, in);
+	}
+	xLoad(e, 4, RAX, cpsrSlot(c->core));
+	// The mode's low bits (bit 4 can't be written) and T.
+	xMovRR(e, 4, RDX, RAX);
+	xAluRR(e, X_XOR, 4, R(RDX), RCX);
+	xTestI(e, 4, R(RDX), 0x2F);
+	uint8_t* changes = xJcc(e, CC_NE, NULL);
+	xMovRR(e, 4, RDX, RAX);
+	xAluI(e, X_AND, 4, R(RDX), 0x1F);
+	xAluI(e, X_CMP, 4, R(RDX), 0x10);
+	uint8_t* user = xJcc(e, CC_E, NULL);
+	xAluI(e, X_AND, 4, R(RCX), (int32_t) mask);
+	xAluI(e, X_AND, 4, R(RAX), (int32_t) ~mask);
+	xAluRR(e, X_OR, 4, R(RAX), RCX);
+	xStore(e, 4, cpsrSlot(c->core), RAX);
+	if (in->fieldMask & 0xFF000000) {
+		xCall(e, c->jc->flagsIn);
+	}
+	xTestI(e, 4, cpsrSlot(c->core), PSR_I);
+	uint8_t* masked = xJcc(e, CC_NE, NULL);
+	size_t const at = c->core ? offsetof(struct NDS, io7) : offsetof(struct NDS, io9);
+	xTestI(e, 4, ndsField(at + offsetof(struct CpuIo, ime)), 1);
+	uint8_t* off = xJcc(e, CC_E, NULL);
+	xLoad(e, 4, RDX, ndsField(at + offsetof(struct CpuIo, ie)));
+	xAluRM(e, X_AND, 4, RDX, ndsField(at + offsetof(struct CpuIo, irqFlags)));
+	addStub(c, xJcc(e, CC_NE, NULL), pc, c->jc->exit);
+	if (c->core) {
+		xLoad(e, 4, RDX, ndsField(offsetof(struct NDS, ie2)));
+		xAluRM(e, X_AND, 4, RDX, ndsField(offsetof(struct NDS, irqFlags2)));
+		addStub(c, xJcc(e, CC_NE, NULL), pc, c->jc->exit);
+	}
+	uint8_t* done = xJmp(e, NULL);
+	patchHere(e, changes);
+	patchHere(e, user);
+	xStoreI(e, 4, regSlot(c->core, 15), pc);
+	interpretCall(c, in, pc);
+	patchHere(e, done);
+	patchHere(e, masked);
+	patchHere(e, off);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
 // SWP: the CPU's load and store with the CPU whole; rbx and r12, spilled, keep the address and the
 // loaded value across the calls.
 static void emitSwap(struct Compiler* c, const struct Inst* in) {
@@ -1228,6 +1294,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 		case I_MSR:
 			if (msrCompiles(core, in)) {
 				emitMsrFlags(c, in);
+			} else if (msrControlCompiles(in)) {
+				emitMsrControl(c, in);
 			} else {
 				emitInterpret(c, in);
 			}

@@ -147,6 +147,13 @@ static inline bool msrCompiles(int core, const struct Inst* in) {
 	return !in->spsr && !(in->fieldMask & 0x00FFFFFF) && (in->op2.isImm || in->op2.rm != 15) && core == 0;
 }
 
+// An MSR to the CPSR's control byte (with or without its flags): compiled for when only the I and F
+// bits change, which the code checks as it runs, handing the rest (a change of mode or instruction
+// set, and User mode) to the interpreter. Its flags count as read and none as written.
+static inline bool msrControlCompiles(const struct Inst* in) {
+	return !in->spsr && (in->fieldMask & 0xFF) && (in->op2.isImm || in->op2.rm != 15);
+}
+
 // The carry a shifter leaves, where an instruction's flags take it from the shifter.
 static inline int shifterCarry(const struct Inst* in) {
 	const struct Operand* op = &in->op2;
