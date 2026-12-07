@@ -1,0 +1,39 @@
+# Each night that main has changed, the libretro core (arq_nds), built by Arqulators' nightly workflow
+# and published to the pre-release tagged nightly, replacing the last. The standalone app's AppImages
+# and APK join it (app: true) once the app has its Android icons in app/android-res.
+name: nightly
+
+on:
+  schedule:
+    # 04:07 UTC: not on the hour, when scheduled runs queue behind everyone else's, and apart from
+    # the other emulators'.
+    - cron: '7 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if main hasn't changed since the published nightly
+        type: boolean
+        default: false
+      publish:
+        description: Publish to the nightly pre-release (else the files stay with the run)
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+# One at a time; one started by hand replaces one running.
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+jobs:
+  nightly:
+    uses: Arqulation/Arqulators/.github/workflows/nightly.yml@main
+    with:
+      cores: arq_nds
+      app: false
+      force: ${{ inputs.force || false }}
+      publish: ${{ github.event_name == 'schedule' || inputs.publish }}
+    secrets:
+      keystore: ${{ secrets.APK_KEYSTORE }}

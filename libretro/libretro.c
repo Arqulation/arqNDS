@@ -1,0 +1,762 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+
+// arqNDS as a libretro core: DS and DSi game cards, and DSiware.
+
+#include "nds.h"
+#include "dsi.h"
+#include "files.h"
+#include "libretro.h"
+#include "options.h"
+
+#include <file/archive_file.h>
+#include <lists/string_list.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#ifndef ARQ_NDS_VERSION
+#define ARQ_NDS_VERSION "0.9"
+#endif
+
+static retro_environment_t environ_cb;
+static retro_video_refresh_t video_cb;
+static retro_audio_sample_batch_t audio_batch_cb;
+static retro_input_poll_t input_poll_cb;
+static retro_input_state_t input_state_cb;
+static retro_log_printf_t log_cb;
+
+static struct NDS* nds;
+static bool dsiTitle;
+
+// ---- Options, in Arqulators' layout (docs/OPTIONS.md there). Keys and value strings never change.
+
+static struct retro_core_option_v2_category optionCategories[] = {
+	{ "system", "System", "The console: how it is emulated." },
+	{ "video", "Video", "Where the two screens go." },
+	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
+	{ NULL, NULL, NULL },
+};
+
+static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_nds_mode", "Mode", NULL,
+		"Exact runs both processors through the interpreter, an instruction at a time. Fast runs them as "
+		"recompiled code a few hundred cycles at a time: several times faster, and a game that depends on fine "
+		"timing between the processors may behave a little differently.",
+		NULL, "system", { { "Fast", NULL }, { "Exact", NULL }, { NULL, NULL } }, "Fast" },
+	{ "arq_nds_layout", "Screen Layout", NULL,
+		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them.",
+		NULL, "video",
+		{ { "top-bottom", "Top over Bottom" }, { "bottom-top", "Bottom over Top" }, { "left-right", "Side by Side, Top on the Left" },
+			{ "right-left", "Side by Side, Top on the Right" }, { "top", "Top Only" }, { "bottom", "Bottom Only" }, { NULL, NULL } },
+		"top-bottom" },
+	{ "arq_nds_gap", "Screen Gap", NULL,
+		"Black space between the screens, in the console's pixels. 90 is about the gap on the console itself.",
+		NULL, "video", { { "0", NULL }, { "16", NULL }, { "32", NULL }, { "48", NULL }, { "64", NULL }, { "90", NULL }, { NULL, NULL } },
+		"0" },
+	{ "arq_nds_cursor", "Stick Cursor", NULL,
+		"The right stick moves a cursor over the bottom screen, and R2 or R3 touches where it points. A mouse or "
+		"a touchscreen touches too, whatever this is.",
+		NULL, "input", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
+	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
+};
+static struct retro_core_options_v2 options = { optionCategories, optionDefinitions };
+
+static bool fastMode(void) {
+	return !optionIs(environ_cb, "arq_nds_mode", "Exact");
+}
+
+// ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
+
+enum { GAP_MAX = 90, OUT_MAX_W = 2 * NDS_WIDTH + GAP_MAX, OUT_MAX_H = 2 * NDS_HEIGHT + GAP_MAX };
+enum { L_TOP_BOTTOM, L_BOTTOM_TOP, L_LEFT_RIGHT, L_RIGHT_LEFT, L_TOP, L_BOTTOM };
+
+struct Place {
+	int x, y;
+	bool shown;
+};
+
+static uint32_t out[OUT_MAX_W * OUT_MAX_H];
+static unsigned outW = NDS_WIDTH, outH = 2 * NDS_HEIGHT;
+static int layout, gap;
+static bool swapped, swapHeld;
+static struct Place topAt, bottomAt;
+
+static void readLayout(void) {
+	static const struct OptionChoice layouts[] = {
+		{ "top-bottom", L_TOP_BOTTOM }, { "bottom-top", L_BOTTOM_TOP }, { "left-right", L_LEFT_RIGHT },
+		{ "right-left", L_RIGHT_LEFT }, { "top", L_TOP }, { "bottom", L_BOTTOM },
+	};
+	layout = optionChoice(environ_cb, "arq_nds_layout", layouts, sizeof(layouts) / sizeof(layouts[0]), L_TOP_BOTTOM);
+	const char* g = optionValue(environ_cb, "arq_nds_gap");
+	gap = g ? atoi(g) : 0;
+	gap = gap < 0 ? 0 : gap > GAP_MAX ? GAP_MAX : gap;
+}
+
+// Where each screen goes, for the layout, the gap and whether L2 has swapped them.
+static void arrange(void) {
+	struct Place* first = swapped ? &bottomAt : &topAt;
+	struct Place* second = swapped ? &topAt : &bottomAt;
+	*first = (struct Place) { 0, 0, true };
+	*second = (struct Place) { 0, 0, true };
+	switch (layout) {
+	case L_BOTTOM_TOP:
+		second->y = 0;
+		first->y = NDS_HEIGHT + gap;
+		outW = NDS_WIDTH;
+		outH = 2 * NDS_HEIGHT + gap;
+		break;
+	case L_LEFT_RIGHT:
+		second->x = NDS_WIDTH + gap;
+		outW = 2 * NDS_WIDTH + gap;
+		outH = NDS_HEIGHT;
+		break;
+	case L_RIGHT_LEFT:
+		first->x = NDS_WIDTH + gap;
+		outW = 2 * NDS_WIDTH + gap;
+		outH = NDS_HEIGHT;
+		break;
+	case L_TOP:
+		second->shown = false;
+		outW = NDS_WIDTH;
+		outH = NDS_HEIGHT;
+		break;
+	case L_BOTTOM:
+		first->shown = false;
+		outW = NDS_WIDTH;
+		outH = NDS_HEIGHT;
+		break;
+	default:
+		second->y = NDS_HEIGHT + gap;
+		outW = NDS_WIDTH;
+		outH = 2 * NDS_HEIGHT + gap;
+		break;
+	}
+}
+
+static void geometry(struct retro_game_geometry* g) {
+	g->base_width = outW;
+	g->base_height = outH;
+	g->max_width = OUT_MAX_W;
+	g->max_height = OUT_MAX_H;
+	g->aspect_ratio = (float) outW / (float) outH;
+}
+
+// ---- Touching: a mouse or touchscreen through the frontend's pointer, or the stick's cursor.
+
+static int cursorX = NDS_WIDTH / 2 << 8, cursorY = NDS_HEIGHT / 2 << 8;
+static int cursorShown;
+
+// The stick's x or y as a cursor step in 1/256 pixels: up to 4 pixels a frame, nothing in the middle.
+static int stickStep(int value) {
+	enum { DEAD = 6000, MOST = 4 << 8 };
+	int const size = value < 0 ? -value : value;
+	if (size <= DEAD) {
+		return 0;
+	}
+	int const step = (int) ((long) (size - DEAD) * MOST / (32767 - DEAD));
+	return value < 0 ? -step : step;
+}
+
+static void touch(bool* touching, int* x, int* y) {
+	*touching = false;
+	if (input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) && bottomAt.shown) {
+		int const px = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+		int const py = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+		int const ox = (int) (((long) px + 0x7FFF) * (long) outW / 0xFFFF);
+		int const oy = (int) (((long) py + 0x7FFF) * (long) outH / 0xFFFF);
+		int const tx = ox - bottomAt.x, ty = oy - bottomAt.y;
+		if (tx >= 0 && tx < NDS_WIDTH && ty >= 0 && ty < NDS_HEIGHT) {
+			*touching = true;
+			*x = tx;
+			*y = ty;
+			cursorShown = 0;
+			return;
+		}
+	}
+	if (optionIs(environ_cb, "arq_nds_cursor", "disabled")) {
+		cursorShown = 0;
+		return;
+	}
+	int const dx = stickStep(input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X));
+	int const dy = stickStep(input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y));
+	bool const pressed = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2) || input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3);
+	if (dx || dy || pressed) {
+		// Shown for three seconds after it last moved or touched.
+		cursorShown = 180;
+	} else if (cursorShown) {
+		cursorShown--;
+	}
+	cursorX += dx;
+	cursorY += dy;
+	cursorX = cursorX < 0 ? 0 : cursorX > (NDS_WIDTH - 1) << 8 ? (NDS_WIDTH - 1) << 8 : cursorX;
+	cursorY = cursorY < 0 ? 0 : cursorY > (NDS_HEIGHT - 1) << 8 ? (NDS_HEIGHT - 1) << 8 : cursorY;
+	if (pressed) {
+		*touching = true;
+		*x = cursorX >> 8;
+		*y = cursorY >> 8;
+	}
+}
+
+// The cursor over the bottom screen in the picture: a small cross, white with a dark edge.
+static void drawCursor(void) {
+	if (!cursorShown || !bottomAt.shown) {
+		return;
+	}
+	int const cx = bottomAt.x + (cursorX >> 8), cy = bottomAt.y + (cursorY >> 8);
+	for (int pass = 0; pass < 2; ++pass) {
+		uint32_t const colour = pass ? 0xFFFFFF : 0x202020;
+		int const width = pass ? 0 : 1;
+		for (int d = -5; d <= 5; ++d) {
+			for (int w = -width; w <= width; ++w) {
+				int const points[2][2] = { { cx + d, cy + w }, { cx + w, cy + d } };
+				for (int p = 0; p < 2; ++p) {
+					int const x = points[p][0], y = points[p][1];
+					if (x >= bottomAt.x && x < bottomAt.x + NDS_WIDTH && y >= bottomAt.y && y < bottomAt.y + NDS_HEIGHT) {
+						out[y * outW + x] = colour;
+					}
+				}
+			}
+		}
+	}
+}
+
+static void compose(void) {
+	// The gap is cleared when the layout changes; the screens cover the rest each frame.
+	static unsigned clearedW, clearedH;
+	static int clearedLayout = -1, clearedGap;
+	static bool clearedSwap;
+	if (layout != clearedLayout || gap != clearedGap || swapped != clearedSwap || outW != clearedW || outH != clearedH) {
+		memset(out, 0, (size_t) outW * outH * sizeof(uint32_t));
+		clearedLayout = layout;
+		clearedGap = gap;
+		clearedSwap = swapped;
+		clearedW = outW;
+		clearedH = outH;
+	}
+	const struct {
+		const struct Place* at;
+		const uint32_t* pixels;
+	} screens[2] = { { &topAt, nds->screenTop }, { &bottomAt, nds->screenBottom } };
+	for (int s = 0; s < 2; ++s) {
+		if (!screens[s].at->shown) {
+			continue;
+		}
+		for (int y = 0; y < NDS_HEIGHT; ++y) {
+			memcpy(out + (size_t) (screens[s].at->y + y) * outW + screens[s].at->x, screens[s].pixels + y * NDS_WIDTH, NDS_WIDTH * sizeof(uint32_t));
+		}
+	}
+	drawCursor();
+}
+
+// ---- Saves: files of their own in the frontend's save folder, written once the game has stopped
+// writing for a second, and when it unloads.
+
+static char savePaths[2][4096];
+static uint32_t saveSeen, saveWritten;
+static int saveQuiet;
+
+static void writeFile(const char* path, const uint8_t* data, size_t size) {
+	char temporary[4096 + 8];
+	snprintf(temporary, sizeof(temporary), "%s.new", path);
+	FILE* f = fopen(temporary, "wb");
+	if (!f) {
+		return;
+	}
+	bool const ok = fwrite(data, 1, size, f) == size;
+	if (fclose(f) == 0 && ok) {
+		remove(path);
+		rename(temporary, path);
+	} else {
+		remove(temporary);
+	}
+}
+
+static void writeSaves(void) {
+	for (int which = 0; which < 2; ++which) {
+		size_t size = 0;
+		uint8_t* data = savePaths[which][0] ? ndsGetSave(nds, which, &size) : NULL;
+		if (data && size) {
+			writeFile(savePaths[which], data, size);
+		}
+		free(data);
+	}
+	saveWritten = ndsSaveWrites(nds);
+}
+
+static void watchSaves(void) {
+	uint32_t const writes = ndsSaveWrites(nds);
+	if (writes != saveSeen) {
+		saveSeen = writes;
+		saveQuiet = 0;
+	} else if (writes != saveWritten && ++saveQuiet >= 60) {
+		writeSaves();
+	}
+}
+
+// The save file names: the game's name (without its folder and extension) in the save folder, or
+// beside the game when the frontend gives none; .sav, and for a DSi title also .private.sav.
+static void namesaves(const char* gamePath) {
+	const char* folder = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder || !*folder) {
+		folder = NULL;
+	}
+	const char* slash = strrchr(gamePath, '/');
+#ifdef _WIN32
+	const char* back = strrchr(gamePath, '\\');
+	if (back && (!slash || back > slash)) {
+		slash = back;
+	}
+#endif
+	const char* name = slash ? slash + 1 : gamePath;
+	char stem[1024];
+	snprintf(stem, sizeof(stem), "%s", name);
+	char* dot = strrchr(stem, '.');
+	if (dot && dot != stem) {
+		*dot = 0;
+	}
+	char dir[2048];
+	if (folder) {
+		snprintf(dir, sizeof(dir), "%s", folder);
+	} else if (slash) {
+		snprintf(dir, sizeof(dir), "%.*s", (int) (slash - gamePath), gamePath);
+	} else {
+		snprintf(dir, sizeof(dir), ".");
+	}
+	snprintf(savePaths[0], sizeof(savePaths[0]), "%s/%s.sav", dir, stem);
+	snprintf(savePaths[1], sizeof(savePaths[1]), "%s/%s.private.sav", dir, stem);
+}
+
+// ---- Loading
+
+// A game in a .zip or .7z: a card's .nds (or .dsi, .srl, .ids), or a DSiware title as its content
+// file, which is named by the content ID that the title's TMD gives for content 0.
+static bool hasHex8Name(const char* name) {
+	const char* slash = strrchr(name, '/');
+	const char* base = slash ? slash + 1 : name;
+	if (strlen(base) != 8) {
+		return false;
+	}
+	for (int i = 0; i < 8; ++i) {
+		char const c = base[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static uint8_t* readMember(const char* archive, const char* member, size_t* size) {
+	char path[8192];
+	snprintf(path, sizeof(path), "%s#%s", archive, member);
+	void* data = NULL;
+	int64_t length = 0;
+	if (!file_archive_compressed_read(path, &data, NULL, &length) || length <= 0 || !data) {
+		free(data);
+		return NULL;
+	}
+	*size = (size_t) length;
+	return data;
+}
+
+static uint8_t* readArchive(const char* archive, size_t* size) {
+	struct string_list* list = file_archive_get_file_list(archive, NULL);
+	if (!list) {
+		return NULL;
+	}
+	const char* card = NULL;
+	const char* tmd = NULL;
+	const char* content = NULL;
+	for (size_t i = 0; i < list->size; ++i) {
+		const char* name = list->elems[i].data;
+		if (!name) {
+			continue;
+		}
+		if (!card && (arqHasExtension(name, "nds") || arqHasExtension(name, "dsi") || arqHasExtension(name, "srl") || arqHasExtension(name, "ids"))) {
+			card = name;
+		}
+		const char* slash = strrchr(name, '/');
+		const char* base = slash ? slash + 1 : name;
+		if (!tmd && !strncasecmp(base, "tmd", 3)) {
+			tmd = name;
+		}
+		if (!content && hasHex8Name(name)) {
+			content = name;
+		}
+	}
+	uint8_t* data = NULL;
+	if (card) {
+		data = readMember(archive, card, size);
+	} else if (content) {
+		// The TMD's first content record (at 1E4h) begins with the content ID, big-endian.
+		size_t tmdSize = 0;
+		uint8_t* t = tmd ? readMember(archive, tmd, &tmdSize) : NULL;
+		const char* chosen = content;
+		if (t && tmdSize >= 0x1E8) {
+			uint32_t const id = (uint32_t) t[0x1E4] << 24 | (uint32_t) t[0x1E5] << 16 | (uint32_t) t[0x1E6] << 8 | t[0x1E7];
+			char wanted[9];
+			snprintf(wanted, sizeof(wanted), "%08x", id);
+			for (size_t i = 0; i < list->size; ++i) {
+				const char* name = list->elems[i].data;
+				const char* slash = name ? strrchr(name, '/') : NULL;
+				if (name && hasHex8Name(name) && !strcasecmp(slash ? slash + 1 : name, wanted)) {
+					chosen = name;
+					break;
+				}
+			}
+		}
+		free(t);
+		data = readMember(archive, chosen, size);
+	}
+	string_list_free(list);
+	return data;
+}
+
+static uint8_t* readGame(const char* path, size_t* size) {
+	if (arqHasExtension(path, "zip") || arqHasExtension(path, "7z")) {
+		return readArchive(path, size);
+	}
+	return arqReadFile(path, size);
+}
+
+static void describeInput(void) {
+#define D(id, text) { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, text }
+	static const struct retro_input_descriptor pads[] = {
+		D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
+		D(L, "L"), D(R, "R"), D(START, "Start"), D(SELECT, "Select"), D(L2, "Swap Screens"), D(R2, "Touch at the Cursor"),
+		D(R3, "Touch at the Cursor"),
+		{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
+		{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
+		{ 0, 0, 0, 0, NULL },
+	};
+#undef D
+	environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) pads);
+}
+
+static void describeMemory(void) {
+	static struct retro_memory_descriptor descriptors[1];
+	memset(descriptors, 0, sizeof(descriptors));
+	descriptors[0].flags = RETRO_MEMDESC_SYSTEM_RAM;
+	descriptors[0].ptr = nds->main;
+	descriptors[0].start = 0x02000000;
+	descriptors[0].len = nds->dsiMode ? SIZE_DSI_MAIN : SIZE_MAIN;
+	struct retro_memory_map map = { descriptors, 1 };
+	environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
+}
+
+// The console's clock starts at the frontend's local time.
+static int64_t localNow(void) {
+	time_t const now = time(NULL);
+	struct tm local, utc;
+#ifdef _WIN32
+	local = *localtime(&now);
+	utc = *gmtime(&now);
+#else
+	localtime_r(&now, &local);
+	gmtime_r(&now, &utc);
+#endif
+	utc.tm_isdst = local.tm_isdst;
+	return (int64_t) now + (int64_t) difftime(now, mktime(&utc));
+}
+
+static uint8_t* systemFile(const char* name, size_t* size) {
+	return arqSystemFile(environ_cb, name, size);
+}
+
+bool retro_load_game(const struct retro_game_info* game) {
+	if (!game || !game->path) {
+		return false;
+	}
+	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
+	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
+		return false;
+	}
+	size_t n9 = 0, n7 = 0, nf = 0, nr = 0;
+	uint8_t* bios9 = systemFile("bios9.bin", &n9);
+	uint8_t* bios7 = systemFile("bios7.bin", &n7);
+	uint8_t* firmware = systemFile("firmware.bin", &nf);
+	if (!bios9 || !bios7 || !firmware) {
+		free(bios9);
+		free(bios7);
+		free(firmware);
+		arqLoadError(environ_cb, log_cb, "arqNDS", "the DS needs bios9.bin, bios7.bin and firmware.bin in the system folder");
+		return false;
+	}
+	uint8_t* rom = readGame(game->path, &nr);
+	if (!rom || nr < 0x200) {
+		free(bios9);
+		free(bios7);
+		free(firmware);
+		free(rom);
+		arqLoadError(environ_cb, log_cb, "arqNDS", "the game couldn't be read");
+		return false;
+	}
+	dsiTitle = rom[0x12] == 3;
+	nds = ndsCreate();
+	if (nds) {
+		ndsSetFast(nds, fastMode());
+	}
+	bool ok = nds && ndsLoadSystem(nds, bios9, bios7, firmware, nf) && ndsLoadGame(nds, rom, nr);
+	free(bios9);
+	free(bios7);
+	free(firmware);
+	free(rom);
+	if (!ok) {
+		ndsDestroy(nds);
+		nds = NULL;
+		arqLoadError(environ_cb, log_cb, "arqNDS", "the system files or the game didn't load");
+		return false;
+	}
+	// A DSi title runs in DSi mode, with the DSi's own files.
+	if (dsiTitle) {
+		size_t d9 = 0, d7 = 0, df = 0, dn = 0;
+		uint8_t* dsi9 = systemFile("dsi_bios9.bin", &d9);
+		uint8_t* dsi7 = systemFile("dsi_bios7.bin", &d7);
+		uint8_t* dsiFirmware = systemFile("dsi_firmware.bin", &df);
+		uint8_t* dsiNand = systemFile("dsi_nand.bin", &dn);
+		ok = dsi9 && dsi7 && dsiFirmware && dsiNand && d9 >= 0x10000 && d7 >= 0x10000 && dsiLoadSystem(nds, dsi9, dsi7, dsiFirmware, df, dsiNand, dn);
+		free(dsi9);
+		free(dsi7);
+		free(dsiFirmware);
+		free(dsiNand);
+		if (!ok) {
+			ndsDestroy(nds);
+			nds = NULL;
+			arqLoadError(environ_cb, log_cb, "arqNDS", "a DSi title needs dsi_bios9.bin, dsi_bios7.bin, dsi_firmware.bin and dsi_nand.bin in the system folder");
+			return false;
+		}
+	}
+	nds->rtcBase = localNow();
+	namesaves(game->path);
+	for (int which = 0; which < 2; ++which) {
+		size_t size = 0;
+		uint8_t* data = arqReadFile(savePaths[which], &size);
+		if (data && !ndsSetSave(nds, which, data, size)) {
+			// Left alone rather than written over.
+			if (log_cb) {
+				log_cb(RETRO_LOG_WARN, "arqNDS: %s isn't a save this game can use, so it is left alone\n", savePaths[which]);
+			}
+			savePaths[which][0] = 0;
+		}
+		free(data);
+	}
+	ndsReset(nds);
+	saveSeen = saveWritten = ndsSaveWrites(nds);
+	saveQuiet = 0;
+	readLayout();
+	swapped = false;
+	arrange();
+	describeInput();
+	describeMemory();
+	if (nds->dsiMode) {
+		// A DSi state carries the eMMC sectors written since the title started, so it grows.
+		uint64_t quirks = RETRO_SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE;
+		environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &quirks);
+	}
+	if (log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqNDS: %s, %s\n", nds->dsiMode ? "DSi mode" : "DS mode", nds->fast ? "Fast" : "Exact");
+	}
+	return true;
+}
+
+bool retro_load_game_special(unsigned type, const struct retro_game_info* info, size_t num) {
+	(void) type;
+	(void) info;
+	(void) num;
+	return false;
+}
+
+void retro_unload_game(void) {
+	if (!nds) {
+		return;
+	}
+	if (ndsSaveWrites(nds) != saveWritten) {
+		writeSaves();
+	}
+	ndsDestroy(nds);
+	nds = NULL;
+}
+
+void retro_reset(void) {
+	if (nds) {
+		if (ndsSaveWrites(nds) != saveWritten) {
+			writeSaves();
+		}
+		ndsReset(nds);
+		saveSeen = saveWritten = ndsSaveWrites(nds);
+	}
+}
+
+// ---- Running
+
+void retro_run(void) {
+	bool updated = false;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
+		optionsForget();
+	}
+	bool const fast = fastMode();
+	if (fast != nds->fast) {
+		ndsSwitchFast(nds, fast);
+	}
+	input_poll_cb();
+	unsigned const oldW = outW, oldH = outH;
+	readLayout();
+	bool const swap = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2);
+	if (swap && !swapHeld) {
+		swapped = !swapped;
+	}
+	swapHeld = swap;
+	arrange();
+	if (outW != oldW || outH != oldH) {
+		struct retro_game_geometry g;
+		geometry(&g);
+		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+	}
+	// KEYINPUT's bits (A B Select Start Right Left Up Down R L) and EXTKEYIN's (X Y), 0 when pressed.
+	static const unsigned keyIds[10] = { RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_SELECT,
+		RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_LEFT, RETRO_DEVICE_ID_JOYPAD_UP,
+		RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_R, RETRO_DEVICE_ID_JOYPAD_L };
+	uint16_t keys = 0x3FF, ext = 0x3;
+	for (int i = 0; i < 10; ++i) {
+		if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, keyIds[i])) {
+			keys &= (uint16_t) ~(1u << i);
+		}
+	}
+	if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X)) {
+		ext &= ~1u;
+	}
+	if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y)) {
+		ext &= ~2u;
+	}
+	bool touching;
+	int tx = 0, ty = 0;
+	touch(&touching, &tx, &ty);
+	ndsSetKeys(nds, keys, ext);
+	ndsSetTouch(nds, touching, tx, ty);
+	ndsRunFrame(nds);
+	compose();
+	video_cb(out, outW, outH, outW * sizeof(uint32_t));
+	if (nds->audioCount) {
+		audio_batch_cb(nds->audio, (size_t) nds->audioCount);
+	}
+	watchSaves();
+}
+
+// ---- States
+
+// A DSi state grows with the eMMC sectors written since the title started: room is kept for more.
+static size_t stateRoom(void) {
+	size_t const now = ndsStateSize(nds);
+	return nds->dsiMode ? now + (1u << 20) : now;
+}
+
+size_t retro_serialize_size(void) {
+	return nds ? stateRoom() : 0;
+}
+
+bool retro_serialize(void* data, size_t size) {
+	if (!nds || !ndsSaveState(nds, data, size)) {
+		return false;
+	}
+	size_t const used = ndsStateSize(nds);
+	if (used < size) {
+		memset((uint8_t*) data + used, 0, size - used);
+	}
+	return true;
+}
+
+bool retro_unserialize(const void* data, size_t size) {
+	return nds && ndsLoadState(nds, data, size);
+}
+
+void retro_cheat_reset(void) {
+}
+
+void retro_cheat_set(unsigned index, bool enabled, const char* code) {
+	(void) index;
+	(void) enabled;
+	(void) code;
+}
+
+// The game's save is in files of the core's own (above); main RAM is there for achievements.
+void* retro_get_memory_data(unsigned id) {
+	return nds && id == RETRO_MEMORY_SYSTEM_RAM ? nds->main : NULL;
+}
+
+size_t retro_get_memory_size(unsigned id) {
+	return nds && id == RETRO_MEMORY_SYSTEM_RAM ? (nds->dsiMode ? SIZE_DSI_MAIN : SIZE_MAIN) : 0;
+}
+
+unsigned retro_get_region(void) {
+	return RETRO_REGION_NTSC;
+}
+
+// ---- The frontend
+
+void retro_set_environment(retro_environment_t cb) {
+	environ_cb = cb;
+	struct retro_log_callback log;
+	if (cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log)) {
+		log_cb = log.log;
+	}
+	bool noGame = false;
+	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+	optionsGive(cb, &options);
+}
+
+void retro_set_video_refresh(retro_video_refresh_t cb) {
+	video_cb = cb;
+}
+
+void retro_set_audio_sample(retro_audio_sample_t cb) {
+	(void) cb;
+}
+
+void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) {
+	audio_batch_cb = cb;
+}
+
+void retro_set_input_poll(retro_input_poll_t cb) {
+	input_poll_cb = cb;
+}
+
+void retro_set_input_state(retro_input_state_t cb) {
+	input_state_cb = cb;
+}
+
+void retro_init(void) {
+}
+
+void retro_deinit(void) {
+}
+
+unsigned retro_api_version(void) {
+	return RETRO_API_VERSION;
+}
+
+void retro_get_system_info(struct retro_system_info* info) {
+	memset(info, 0, sizeof(*info));
+	info->library_name = "arqNDS";
+	info->library_version = ARQ_NDS_VERSION;
+	info->valid_extensions = "nds|dsi|srl|ids|zip|7z";
+	info->need_fullpath = true;
+	info->block_extract = true;
+}
+
+void retro_get_system_av_info(struct retro_system_av_info* info) {
+	memset(info, 0, sizeof(*info));
+	geometry(&info->geometry);
+	// 263 lines of 355 dots, 6 cycles of the 33.5 MHz bus each: about 59.83 frames a second.
+	info->timing.fps = (double) NDS_BUS_HZ * 2 / NDS_CYCLES_PER_FRAME;
+	info->timing.sample_rate = 32768;
+}
+
+void retro_set_controller_port_device(unsigned port, unsigned device) {
+	(void) port;
+	(void) device;
+}

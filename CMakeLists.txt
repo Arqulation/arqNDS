@@ -5,11 +5,16 @@ set(CMAKE_C_STANDARD 11)
 if(NOT CMAKE_BUILD_TYPE)
 	set(CMAKE_BUILD_TYPE Release)
 endif()
+# Everything can go into the libretro core, a shared library (OFF builds only ndsrun, to time it).
+option(ARQ_NDS_PIC "Build position-independent code, for the libretro core" ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ${ARQ_NDS_PIC})
 
-# Arqulators, from the arqulators submodule (git submodule update --init): the ARM CPU (cpu/arm).
+# Arqulators, from the arqulators submodule (git submodule update --init): the ARM CPU (cpu/arm), the
+# libretro pieces, archive reading, and retrorun, lrshot and optcheck for checking the core.
 if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/CMakeLists.txt)
 	message(FATAL_ERROR "arqNDS builds with the arqulators submodule: git submodule update --init")
 endif()
+set(ARQULATORS_TOOLS ON)
 add_subdirectory(arqulators)
 
 add_library(arq_nds STATIC
@@ -51,6 +56,12 @@ target_sources(arq_nds PRIVATE src/cpu/jit.c ${BACKEND})
 find_package(Threads REQUIRED)
 target_link_libraries(arq_nds PUBLIC arqulators-arm arqulators-emit Threads::Threads m)
 target_compile_options(arq_nds PRIVATE -Wall -Wextra -Wno-unused-parameter)
+# Position-independent code without assuming a function could be swapped at load time, so calls
+# within the emulator stay direct and can be inlined, and its names hidden outside the core.
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+	target_compile_options(arq_nds PRIVATE -fno-semantic-interposition)
+endif()
+set_target_properties(arq_nds PROPERTIES C_VISIBILITY_PRESET hidden)
 # Loop and jump targets on 32-byte lines: 0.5-4% faster on x86-64, no change on the Cortex-A76.
 if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 	target_compile_options(arq_nds PRIVATE -falign-loops=32 -falign-jumps=32)
@@ -62,3 +73,18 @@ endif()
 
 add_executable(ndsrun tools/ndsrun.c)
 target_link_libraries(ndsrun arq_nds)
+
+# The libretro core, with Arqulators' libretro pieces and its archive reading (games in a .zip or .7z).
+add_library(arq_nds_libretro SHARED libretro/libretro.c)
+target_link_libraries(arq_nds_libretro PRIVATE arq_nds arqulators-libretro arqulators-archive)
+target_compile_options(arq_nds_libretro PRIVATE -Wall -Wextra)
+set_target_properties(arq_nds_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+target_link_options(arq_nds_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
+
+# arq_nds, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake.
+option(ARQ_NDS_APP "Build arq_nds, the standalone SDL2 app" OFF)
+if(ARQ_NDS_APP)
+	arqulators_app(arq_nds-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
+		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		LIBS arq_nds ARCHIVE arqulators-archive)
+endif()
