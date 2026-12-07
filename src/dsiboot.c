@@ -702,7 +702,9 @@ static void modcrypt(struct NDS* nds, const uint8_t* h) {
 	}
 	struct AesKey k;
 	dsiAesSetKey(&k, key);
-	// The data areas in the launcher's order; each modcrypt area decrypts the first one inside it.
+	// The binaries as loaded from the card; a modcrypt region covers card bytes, and is undone on the
+	// parts of it the binaries brought into memory ("DSi Cartridge Header": region 1 is usually the
+	// first 16K of the ARM9i, so it can end inside a binary).
 	struct Area {
 		uint32_t rom, size, ram;
 		bool arm9;
@@ -715,35 +717,39 @@ static void modcrypt(struct NDS* nds, const uint8_t* h) {
 	for (int r = 0; r < 2; ++r) {
 		uint32_t const start = read32(h + 0x220 + (uint32_t) r * 8);
 		uint32_t const size = read32(h + 0x224 + (uint32_t) r * 8);
-		if (!size) {
+		if (!size || size > 0x01000000u || start + size < start) {
 			continue;
+		}
+		uint8_t* buffer = calloc(1, size);
+		if (!buffer) {
+			return;
 		}
 		for (int i = 0; i < 4; ++i) {
 			const struct Area* a = &areas[i];
-			uint32_t const rounded = (a->size + 0x1F) & ~0x1Fu;
-			if (!a->size || a->rom < start || a->rom + rounded > start + ((size + 0x1F) & ~0x1Fu)) {
-				continue;
+			uint32_t const lo = a->rom > start ? a->rom : start;
+			uint32_t const hi = a->rom + a->size < start + size ? a->rom + a->size : start + size;
+			for (uint32_t at = lo; at < hi; ++at) {
+				uint32_t const address = a->ram + (at - a->rom);
+				buffer[at - start] = (uint8_t) (a->arm9 ? ndsRead9(nds, address, 1) : ndsRead7(nds, address, 1));
 			}
-			uint8_t ctr[16];
-			memcpy(ctr, h + (r == 0 ? 0x300 : 0x314), 16);
-			uint8_t* buffer = malloc(a->size);
-			if (!buffer) {
-				return;
-			}
-			for (uint32_t j = 0; j < a->size; ++j) {
-				buffer[j] = (uint8_t) (a->arm9 ? ndsRead9(nds, a->ram + j, 1) : ndsRead7(nds, a->ram + j, 1));
-			}
-			dsiAesCtr(&k, ctr, buffer, a->size);
-			for (uint32_t j = 0; j < a->size; ++j) {
+		}
+		uint8_t ctr[16];
+		memcpy(ctr, h + (r == 0 ? 0x300 : 0x314), 16);
+		dsiAesCtr(&k, ctr, buffer, size);
+		for (int i = 0; i < 4; ++i) {
+			const struct Area* a = &areas[i];
+			uint32_t const lo = a->rom > start ? a->rom : start;
+			uint32_t const hi = a->rom + a->size < start + size ? a->rom + a->size : start + size;
+			for (uint32_t at = lo; at < hi; ++at) {
+				uint32_t const address = a->ram + (at - a->rom);
 				if (a->arm9) {
-					ndsWrite9(nds, a->ram + j, buffer[j], 1);
+					ndsWrite9(nds, address, buffer[at - start], 1);
 				} else {
-					ndsWrite7(nds, a->ram + j, buffer[j], 1);
+					ndsWrite7(nds, address, buffer[at - start], 1);
 				}
 			}
-			free(buffer);
-			break;
 		}
+		free(buffer);
 	}
 }
 
