@@ -760,12 +760,19 @@ static void auxSpiWrite(struct NDS* nds, struct Cart* cart, uint8_t value, uint3
 	if (!(cart->auxSpiControl & (1u << 15)) || !(cart->auxSpiControl & (1u << 13))) {
 		return;
 	}
+	// No save chip has a command 00h: a game that starts with it and keeps the chip selected is
+	// talking to the save chip through an infrared cart's port, whatever its game code.
+	if (!cart->infrared && cart->spiBytes == 0 && value == 0x00 && (cart->auxSpiControl & (1u << 6))) {
+		cart->infrared = true;
+	}
+	++cart->spiBytes;
 	cart->auxSpiData = cart->infrared ? infraredByte(cart, value, pc) : saveTransfer(cart, value, pc);
 	if (ndsDebug.saveLog) {
 		fprintf(stderr, "save %08x: out %02x in %02x hold %d type %d\n", pc, value, cart->auxSpiData, !!(cart->auxSpiControl & 0x40), cart->saveType);
 	}
 	if (!(cart->auxSpiControl & (1u << 6))) {
 		cart->irStep = 0;
+		cart->spiBytes = 0;
 		cart->pendingCount = 0;
 		if (cart->saveType == SAVE_UNKNOWN) {
 			cart->selected = false;

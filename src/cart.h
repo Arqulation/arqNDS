@@ -77,11 +77,13 @@ struct Cart {
 	bool nandBufferValid;
 	uint8_t nandStatus;
 	uint8_t nandId[16];
-	// Infrared carts (game code "I..."): the first byte after chip select picks the save chip (00h)
-	// or the infrared port; irStep counts the bytes of an infrared command.
+	// Infrared carts (game code "I...", or a first byte 00h): the first byte after chip select picks
+	// the save chip (00h) or the infrared port; irStep counts the bytes of an infrared command.
 	bool infrared;
 	int irMode;
 	int irStep;
+	// Bytes sent since chip select, to find infrared carts by their 00h prefix.
+	int spiBytes;
 	// A DSiware title's public.sav and private.sav from save files (of the header's sizes), put on
 	// the eMMC at the next boot.
 	uint8_t* dsiSave[2];
