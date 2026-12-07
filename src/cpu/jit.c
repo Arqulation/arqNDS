@@ -17,8 +17,11 @@
 #include <unistd.h>
 
 // Blocks: from an address to the first instruction that leaves or changes the CPU's state (the
-// decoder's ARM(instEndsBlock)), at most MAX_INSTS, and never past the end of a 4K page, so each
-// block is in one code page. A backend (x64/backend.c, a64/backend.c) compiles them; without one,
+// decoder's ARM(instEndsBlock)), and never past a multiple of MAX_INSTS instructions' bytes (so never
+// past the end of a 4K page either, and each block is in one code page). Where a block ends depends on
+// the code alone, not on where compiling began: interrupts are taken between blocks, so a run that
+// starts with nothing compiled (after a save state is loaded) takes them where a run that compiled
+// the same code earlier does. A backend (x64/backend.c, a64/backend.c) compiles them; without one,
 // the block interpreter here runs them, and its results are what compiled code must match.
 
 enum { TABLE_BITS = JIT_TABLE_BITS };
@@ -271,7 +274,14 @@ static void currentMap(const struct NDS* nds, uint32_t* map) {
 	map[4] = nds->wramControl;
 	map[5] = nds->mainMask;
 	map[6] = nds->dsiMode;
-	map[7] = 0;
+	// What the ARM9's fetch costs come from (jitCodeCost, priced as blocks are compiled): the
+	// protection unit's regions and which of them the instruction cache holds.
+	uint32_t h = 2166136261u;
+	uint32_t const words[] = { c->control & 0x1001, c->codeCachable, c->region[0], c->region[1], c->region[2], c->region[3], c->region[4], c->region[5], c->region[6], c->region[7] };
+	for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); ++i) {
+		h = (h ^ words[i]) * 16777619u;
+	}
+	map[7] = h;
 }
 
 void jitMemoryChanged(struct NDS* nds) {
@@ -539,7 +549,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 		ji->cost = c->ops.codeCost(nds, at, thumb);
 		++count;
 		at += width;
-		if (endsBlock(c, core, &ji->in) || count == MAX_INSTS || !(at & 0xFFF)) {
+		if (endsBlock(c, core, &ji->in) || !(at & (MAX_INSTS * width - 1))) {
 			break;
 		}
 	}
