@@ -24,6 +24,8 @@
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
 //   --dump7 ADDR LEN FILE  the ARM7's view of memory at the end
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
+//   --save-state F FILE    a save state of the machine after F frames
+//   --load-state FILE      starts from a save state (at its frame) instead of the game's start
 
 static uint8_t* readFile(const char* path, size_t* size) {
 	FILE* f = fopen(path, "rb");
@@ -163,6 +165,9 @@ int main(int argc, char** argv) {
 	bool dumpArm7 = false;
 	FILE* wav = NULL;
 	uint32_t wavBytes = 0;
+	const char* stateOut = NULL;
+	const char* stateIn = NULL;
+	long stateAt = -1;
 	for (int i = 4; i < argc; ++i) {
 		if (!strcmp(argv[i], "--ppm-every") && i + 2 < argc) {
 			every = atol(argv[++i]);
@@ -193,6 +198,11 @@ int main(int argc, char** argv) {
 			cameraPaths[camera] = argv[++i];
 		} else if (!strcmp(argv[i], "--save-nand") && i + 1 < argc) {
 			nandOut = argv[++i];
+		} else if (!strcmp(argv[i], "--save-state") && i + 2 < argc) {
+			stateAt = atol(argv[++i]);
+			stateOut = argv[++i];
+		} else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) {
+			stateIn = argv[++i];
 		} else if (!strcmp(argv[i], "--status")) {
 			status = true;
 		} else if (!strcmp(argv[i], "--fast")) {
@@ -254,7 +264,33 @@ int main(int argc, char** argv) {
 		free(save);
 	}
 	ndsReset(nds);
-	for (long f = 0; f < frames; ++f) {
+	long first = 0;
+	if (stateIn) {
+		size_t size;
+		uint8_t* state = readFile(stateIn, &size);
+		if (!state || !ndsLoadState(nds, state, size)) {
+			fprintf(stderr, "%s isn't a state this game can load\n", stateIn);
+			return 1;
+		}
+		free(state);
+		first = (long) nds->frame;
+	}
+	for (long f = first; f <= frames; ++f) {
+		if (stateOut && f == stateAt) {
+			size_t const size = ndsStateSize(nds);
+			uint8_t* state = malloc(size);
+			FILE* out = state && ndsSaveState(nds, state, size) ? fopen(stateOut, "wb") : NULL;
+			if (out) {
+				fwrite(state, 1, size, out);
+				fclose(out);
+			} else {
+				fprintf(stderr, "the state wasn't written\n");
+			}
+			free(state);
+		}
+		if (f == frames) {
+			break;
+		}
 		uint16_t held = 0, ext = 0;
 		for (const char* p = keys; p && *p;) {
 			long start = strtol(p, (char**) &p, 10);

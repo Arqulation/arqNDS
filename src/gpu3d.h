@@ -6,6 +6,7 @@
 #define ARQ_NDS_GPU3D_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct NDS;
@@ -32,5 +33,10 @@ void gpu3dCheckIrq(struct NDS*);
 const uint32_t* gpu3dLine(struct NDS*, int line);
 // The same, for the 2D engines' thread, which runs only while no frame is rendering.
 const uint32_t* gpu3dFrameLine(struct NDS*, int line);
+// Save states (state.c), once the geometry thread and the frame being drawn are done: the engine,
+// the polygons in both lists and the frame drawn last.
+size_t gpu3dStateSize(struct NDS*);
+void gpu3dStateSave(struct NDS*, uint8_t* out);
+bool gpu3dStateLoad(struct NDS*, const uint8_t* in, size_t size);
 
 #endif

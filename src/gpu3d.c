@@ -2600,3 +2600,75 @@ const uint32_t* gpu3dLine(struct NDS* nds, int line) {
 	gpu3dSync(nds);
 	return nds->gpu3d->frame[line < 0 ? 0 : line > 191 ? 191 : line];
 }
+
+// A state holds the engine up to its per-pixel buffers (refilled by each frame drawn), then the
+// polygons in both lists. The frame drawn last stays, as the 2D engines still show it.
+static size_t stateHead(void) {
+	return offsetof(struct Gpu3D, depthBuf);
+}
+
+size_t gpu3dStateSize(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	gpu3dSync(nds);
+	gpu3dSyncGeometry(nds);
+	return stateHead() + (size_t) (g->polyCount[0] + g->polyCount[1]) * sizeof(struct Polygon);
+}
+
+void gpu3dStateSave(struct NDS* nds, uint8_t* out) {
+	struct Gpu3D* g = nds->gpu3d;
+	gpu3dSync(nds);
+	gpu3dSyncGeometry(nds);
+	memcpy(out, g, stateHead());
+	out += stateHead();
+	for (int b = 0; b < 2; ++b) {
+		memcpy(out, g->polys[b], (size_t) g->polyCount[b] * sizeof(struct Polygon));
+		out += (size_t) g->polyCount[b] * sizeof(struct Polygon);
+	}
+}
+
+bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
+	struct Gpu3D* g = nds->gpu3d;
+	if (size < stateHead()) {
+		return false;
+	}
+	int counts[2];
+	int geometry;
+	memcpy(counts, in + offsetof(struct Gpu3D, polyCount), sizeof(counts));
+	memcpy(&geometry, in + offsetof(struct Gpu3D, geometry), sizeof(geometry));
+	if (counts[0] < 0 || counts[0] > MAX_POLYGONS || counts[1] < 0 || counts[1] > MAX_POLYGONS || (geometry & ~1)
+	    || size != stateHead() + (size_t) (counts[0] + counts[1]) * sizeof(struct Polygon)) {
+		return false;
+	}
+	gpu3dSync(nds);
+	gpu3dSyncGeometry(nds);
+	struct Polygon* polys[2] = { g->polys[0], g->polys[1] };
+	struct RenderThread* thread = g->thread;
+	struct GeometryThread* geo = g->geo;
+	struct Polygon* last = g->lastPolys;
+	struct TexCache* texCache = g->texCache;
+	memcpy(g, in, stateHead());
+	in += stateHead();
+	g->polys[0] = polys[0];
+	g->polys[1] = polys[1];
+	g->thread = thread;
+	g->geo = geo;
+	g->lastPolys = last;
+	g->texCache = texCache;
+	g->inFlight = false;
+	// What was kept from frames drawn before goes: the decoded textures, the fog table, and the frame
+	// the next one is compared with.
+	texCacheClear(texCache);
+	g->fogValid = false;
+	g->lastValid = false;
+	memset(g->r.texture, 0, sizeof(g->r.texture));
+	memset(g->r.texPalette, 0, sizeof(g->r.texPalette));
+	memset(&g->lastR, 0, sizeof(g->lastR));
+	memset(g->polyTex, 0, sizeof(g->polyTex));
+	memset(g->order, 0, sizeof(g->order));
+	g->orderCount = 0;
+	for (int b = 0; b < 2; ++b) {
+		memcpy(g->polys[b], in, (size_t) counts[b] * sizeof(struct Polygon));
+		in += (size_t) counts[b] * sizeof(struct Polygon);
+	}
+	return true;
+}

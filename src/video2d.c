@@ -56,9 +56,6 @@ struct Line {
 
 // Each drawing thread has its own.
 static _Thread_local struct Line lines[2];
-// Window vertical states, latched per line as the hardware compares VCOUNT's low 8 bits.
-static bool winVertical[2][2];
-static bool capturing;
 
 // A line as the renderer needs it: the registers when its HBlank began. The memories it reads
 // (VRAM, palette, OAM) and the VRAM mapping don't change while lines wait (see video2dSync).
@@ -667,10 +664,10 @@ void video2dWindowLine(struct NDS* nds, int line) {
 			int y1 = e->winv[w] >> 8, y2 = e->winv[w] & 0xFF;
 			int ly = line & 0xFF;
 			if (ly == y1) {
-				winVertical[b][w] = true;
+				nds->winVertical[b][w] = true;
 			}
 			if (ly == y2) {
-				winVertical[b][w] = false;
+				nds->winVertical[b][w] = false;
 			}
 		}
 	}
@@ -1107,8 +1104,8 @@ void video2dReset(struct NDS* nds) {
 	video2dSync(nds);
 	memset(lineKeys, 0, sizeof(lineKeys));
 	memset(lines, 0, sizeof(lines));
-	memset(winVertical, 0, sizeof(winVertical));
-	capturing = false;
+	memset(nds->winVertical, 0, sizeof(nds->winVertical));
+	nds->capturing = false;
 	if (!queue.nds) {
 		const char* env = getenv("NDS_2D_THREAD");
 		queue.enabled = !env || atoi(env) != 0;
@@ -1116,6 +1113,11 @@ void video2dReset(struct NDS* nds) {
 		queue.drawers = drawers ? (atoi(drawers) == 4 ? 4 : 2) : sysconf(_SC_NPROCESSORS_ONLN) >= 12 ? 4 : 2;
 	}
 	queue.nds = nds;
+}
+
+void video2dForget(struct NDS* nds) {
+	video2dSync(nds);
+	memset(lineKeys, 0, sizeof(lineKeys));
 }
 
 void video2dStop(void) {
@@ -1143,14 +1145,14 @@ void video2dFrameStart(struct NDS* nds) {
 		}
 	}
 	// A capture asked for during the frame starts at line 0.
-	capturing = nds->dispcapcnt & 0x80000000u;
+	nds->capturing = nds->dispcapcnt & 0x80000000u;
 }
 
 void video2dRenderLine(struct NDS* nds, int line) {
 	struct LineJob job;
 	job.line = line;
-	job.capturing = capturing;
-	memcpy(job.winVertical, winVertical, sizeof(job.winVertical));
+	job.capturing = nds->capturing;
+	memcpy(job.winVertical, nds->winVertical, sizeof(job.winVertical));
 	job.powcnt1 = nds->powcnt1;
 	job.dispcapcnt = nds->dispcapcnt;
 	job.a = nds->engineA;
@@ -1163,8 +1165,8 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		lineKeys[0][line].valid = false;
 	}
 	job.skip[1] = unchanged(nds, 1, &job);
-	if (capturing && line == 191) {
-		capturing = false;
+	if (nds->capturing && line == 191) {
+		nds->capturing = false;
 		nds->dispcapcnt &= ~0x80000000u;
 	}
 	// The affine reference points move on by PB and PD each line.

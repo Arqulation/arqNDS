@@ -35,6 +35,9 @@ bool dsiLoadSystem(struct NDS* nds, const uint8_t* bios9, const uint8_t* bios7, 
 	}
 	memcpy(dsi->nand, nand, nandSize - 0x40);
 	dsi->nandSize = (uint32_t) (nandSize - 0x40);
+	free(dsi->nandOldSlot);
+	dsi->nandOldSlot = NULL;
+	dsi->nandOldCount = 0;
 	memcpy(dsi->bios9, bios9, SIZE_DSI_BIOS);
 	memcpy(dsi->bios7, bios7, SIZE_DSI_BIOS);
 	memcpy(dsi->firmware, firmware, SIZE_DSI_FIRMWARE);
@@ -118,6 +121,45 @@ uint8_t* dsiWram9(struct NDS* nds, uint32_t address) {
 uint8_t* dsiWram7(struct NDS* nds, uint32_t address) {
 	int32_t const page = nds->dsi->map7[(address >> 15) & (NWRAM_PAGES - 1)];
 	return page >= 0 ? &nds->dsi->nwram[page + (address & 0x7FFF)] : NULL;
+}
+
+void dsiNandWriting(struct Dsi* dsi, uint32_t offset, uint32_t length) {
+	uint32_t const sectors = dsi->nandSize / 512;
+	if (!dsi->nandOldSlot) {
+		dsi->nandOldSlot = calloc(sectors, sizeof(uint32_t));
+		if (!dsi->nandOldSlot) {
+			return;
+		}
+	}
+	for (uint32_t sector = offset / 512; sector < sectors && sector * 512 < offset + length; ++sector) {
+		if (dsi->nandOldSlot[sector]) {
+			continue;
+		}
+		if (dsi->nandOldCount == dsi->nandOldCapacity) {
+			uint32_t const capacity = dsi->nandOldCapacity ? dsi->nandOldCapacity * 2 : 256;
+			uint8_t* old = realloc(dsi->nandOld, (size_t) capacity * 512);
+			if (!old) {
+				return;
+			}
+			dsi->nandOld = old;
+			uint32_t* which = realloc(dsi->nandOldSector, capacity * sizeof(uint32_t));
+			if (!which) {
+				return;
+			}
+			dsi->nandOldSector = which;
+			dsi->nandOldCapacity = capacity;
+		}
+		memcpy(dsi->nandOld + (size_t) dsi->nandOldCount * 512, dsi->nand + (size_t) sector * 512, 512);
+		dsi->nandOldSector[dsi->nandOldCount] = sector;
+		dsi->nandOldSlot[sector] = ++dsi->nandOldCount;
+	}
+}
+
+void dsiNandMark(struct Dsi* dsi) {
+	for (uint32_t i = 0; i < dsi->nandOldCount; ++i) {
+		dsi->nandOldSlot[dsi->nandOldSector[i]] = 0;
+	}
+	dsi->nandOldCount = 0;
 }
 
 void dsiReset(struct NDS* nds) {

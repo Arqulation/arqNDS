@@ -153,6 +153,7 @@ static void writeBlockDone(struct NDS* nds) {
 	struct Sdmmc* sd = &nds->dsi->sd;
 	uint32_t const length = (uint32_t) blockBytes(sd);
 	if (sd->address + length <= sectorBytes(nds)) {
+		dsiNandWriting(nds->dsi, sd->address, length);
 		memcpy(nds->dsi->nand + sd->address, sd->buffer, length);
 	}
 	sd->address += length;

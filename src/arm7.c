@@ -300,6 +300,10 @@ static bool cp14Write(struct NDS* nds, uint32_t opcode, uint32_t value) {
 #include "arm-step.inc"
 #include "arm-run.inc"
 
+void arm7Refetch(struct NDS* nds) {
+	arm7_stepRefetch(nds);
+}
+
 void arm7Reset(struct NDS* nds, uint32_t entry) {
 	struct ArmCpu* cpu = &nds->arm7;
 	memset(cpu, 0, sizeof(*cpu));

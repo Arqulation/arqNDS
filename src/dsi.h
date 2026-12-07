@@ -156,6 +156,13 @@ struct Dsi {
 	uint32_t* cameraImage[2];
 	int cameraWidth[2];
 	int cameraHeight[2];
+	// For save states: the eMMC's 512-byte sectors written since the title started, each with what it
+	// held then (dsiNandWriting); nandOldSlot gives a sector's place in nandOld plus one, or 0.
+	uint32_t* nandOldSlot;
+	uint32_t* nandOldSector;
+	uint8_t* nandOld;
+	uint32_t nandOldCount;
+	uint32_t nandOldCapacity;
 
 	// System control (SCFG).
 	uint16_t scfgRom;
@@ -227,6 +234,11 @@ bool dsiSetCameraImage(struct NDS*, int camera, const uint32_t* pixels, int widt
 // for the CID and the console ID).
 bool dsiLoadSystem(struct NDS*, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize, const uint8_t* nand, size_t nandSize);
 void dsiReset(struct NDS*);
+// Before the eMMC's bytes from offset change, while a title runs: their sectors' contents are kept
+// as they were when it started. dsiNandMark makes the eMMC as it is now that starting point (after
+// the boot has installed the title).
+void dsiNandWriting(struct Dsi*, uint32_t offset, uint32_t length);
+void dsiNandMark(struct Dsi*);
 void dsiRemapWram(struct Dsi*);
 // Starts a DSi title as the launcher would (direct boot), in place of cartDirectBoot.
 void dsiDirectBoot(struct NDS*);

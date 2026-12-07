@@ -29,6 +29,7 @@ add_library(arq_nds STATIC
 	src/sdmmc.c
 	src/spi.c
 	src/spu.c
+	src/state.c
 	src/system.c
 	src/video.c
 	src/video2d.c

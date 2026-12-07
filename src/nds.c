@@ -74,6 +74,9 @@ void ndsDestroy(struct NDS* nds) {
 	spuDestroy(nds->spu);
 	if (nds->dsi) {
 		free(nds->dsi->nand);
+		free(nds->dsi->nandOldSlot);
+		free(nds->dsi->nandOldSector);
+		free(nds->dsi->nandOld);
 		free(nds->dsi->cameraImage[0]);
 		free(nds->dsi->cameraImage[1]);
 		free(nds->dsi);
@@ -340,6 +343,9 @@ void ndsReset(struct NDS* nds) {
 	spuStart(nds);
 	if (nds->jit) {
 		jitFlush(nds);
+	}
+	if (nds->dsi) {
+		dsiNandMark(nds->dsi);
 	}
 }
 

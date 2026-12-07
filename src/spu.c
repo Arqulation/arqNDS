@@ -75,6 +75,18 @@ void spuReset(struct NDS* nds) {
 	nds->spu->bias = 0x200;
 }
 
+size_t spuStateSize(void) {
+	return sizeof(struct Spu);
+}
+
+void spuStateSave(const struct NDS* nds, uint8_t* out) {
+	memcpy(out, nds->spu, sizeof(struct Spu));
+}
+
+void spuStateLoad(struct NDS* nds, const uint8_t* in) {
+	memcpy(nds->spu, in, sizeof(struct Spu));
+}
+
 void spuStart(struct NDS* nds) {
 	ndsSchedule(nds, EV_SPU, nds->now + SAMPLE_PERIOD);
 }

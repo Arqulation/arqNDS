@@ -235,6 +235,8 @@ struct NDS {
 	uint16_t powcnt1;
 	uint16_t powcnt2;
 	uint16_t wifiWait;
+	// Wifi's registers, so far kept as written (wifi.c).
+	uint8_t wifi[0x8000];
 	uint8_t haltControl;
 
 	// VRAM mapping, in 16K pages: per page, a mask of the banks there (bit n for bank A+n), for the
@@ -294,6 +296,10 @@ struct NDS {
 	uint32_t dispMmemFifo;
 	uint32_t* screenTop;
 	uint32_t* screenBottom;
+	// The windows' vertical states, latched per line as the hardware compares VCOUNT's low 8 bits;
+	// whether this frame captures (from line 0, as DISPCAPCNT asked then).
+	bool winVertical[2][2];
+	bool capturing;
 
 	// Serial devices and the cartridge.
 	struct Cart* cart;
@@ -399,6 +405,15 @@ enum { NDS_SAVE_GAME, NDS_SAVE_PRIVATE };
 bool ndsSetSave(struct NDS*, int which, const uint8_t* data, size_t size);
 uint8_t* ndsGetSave(struct NDS*, int which, size_t* size);
 
+// Save states: the whole machine at the end of a frame, for this build of the emulator, with the
+// same game and system files; a state from either mode loads in either. ndsStateSize is the size of
+// a state now (it grows with the DSi eMMC's sectors written since the title started); ndsSaveState
+// writes one there and fails when it doesn't fit. ndsLoadState leaves the machine as it was when it
+// refuses a state.
+size_t ndsStateSize(struct NDS*);
+bool ndsSaveState(struct NDS*, uint8_t* out, size_t capacity);
+bool ndsLoadState(struct NDS*, const uint8_t* state, size_t size);
+
 // Inside the emulator.
 void ndsSchedule(struct NDS*, enum Event, int64_t when);
 void ndsUnschedule(struct NDS*, enum Event);
@@ -451,9 +466,15 @@ static inline void ndsStepHook(struct NDS* nds, const struct ArmCpu* cpu, int wh
 
 void arm9Reset(struct NDS*, uint32_t entry);
 void arm7Reset(struct NDS*, uint32_t entry);
+// The two instructions ahead of the one running, read again from memory (after a state from Fast
+// mode, which doesn't keep them).
+void arm9Refetch(struct NDS*);
+void arm7Refetch(struct NDS*);
 void arm9Run(struct NDS*, int64_t until);
 void arm7Run(struct NDS*, int64_t until);
 void cp15Reset(struct NDS*);
+// What CP15's registers decide worked out again from them (after a state is loaded).
+void cp15Refresh(struct NDS*);
 
 uint32_t ndsRead9(struct NDS*, uint32_t address, int size);
 uint32_t ndsBusRead9(struct NDS*, uint32_t address, int size);
@@ -499,6 +520,8 @@ void video2dSync(struct NDS*);
 // After the CPU or DMA wrote palette RAM (offset, bytes).
 void video2dPaletteWritten(struct NDS*, uint32_t offset, int size);
 void video2dStop(void);
+// After a state is loaded: what lines were last drawn from is forgotten, so each is drawn again.
+void video2dForget(struct NDS*);
 void video2dReset(struct NDS*);
 void video2dFrameStart(struct NDS*);
 void video2dWindowLine(struct NDS*, int line);

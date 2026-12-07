@@ -91,6 +91,10 @@ static void cp15Update(struct NDS* nds) {
 	}
 }
 
+void cp15Refresh(struct NDS* nds) {
+	cp15Update(nds);
+}
+
 void cp15Reset(struct NDS* nds) {
 	struct Cp15* c = &nds->cp15;
 	uint8_t* table = c->cachable;
@@ -670,6 +674,10 @@ static uint32_t codeAt(struct NDS* nds, uint32_t address, int size) {
 #include "arm-decode.inc"
 #include "arm-step.inc"
 #include "arm-run.inc"
+
+void arm9Refetch(struct NDS* nds) {
+	arm9_stepRefetch(nds);
+}
 
 void arm9Reset(struct NDS* nds, uint32_t entry) {
 	struct ArmCpu* cpu = &nds->arm9;

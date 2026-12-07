@@ -5,6 +5,7 @@
 #ifndef ARQ_NDS_SPU_H
 #define ARQ_NDS_SPU_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 struct NDS;
@@ -17,6 +18,10 @@ void spuStart(struct NDS*);
 void spuEvent(struct NDS*, int64_t when);
 uint32_t spuRead(struct NDS*, uint32_t address, int size);
 void spuWrite(struct NDS*, uint32_t address, uint32_t value, int size);
+// Save states (state.c): the channels and capture units as they are.
+size_t spuStateSize(void);
+void spuStateSave(const struct NDS*, uint8_t* out);
+void spuStateLoad(struct NDS*, const uint8_t* in);
 
 // Wifi, on the ARM7 at 4800000h.
 uint32_t wifiRead(struct NDS*, uint32_t address, int size);
