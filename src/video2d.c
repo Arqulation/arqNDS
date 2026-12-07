@@ -1133,6 +1133,11 @@ void video2dStop(void) {
 	}
 	queue.started = false;
 	atomic_store(&queue.quit, false);
+	// Threads started again begin at the first job.
+	atomic_store(&queue.queued, 0);
+	for (int i = 0; i < queue.drawers; ++i) {
+		atomic_store(&queue.drawn[i], 0);
+	}
 }
 
 void video2dFrameStart(struct NDS* nds) {
