@@ -1,0 +1,108 @@
+# arqNDS
+
+An emulator for the Nintendo DS and DSi, built for ARM and x86 handhelds. It is one of the Arqulation
+emulators and is laid out as they are: the machine in `src/`, a libretro core in `libretro/`, the
+standalone app named by `app.cmake`, and the shared code (`arqulators/`, a git submodule) for the ARM
+processor, the code generators, the libretro pieces, archive reading and the app.
+
+It is new. What has been checked, and how, is in the tables below; what has not been is said just as
+plainly.
+
+## The machine
+
+| Part | How it is done |
+|---|---|
+| ARM9 (ARM946E-S) and ARM7 (ARM7TDMI) | Arqulators' shared ARM processor (`cpu/arm`), built twice with each one's bus. The ARM9 has its CP15: the protection unit, both TCMs, and the caches' tags for their timing. In DSi mode the ARM9 can run at twice the clock |
+| Fast mode | A recompiler for both processors (`src/cpu/`), with backends for x86-64 and 64-bit ARM, run a few hundred cycles at a time |
+| 2D engines | Both engines: text, affine and bitmap backgrounds, OBJs, windows, blending, mosaic, master brightness, VRAM display and display capture. Lines can be drawn on threads of their own |
+| 3D | The geometry engine (matrices, lighting, clipping, the FIFO and its timing) and a rasterizer with textures, toon and highlight shading, fog, edge marking, alpha blending and shadow polygons. A frame can render on a thread of its own |
+| Sound | The 16 channels (PCM8, PCM16, IMA-ADPCM, PSG and noise), the mixer and both capture units, at 32,768 Hz |
+| Game cards | KEY1 and KEY2 encryption, saves on EEPROM, FLASH or FRAM (the chip and its size found from what the game does), NAND cards, and the infrared port's prefix (the cards' sensors read as still) |
+| The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the power manager and the firmware |
+| Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
+| DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, or a picture the frontend gives), the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
+
+Not there yet: the DSi's DSP (a few DSi titles wait on it), the microphone, the 3D engine's
+anti-aliasing, wifi with other consoles (local play between two emulators, or the internet), the
+DSi's newer wifi, and the firmware's user settings other than the language.
+
+Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
+interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
+deterministic, and a state saved in one loads in the other.
+
+## Status
+
+Checked on x86-64 Linux with `ndsrun`, in Fast mode unless said otherwise. A run presses Start and A
+and touches the bottom screen on a fixed schedule; a game counts as running when both screens keep
+changing.
+
+| What | How many | Result |
+|---|---|---|
+| DS game cards, a fixed sample of the set | 150, 1500 frames each | 133 running; 12 on a menu waiting for input the schedule doesn't give; 3 still on their opening screens at the end (they run when given longer or other input); 2 quit when their wireless mode started, and now host or search as they should |
+| DSi game cards (DSi only) | 13 | 11 running, 2 waiting on the DSP |
+| DSiware | 24 | 20 running (two of them sit on their first question, whether the clock is right); 1 waiting on the DSP; 2 Korean titles look for fonts only a Korean console's eMMC has; 1 is system data, not a program |
+| Save states | 22 | A run continued from a state matches the unbroken run picture for picture and sample for sample: 6 DS games, 2 DSi cards and 3 DSiware titles, each in both modes |
+| libretro core | | The same pictures as `ndsrun`; its options pass Arqulators' `optcheck` |
+
+Not measured yet: speed on ARM handhelds, and the 64-bit ARM recompiler on real hardware.
+
+## Building
+
+```
+git submodule update --init
+cmake -B build && cmake --build build -j2
+```
+
+The build makes:
+
+- `build/arq_nds_libretro.so`, the libretro core. Copy `libretro/arq_nds_libretro.info` beside it
+  into the frontend's info folder.
+- `build/ndsrun`, which runs a game with no frontend: `ndsrun <system folder> game.nds 600 --fast
+  --ppm-every 100 frames --hash` writes every hundredth frame as an image and prints a hash of the
+  screens each frame. The comment at the top of `tools/ndsrun.c` lists the rest: keys and touches
+  from a script, saves, states, sound to a WAV file, memory dumps and the CPUs' state at the end.
+- `build/retrorun`, `build/lrshot` and `build/optcheck`, Arqulators' tools for running the core
+  headless and checking its options.
+- with `-DARQ_NDS_APP=ON`, the standalone app (it needs SDL2's development files).
+
+## The libretro core
+
+It opens game cards and DSiware (`.nds`, `.dsi`, `.srl`, `.ids`), on their own or in a `.zip` or
+`.7z`. A DSiware title in an archive may be its content file (named by its eight-digit content ID)
+with its TMD; the core picks the content the TMD names first. The system folder holds:
+
+| File | What it is |
+|---|---|
+| `bios9.bin`, `bios7.bin` | The DS's BIOSes (4 KB and 16 KB). Needed |
+| `firmware.bin` | The DS's firmware (256 KB). Needed |
+| `dsi_bios9.bin`, `dsi_bios7.bin` | The DSi's BIOSes (64 KB each). Needed for DSi titles |
+| `dsi_firmware.bin` | The DSi's SPI FLASH (128 KB). Needed for DSi titles |
+| `dsi_nand.bin` | The DSi's eMMC image, with no$gba's footer. Needed for DSi titles; never written to |
+
+DSi titles (DSiware, and game cards made only for the DSi) run in DSi mode; everything else runs as
+on a DS. The game's save is `<game>.sav` in the frontend's save folder (a DSi title's private save
+beside it as `<game>.private.sav`), written a second after the game stops writing it and when the
+game is closed.
+
+| RetroPad | DS |
+|---|---|
+| D-pad, A, B, X, Y, L, R, Start, Select | The same |
+| L2 | Swaps the screens (or which one shows, in a single-screen layout) |
+| Right stick | Moves a cursor over the bottom screen |
+| R2 or R3 | Touches the bottom screen at the cursor |
+| A mouse or touchscreen | Touches the bottom screen where it points |
+
+The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode and the firmware's
+language under System, the screens' layout and the gap between them under Video, and the stick's
+cursor under Input. With the language on Auto, a DSi title made only for other regions gets its
+region's language.
+
+## Sources
+
+The machine is written from GBATEK (Martin Korth's documentation of the DS and DSi hardware) and from
+what the consoles' own programs need when run on it: the BIOSes, the firmware and games. Other
+emulators are not taken as evidence of what the hardware does.
+
+## License
+
+GPL-2.0-or-later (`LICENSE`).

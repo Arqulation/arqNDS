@@ -15,7 +15,8 @@
 //   --ppm-every N PREFIX   both screens (top over bottom) every N frames, as PREFIX-FFFFF.ppm
 //   --hash                 a hash of both screens per frame
 //   --keys "F:KEYS:N,..."  hold KEYS (letters a b s S r l u d R L x y) from frame F for N frames
-//   --touch "F:X:Y:N,..."  touch X,Y from frame F for N frames
+//   --touch "F:X:Y:N,..."  touch X,Y from frame F for N frames (--keys and --touch given again add to
+//                          the list)
 //   --status               where both CPUs are at the end
 //   --save FILE            the save: loaded when the file is there, written at the end
 //   --save-private FILE    a DSi title's private.sav, the same way
@@ -142,6 +143,22 @@ static uint16_t keyBits(const char* s, uint16_t* ext) {
 	return k;
 }
 
+// A list option given again: the lists joined.
+static const char* addToList(const char* list, const char* more) {
+	if (!list) {
+		return more;
+	}
+	size_t const a = strlen(list), b = strlen(more);
+	char* joined = malloc(a + b + 2);
+	if (!joined) {
+		return list;
+	}
+	memcpy(joined, list, a);
+	joined[a] = ',';
+	memcpy(joined + a + 1, more, b + 1);
+	return joined;
+}
+
 int main(int argc, char** argv) {
 	if (argc < 4) {
 		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast]\n", argv[0]);
@@ -177,9 +194,9 @@ int main(int argc, char** argv) {
 		} else if (!strcmp(argv[i], "--hash")) {
 			hash = true;
 		} else if (!strcmp(argv[i], "--keys") && i + 1 < argc) {
-			keys = argv[++i];
+			keys = addToList(keys, argv[++i]);
 		} else if (!strcmp(argv[i], "--touch") && i + 1 < argc) {
-			touch = argv[++i];
+			touch = addToList(touch, argv[++i]);
 		} else if ((!strcmp(argv[i], "--dump9") || !strcmp(argv[i], "--dump7")) && i + 3 < argc) {
 			dumpArm7 = argv[i][6] == '7';
 			dumpAddress = (uint32_t) strtoul(argv[++i], NULL, 16);

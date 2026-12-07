@@ -40,6 +40,7 @@ struct NDS* ndsCreate(void) {
 	ndsDebug.dsiLog = getenv("NDS_DSILOG");
 	ndsDebug.ipcLog = getenv("NDS_IPCLOG");
 	ndsDebug.spiLog = getenv("NDS_SPILOG");
+	ndsDebug.wifiLog = getenv("NDS_WIFILOG");
 	ndsDebug.noObj = getenv("NDS_NO_OBJ");
 	struct NDS* nds = calloc(1, sizeof(*nds));
 	if (!nds) {
@@ -337,6 +338,7 @@ void ndsReset(struct NDS* nds) {
 	nds->powcnt1 = 0x820F;
 	nds->powcnt2 = 1;
 	nds->wifiWait = 0x30;
+	wifiReset(nds);
 	nds->biosProtect = 0x1204;
 	nds->spiControl = 0;
 	nds->pmRegs[0] = 0x0D;
@@ -546,6 +548,9 @@ static void runEvents(struct NDS* nds) {
 			break;
 		case EV_CAMERA:
 			cameraEvent(nds);
+			break;
+		case EV_WIFI:
+			wifiEvent(nds, when);
 			break;
 		}
 	}

@@ -23,7 +23,9 @@ size_t spuStateSize(void);
 void spuStateSave(const struct NDS*, uint8_t* out);
 void spuStateLoad(struct NDS*, const uint8_t* in);
 
-// Wifi, on the ARM7 at 4800000h.
+// Wifi, on the ARM7 at 4800000h: wifiReset at power on, wifiEvent for EV_WIFI.
+void wifiReset(struct NDS*);
+void wifiEvent(struct NDS*, int64_t when);
 uint32_t wifiRead(struct NDS*, uint32_t address, int size);
 void wifiWrite(struct NDS*, uint32_t address, uint32_t value, int size);
 

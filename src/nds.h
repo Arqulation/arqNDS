@@ -182,6 +182,34 @@ struct Inst;
 struct Gpu3D;
 struct Spu;
 
+// The wifi chip (wifi.c), alone on its channel: what it sends nobody hears, and nothing comes in.
+struct Wifi {
+	// The registers by halfword (offsets 000h-FFEh), the 8K of wifi RAM, and the baseband and RF
+	// chips' registers, which go through serial ports.
+	uint16_t reg[0x800];
+	uint8_t ram[0x2000];
+	uint8_t bb[0x100];
+	uint32_t rf[0x40];
+	// W_US_COUNT as it was at usTime, and the fraction of a microsecond past it (in 1/16756991 us);
+	// ms is W_US_COUNT's bits 10 up when the millisecond counters last moved.
+	uint64_t us;
+	int64_t usTime;
+	int64_t usFraction;
+	uint64_t ms;
+	// W_CONTENTFREE counts down by itself from contentFreeTime.
+	int64_t contentFreeTime;
+	// The pre-beacon interrupt has come for the beacon ahead.
+	bool preBeaconDone;
+	// (W_IF & W_IE) != 0: the ARM7's interrupt is requested when this becomes true.
+	bool line;
+	uint16_t random;
+	// The transfer under way: which (txSlot: 0 LOC1, 2 LOC2, 3 LOC3, 4 beacon; -1 none), what part of
+	// it ends at txWhen (1 the preamble, 2 the frame, 3 waiting for an acknowledgement).
+	int txSlot;
+	int txPhase;
+	int64_t txWhen;
+};
+
 struct NDS {
 	struct ArmCpu arm9;
 	struct ArmCpu arm7;
@@ -235,8 +263,7 @@ struct NDS {
 	uint16_t powcnt1;
 	uint16_t powcnt2;
 	uint16_t wifiWait;
-	// Wifi's registers, so far kept as written (wifi.c).
-	uint8_t wifi[0x8000];
+	struct Wifi wifi;
 	uint8_t haltControl;
 
 	// VRAM mapping, in 16K pages: per page, a mask of the banks there (bit n for bank A+n), for the
@@ -388,6 +415,7 @@ enum Event {
 	EV_SPI,
 	EV_SDMMC,
 	EV_CAMERA,
+	EV_WIFI,
 	EV_COUNT,
 };
 
@@ -464,10 +492,11 @@ void ndsSetLanguage(struct NDS*, int language);
 void ndsTrace(struct NDS*, const struct ArmCpu*, int which);
 extern bool ndsTracing;
 // More debugging switches, read once from the environment: NDS_CARTLOG, NDS_SAVELOG, NDS_DSILOG,
-// NDS_IPCLOG, NDS_SPILOG log card commands, save bytes, DSi I/O, words sent through the IPC FIFOs
-// and bytes on the SPI bus (firmware, touchscreen, power); NDS_NO_OBJ leaves OBJs out.
+// NDS_IPCLOG, NDS_SPILOG, NDS_WIFILOG log card commands, save bytes, DSi I/O, words sent through the
+// IPC FIFOs, bytes on the SPI bus (firmware, touchscreen, power) and wifi register accesses;
+// NDS_NO_OBJ leaves OBJs out.
 extern struct NdsDebug {
-	bool cartLog, saveLog, dsiLog, ipcLog, spiLog, noObj;
+	bool cartLog, saveLog, dsiLog, ipcLog, spiLog, wifiLog, noObj;
 } ndsDebug;
 
 // Before each instruction: counts entries to the undefined-instruction and abort vectors (for
