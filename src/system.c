@@ -8,6 +8,8 @@
 
 #include "gpu3d.h"
 
+#include <stdio.h>
+
 // Timers, DMA, IPC and the maths unit ("DS System and Built-in Peripherals"; timers and DMA work as
 // GBATEK's GBA chapters describe, with the DS changes it lists).
 
@@ -375,6 +377,9 @@ void ipcFifoSend(struct NDS* nds, bool arm9, uint32_t value) {
 	if (own->ipcFifoCount == 16) {
 		own->ipcFifoControl |= 0x4000;
 		return;
+	}
+	if (ndsDebug.ipcLog) {
+		fprintf(stderr, "ipc: arm%d sends %08x, pc %08x, frame %u\n", arm9 ? 9 : 7, value, arm9 ? nds->arm9.r[15] : nds->arm7.r[15], nds->frame);
 	}
 	bool otherBefore = receiveCondition(other, own);
 	own->ipcFifo[(own->ipcFifoHead + own->ipcFifoCount) & 15] = value;

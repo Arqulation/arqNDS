@@ -22,6 +22,7 @@
 //   --save-nand FILE       the DSi eMMC image as the run left it (without no$gba's footer)
 //   --camera N FILE        what DSi camera N (0 internal, 1 external) sees, a binary PPM
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
+//   --dump7 ADDR LEN FILE  the ARM7's view of memory at the end
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 
 static uint8_t* readFile(const char* path, size_t* size) {
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
 	const char* cameraPaths[2] = { NULL, NULL };
 	uint32_t dumpAddress = 0, dumpLength = 0;
 	const char* dumpPath = NULL;
+	bool dumpArm7 = false;
 	FILE* wav = NULL;
 	uint32_t wavBytes = 0;
 	for (int i = 4; i < argc; ++i) {
@@ -171,7 +173,8 @@ int main(int argc, char** argv) {
 			keys = argv[++i];
 		} else if (!strcmp(argv[i], "--touch") && i + 1 < argc) {
 			touch = argv[++i];
-		} else if (!strcmp(argv[i], "--dump9") && i + 3 < argc) {
+		} else if ((!strcmp(argv[i], "--dump9") || !strcmp(argv[i], "--dump7")) && i + 3 < argc) {
+			dumpArm7 = argv[i][6] == '7';
 			dumpAddress = (uint32_t) strtoul(argv[++i], NULL, 16);
 			dumpLength = (uint32_t) strtoul(argv[++i], NULL, 16);
 			dumpPath = argv[++i];
@@ -346,7 +349,7 @@ int main(int argc, char** argv) {
 	if (dumpPath) {
 		FILE* f = fopen(dumpPath, "wb");
 		for (uint32_t i = 0; f && i < dumpLength; ++i) {
-			uint8_t byte = (uint8_t) ndsRead9(nds, dumpAddress + i, 1);
+			uint8_t byte = (uint8_t) (dumpArm7 ? ndsRead7(nds, dumpAddress + i, 1) : ndsRead9(nds, dumpAddress + i, 1));
 			fwrite(&byte, 1, 1, f);
 		}
 		if (f) {

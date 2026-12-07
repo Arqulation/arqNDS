@@ -421,10 +421,11 @@ void ndsSetFast(struct NDS*, bool fast);
 // time, from frame NDS_TRACE_FRAME on, for NDS_TRACE_COUNT instructions.
 void ndsTrace(struct NDS*, const struct ArmCpu*, int which);
 extern bool ndsTracing;
-// More debugging switches, read once from the environment: NDS_CARTLOG, NDS_SAVELOG, NDS_DSILOG
-// log card commands, save bytes and DSi I/O; NDS_NO_OBJ leaves OBJs out.
+// More debugging switches, read once from the environment: NDS_CARTLOG, NDS_SAVELOG, NDS_DSILOG,
+// NDS_IPCLOG log card commands, save bytes, DSi I/O and words sent through the IPC FIFOs;
+// NDS_NO_OBJ leaves OBJs out.
 extern struct NdsDebug {
-	bool cartLog, saveLog, dsiLog, noObj;
+	bool cartLog, saveLog, dsiLog, ipcLog, noObj;
 } ndsDebug;
 
 // Before each instruction: counts entries to the undefined-instruction and abort vectors (for
