@@ -39,6 +39,7 @@ struct NDS* ndsCreate(void) {
 	ndsDebug.saveLog = getenv("NDS_SAVELOG");
 	ndsDebug.dsiLog = getenv("NDS_DSILOG");
 	ndsDebug.ipcLog = getenv("NDS_IPCLOG");
+	ndsDebug.spiLog = getenv("NDS_SPILOG");
 	ndsDebug.noObj = getenv("NDS_NO_OBJ");
 	struct NDS* nds = calloc(1, sizeof(*nds));
 	if (!nds) {

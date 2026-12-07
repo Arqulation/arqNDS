@@ -6,6 +6,8 @@
 
 #include "dsi.h"
 
+#include <stdio.h>
+
 // The ARM7's SPI bus ("DS Serial Peripheral Interface Bus"): the power management device, the
 // firmware flash and the touchscreen controller. A transfer completes at once.
 
@@ -274,6 +276,9 @@ void spiWrite(struct NDS* nds, uint8_t value) {
 		break;
 	}
 	nds->spiData = out;
+	if (ndsDebug.spiLog) {
+		fprintf(stderr, "spi: device %d out %02x in %02x hold %d, arm7 pc %08x, frame %u line %u\n", device, value, out, !!(nds->spiControl & 0x800), nds->arm7.r[15], nds->frame, nds->vcount);
+	}
 	if (!(nds->spiControl & 0x800)) {
 		nds->spiSelected = false;
 		if (device == DEV_FIRMWARE) {
