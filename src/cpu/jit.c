@@ -353,11 +353,18 @@ static void addSite(struct LinkSites* l, uint8_t* site) {
 	l->sites[l->count++] = site;
 }
 
+// The valid block for a key. Invalidated blocks leave the chain as it's walked: code rewritten and
+// compiled again and again would otherwise leave a longer chain to walk each time.
 static struct Block* lookup(struct JitCore* c, uint32_t key) {
-	for (uint32_t index = c->table[slot(key)]; index; index = c->blocks[index - 1].next) {
+	uint32_t* link = &c->table[slot(key)];
+	for (uint32_t index = *link; index; index = *link) {
 		struct Block* b = &c->blocks[index - 1];
-		if (b->key == key && b->valid) {
+		if (!b->valid) {
+			*link = b->next;
+		} else if (b->key == key) {
 			return b;
+		} else {
+			link = &b->next;
 		}
 	}
 	return NULL;
