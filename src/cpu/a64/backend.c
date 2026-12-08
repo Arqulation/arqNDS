@@ -600,6 +600,19 @@ static void jumpW0(struct Compiler* c) {
 	aB(e, c->jc->dispatch);
 }
 
+// A PC loaded into w0 (and r15): ARMv5 switches instruction set on its bit 0 unless CP15 turns that
+// off; then the jump.
+static void loadedPcW0(struct Compiler* c) {
+	struct Emitter* e = &c->e;
+	if (c->core == 0) {
+		aLdr(e, 16, NDS_REG, (uint32_t) (offsetof(struct NDS, cp15) + offsetof(struct Cp15, control)));
+		uint8_t* fixed = aTbnz(e, 16, 15, NULL);
+		interworkW0(c);
+		patchHere(e, fixed);
+	}
+	jumpW0(c);
+}
+
 static void emitAlu(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	int const op = in->op;
@@ -820,6 +833,9 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	aBl(e, c->jc->mem[memKind(in)]);
 	if (in->load) {
 		storeGuest(c, in->rd, 0);
+		if (in->rd == 15) {
+			loadedPcW0(c);
+		}
 	} else {
 		storeExit(c, pc);
 	}
@@ -919,15 +935,8 @@ static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 		storeExit(c, pc);
 	}
 	if (in->load && (in->list & 0x8000)) {
-		// A loaded PC: ARMv5 switches instruction set on its bit 0 unless CP15 turns that off.
 		aLdr(e, 0, NDS_REG, regOffset(c->core, 15));
-		if (c->core == 0) {
-			aLdr(e, 16, NDS_REG, (uint32_t) (offsetof(struct NDS, cp15) + offsetof(struct Cp15, control)));
-			uint8_t* fixed = aTbnz(e, 16, 15, NULL);
-			interworkW0(c);
-			patchHere(e, fixed);
-		}
-		jumpW0(c);
+		loadedPcW0(c);
 	}
 	if (skip) {
 		patchHere(e, skip);
@@ -1049,6 +1058,22 @@ static void emitMrs(struct Compiler* c, const struct Inst* in) {
 	uint8_t* skip = condSkip(c, in->cond);
 	aBl(e, c->jc->flagsOut);
 	aLdr(e, hostReg[in->rd], NDS_REG, cpuField(c->core, in->spsr ? offsetof(struct ArmCpu, spsr) : offsetof(struct ArmCpu, cpsr)));
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// An MRC from p15 that cp15ReadCompiles answers.
+static void emitCp15Read(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t value;
+	int const kind = cp15ReadCompiles(c->core, in, &value);
+	uint8_t* skip = condSkip(c, in->cond);
+	if (kind == CP15_FIELD) {
+		aLdr(e, hostReg[in->rd], NDS_REG, value);
+	} else {
+		aMovImm(e, hostReg[in->rd], value);
+	}
 	if (skip) {
 		patchHere(e, skip);
 	}
@@ -1388,6 +1413,15 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 				emitInterpret(c, in);
 			}
 			break;
+		case I_COPROC: {
+			uint32_t value;
+			if (cp15ReadCompiles(core, in, &value) != CP15_NONE) {
+				emitCp15Read(c, in);
+			} else {
+				emitInterpret(c, in);
+			}
+			break;
+		}
 		case I_MSR:
 			if (msrCompiles(core, in)) {
 				emitMsrFlags(c, in);

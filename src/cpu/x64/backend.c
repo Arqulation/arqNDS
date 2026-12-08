@@ -812,6 +812,19 @@ static void emitMemDouble(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
+// A PC loaded into eax (and r15): ARMv5 switches instruction set on its bit 0 unless CP15 turns
+// that off; then the jump.
+static void loadedPcEax(struct Compiler* c) {
+	struct Emitter* e = &c->e;
+	if (c->core == 0) {
+		xTestI(e, 4, ndsField(offsetof(struct NDS, cp15) + offsetof(struct Cp15, control)), 1u << 15);
+		uint8_t* fixed = xJcc(e, CC_NE, NULL);
+		interworkEax(c);
+		patchHere(e, fixed);
+	}
+	jumpEax(c);
+}
+
 static void emitMem(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint32_t const pc = pcRead(in);
@@ -835,6 +848,9 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 	xCall(e, c->jc->mem[memKind(in)]);
 	if (in->load) {
 		storeGuest(c, in->rd, RAX);
+		if (in->rd == 15) {
+			loadedPcEax(c);
+		}
 	} else {
 		storeExit(c, pc);
 	}
@@ -934,15 +950,8 @@ static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 		storeExit(c, pc);
 	}
 	if (in->load && (in->list & 0x8000)) {
-		// A loaded PC: ARMv5 switches instruction set on its bit 0 unless CP15 turns that off.
 		xLoad(e, 4, RAX, regSlot(c->core, 15));
-		if (c->core == 0) {
-			xTestI(e, 4, ndsField(offsetof(struct NDS, cp15) + offsetof(struct Cp15, control)), 1u << 15);
-			uint8_t* fixed = xJcc(e, CC_NE, NULL);
-			interworkEax(c);
-			patchHere(e, fixed);
-		}
-		jumpEax(c);
+		loadedPcEax(c);
 	}
 	if (skip) {
 		patchHere(e, skip);
@@ -1080,6 +1089,23 @@ static void emitMrs(struct Compiler* c, const struct Inst* in) {
 	uint8_t* skip = condSkip(c, in->cond);
 	xCall(e, c->jc->flagsOut);
 	xLoad(e, 4, RCX, M(NDS_REG, cpuField(c->core, in->spsr ? offsetof(struct ArmCpu, spsr) : offsetof(struct ArmCpu, cpsr))));
+	storeGuest(c, in->rd, RCX);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// An MRC from p15 that cp15ReadCompiles answers.
+static void emitCp15Read(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t value;
+	int const kind = cp15ReadCompiles(c->core, in, &value);
+	uint8_t* skip = condSkip(c, in->cond);
+	if (kind == CP15_FIELD) {
+		xLoad(e, 4, RCX, M(NDS_REG, value));
+	} else {
+		xMovIKeepFlags(e, RCX, value);
+	}
 	storeGuest(c, in->rd, RCX);
 	if (skip) {
 		patchHere(e, skip);
@@ -1419,6 +1445,15 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 				emitInterpret(c, in);
 			}
 			break;
+		case I_COPROC: {
+			uint32_t value;
+			if (cp15ReadCompiles(core, in, &value) != CP15_NONE) {
+				emitCp15Read(c, in);
+			} else {
+				emitInterpret(c, in);
+			}
+			break;
+		}
 		case I_MSR:
 			if (msrCompiles(core, in)) {
 				emitMsrFlags(c, in);

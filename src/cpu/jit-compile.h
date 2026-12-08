@@ -117,13 +117,13 @@ static inline bool aluCompiles(const struct Inst* in) {
 	return !shiftsByReg(in) || (in->rn != 15 && in->op2.rm != 15 && in->op2.rs != 15);
 }
 
-// Loads and stores, but for loads into r15 and writeback to r15; LDRD and STRD but for a pair
-// reaching r15.
+// Loads and stores, but for loads of less than a word into r15 and writeback to r15; LDRD and STRD
+// but for a pair reaching r15. A word loaded into r15 jumps through the dispatcher, as LDM's.
 static inline bool memCompiles(const struct Inst* in) {
 	if (in->size == 8 && in->rd >= 14) {
 		return false;
 	}
-	return !(in->load && in->rd == 15) && !(in->writeback && in->rn == 15);
+	return !(in->load && in->rd == 15 && in->size != 4) && !(in->writeback && in->rn == 15);
 }
 
 // LDM and STM, but for an empty list, the user bank, r15 as the base, and writeback with the base
@@ -158,6 +158,78 @@ static inline bool msrCompiles(int core, const struct Inst* in) {
 // set, and User mode) to the interpreter. Its flags count as read and none as written.
 static inline bool msrControlCompiles(const struct Inst* in) {
 	return !in->spsr && (in->fieldMask & 0xFF) && (in->op2.isImm || in->op2.rm != 15);
+}
+
+// An MRC from the ARM9's p15 that the code answers itself, as cp15Read (arm9.c) would: with a
+// constant, or a load of a word of struct NDS (at *value). The rest go to the interpreter.
+enum { CP15_NONE, CP15_CONSTANT, CP15_FIELD };
+static inline int cp15ReadCompiles(int core, const struct Inst* in, uint32_t* value) {
+	uint32_t const op = in->opcode;
+	if (core != 0 || in->kind != I_COPROC || !in->load || in->rd == 15 || ((op >> 8) & 15) != 15) {
+		return CP15_NONE;
+	}
+	unsigned const crn = (op >> 16) & 15, crm = op & 15, op2 = (op >> 5) & 7;
+	size_t const at = offsetof(struct NDS, cp15);
+	size_t field;
+	switch (crn << 8 | crm << 4 | op2) {
+	case 0x000:
+	case 0x003:
+	case 0x004:
+	case 0x005:
+	case 0x006:
+	case 0x007:
+		*value = 0x41059461;
+		return CP15_CONSTANT;
+	case 0x001:
+		*value = 0x0F0D2112;
+		return CP15_CONSTANT;
+	case 0x002:
+		*value = 0x00140180;
+		return CP15_CONSTANT;
+	case 0x100:
+		field = offsetof(struct Cp15, control);
+		break;
+	case 0x200:
+		field = offsetof(struct Cp15, dataCachable);
+		break;
+	case 0x201:
+		field = offsetof(struct Cp15, codeCachable);
+		break;
+	case 0x300:
+		field = offsetof(struct Cp15, writeBufferable);
+		break;
+	case 0x500:
+	case 0x501:
+		return CP15_NONE;
+	case 0x502:
+		field = offsetof(struct Cp15, dataPermissions);
+		break;
+	case 0x503:
+		field = offsetof(struct Cp15, codePermissions);
+		break;
+	case 0x910:
+		field = offsetof(struct Cp15, dtcmSetting);
+		break;
+	case 0x911:
+		field = offsetof(struct Cp15, itcmSetting);
+		break;
+	case 0xD00:
+		*value = 0;
+		return CP15_CONSTANT;
+	case 0xD01:
+	case 0xD11:
+		field = offsetof(struct Cp15, traceProcessId);
+		break;
+	default:
+		if (crn == 6 && op2 <= 1) {
+			field = offsetof(struct Cp15, region) + 4 * (crm & 7);
+			break;
+		}
+		*value = 0;
+		return CP15_CONSTANT;
+	}
+	*value = (uint32_t) (at + field);
+	return CP15_FIELD;
 }
 
 // The carry a shifter leaves, where an instruction's flags take it from the shifter.
@@ -212,7 +284,7 @@ static inline int flagsRead(int core, const struct Inst* in) {
 		}
 		return readsCarry(&in->op2) ? F_C : 0;
 	case I_MEM:
-		if (!memCompiles(in) || !in->load) {
+		if (!memCompiles(in) || !in->load || in->rd == 15) {
 			return F_ALL;
 		}
 		return readsCarry(&in->op2) ? F_C : 0;
@@ -231,6 +303,10 @@ static inline int flagsRead(int core, const struct Inst* in) {
 		return 0;
 	case I_MSR:
 		return msrCompiles(core, in) ? 0 : F_ALL;
+	case I_COPROC: {
+		uint32_t value;
+		return cp15ReadCompiles(core, in, &value) != CP15_NONE ? 0 : F_ALL;
+	}
 	default:
 		return F_ALL;
 	}
