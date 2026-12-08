@@ -52,6 +52,11 @@ struct Polygon {
 };
 
 enum { MAX_BANDS = 8, SPINS = 4000 };
+// The render threads' count is measured (chooseBands): TRY_WINDOWS runs of TRY_WINDOW frames, at
+// base and bands in turn, after TRY_FIRST frames and then TRY_EVERY, twice as long after each try
+// that keeps the count up to TRY_MOST; bands is kept when its frames took less time by more than
+// 1/TRY_MARGIN, and a try whose first window at bands took more by as much ends there.
+enum { TRY_WINDOW = 16, TRY_WINDOWS = 4, TRY_FIRST = 120, TRY_EVERY = 600, TRY_MOST = 2400, TRY_MARGIN = 16 };
 // A frame is drawn in chunks of lines, in order: each chunk's polygons (phase 0), then, once the
 // chunks beside it have theirs, its edge marking and fog (phase 1), which read the lines next to
 // it. So the first lines are done first, and the 2D engines' thread shows each chunk as soon as it
@@ -101,18 +106,34 @@ struct RenderThread {
 	pthread_t thread;
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
-	// Threads drawing a frame (NDS_3D_BANDS; by default half the host's cores, two to four, as more
-	// on a small host only take turns from the emulator's other threads): the rendering thread and
-	// helpers. Each takes the next of a frame's tasks (renderChunks) in turn.
+	// Threads drawing a frame: the rendering thread and helpers, each taking the next of the frame's
+	// tasks (renderChunks) in turn. NDS_3D_BANDS fixes their number; by default it's half the host's
+	// cores, two to four, as more on a small host only take turns from the emulator's other threads
+	// (base), and up to four (bands) where they're measured to be faster (chooseBands).
 	int bands;
+	int base;
 	int helpers;
 	pthread_t helper[MAX_BANDS];
+	// How many draw the next frame (base or bands), set by the CPU's thread.
+	atomic_int drawers;
+	// For chooseBands, on the CPU's thread: the emulator's time at the last frame, frames left before
+	// the next try and between the last two, the frame of the try (from 1; 0 between tries), the time
+	// of each count's frames in the try, and whether the last kept bands.
+	int64_t lastBusy;
+	int untilTry;
+	int tryEvery;
+	int tryFrame;
+	int64_t tryTime[2];
+	bool more;
+	// The helpers' cue: a count of frames in steps of 16, plus how many threads draw this one. Helpers
+	// past that count wait for a frame they draw; one asleep has its bit in sleeping and waits on its
+	// own bandCond, so a frame wakes only the ones that draw it.
 	atomic_uint generation;
 	atomic_uint finished;
-	atomic_int sleeping;
+	atomic_uint sleeping;
 	atomic_bool stop;
 	pthread_mutex_t bandMutex;
-	pthread_cond_t bandCond;
+	pthread_cond_t bandCond[MAX_BANDS];
 	// The tasks taken so far this frame, and the chunks done in each phase. The 2D engines' thread
 	// waits on lineCond (with mutex) for a chunk to be done.
 	atomic_int nextTask;
@@ -326,8 +347,14 @@ struct Gpu3D* gpu3dCreate(void) {
 	g->geo->enabled = !geo || atoi(geo) != 0;
 	const char* bands = getenv("NDS_3D_BANDS");
 	int const cpus = ndsCpus();
-	g->thread->bands = bands ? atoi(bands) : cpus >= 8 ? 4 : cpus >= 6 ? 3 : 2;
-	g->thread->bands = g->thread->bands < 1 ? 1 : g->thread->bands > MAX_BANDS ? MAX_BANDS : g->thread->bands;
+	struct RenderThread* t = g->thread;
+	t->base = bands ? atoi(bands) : cpus >= 8 ? 4 : cpus >= 6 ? 3 : 2;
+	t->base = t->base < 1 ? 1 : t->base > MAX_BANDS ? MAX_BANDS : t->base;
+	t->bands = bands || cpus < 4 || t->base >= 4 ? t->base : 4;
+	// The first try, made early on, waits no longer after it for keeping base.
+	t->untilTry = TRY_FIRST;
+	t->tryEvery = TRY_EVERY / 2;
+	atomic_init(&t->drawers, t->base);
 	return g;
 }
 
@@ -347,14 +374,18 @@ void gpu3dDestroy(struct Gpu3D* g) {
 	if (t && t->helpers) {
 		pthread_mutex_lock(&t->bandMutex);
 		atomic_store(&t->stop, true);
-		atomic_fetch_add(&t->generation, 1);
-		pthread_cond_broadcast(&t->bandCond);
+		atomic_fetch_add(&t->generation, 16);
+		for (int i = 1; i <= t->helpers; ++i) {
+			pthread_cond_signal(&t->bandCond[i]);
+		}
 		pthread_mutex_unlock(&t->bandMutex);
 		for (int i = 0; i < t->helpers; ++i) {
 			pthread_join(t->helper[i], NULL);
 		}
 		pthread_mutex_destroy(&t->bandMutex);
-		pthread_cond_destroy(&t->bandCond);
+		for (int i = 1; i <= t->helpers; ++i) {
+			pthread_cond_destroy(&t->bandCond[i]);
+		}
 	}
 	if (t && t->started) {
 		pthread_mutex_lock(&t->mutex);
@@ -2599,6 +2630,8 @@ static void relax(void) {
 
 struct Helper {
 	struct RenderThread* t;
+	// Counted from 1 (the rendering thread is 0).
+	int index;
 };
 
 static struct Helper helperArgs[MAX_BANDS];
@@ -2661,6 +2694,11 @@ static void chunksWork(struct NDS* nds, struct RenderThread* t) {
 	}
 }
 
+// Whether a helper is to draw the frame of generation now, or stop.
+static bool helperCalled(const struct Helper* h, unsigned now, unsigned seen) {
+	return now != seen && (h->index < (int) (now & 15) || atomic_load(&h->t->stop));
+}
+
 static void* bandHelper(void* argument) {
 	struct Helper* h = argument;
 	struct RenderThread* t = h->t;
@@ -2669,18 +2707,18 @@ static void* bandHelper(void* argument) {
 	for (;;) {
 		unsigned now;
 		int spins = 0;
-		while ((now = atomic_load_explicit(&t->generation, memory_order_acquire)) == seen) {
+		while (!helperCalled(h, now = atomic_load_explicit(&t->generation, memory_order_acquire), seen)) {
 			if (++spins < spinFor) {
 				relax();
 			} else if (spins < spinFor + yields) {
 				sched_yield();
 			} else {
 				pthread_mutex_lock(&t->bandMutex);
-				atomic_fetch_add(&t->sleeping, 1);
-				while (atomic_load(&t->generation) == seen) {
-					pthread_cond_wait(&t->bandCond, &t->bandMutex);
+				atomic_fetch_or(&t->sleeping, 1u << h->index);
+				while (!helperCalled(h, atomic_load(&t->generation), seen)) {
+					pthread_cond_wait(&t->bandCond[h->index], &t->bandMutex);
 				}
-				atomic_fetch_sub(&t->sleeping, 1);
+				atomic_fetch_and(&t->sleeping, ~(1u << h->index));
 				pthread_mutex_unlock(&t->bandMutex);
 			}
 		}
@@ -2699,30 +2737,40 @@ static void renderChunks(struct NDS* nds) {
 	if (t->bands > 1 && !t->helpers) {
 		t->nds = nds;
 		pthread_mutex_init(&t->bandMutex, NULL);
-		pthread_cond_init(&t->bandCond, NULL);
 		for (int i = 1; i < t->bands; ++i) {
-			helperArgs[i] = (struct Helper) { t };
+			helperArgs[i] = (struct Helper) { t, i };
+			pthread_cond_init(&t->bandCond[i], NULL);
 			if (pthread_create(&t->helper[t->helpers], NULL, bandHelper, &helperArgs[i]) != 0) {
+				pthread_cond_destroy(&t->bandCond[i]);
 				break;
 			}
 			++t->helpers;
 		}
 		t->bands = t->helpers + 1;
+		t->base = t->base < t->bands ? t->base : t->bands;
 	}
-	if (t->bands <= 1) {
+	int const draw = atomic_load_explicit(&t->drawers, memory_order_relaxed) < t->bands ? atomic_load_explicit(&t->drawers, memory_order_relaxed) : t->bands;
+	if (draw <= 1) {
 		chunksWork(nds, t);
 		return;
 	}
 	atomic_store(&t->finished, 0);
-	atomic_fetch_add(&t->generation, 1);
-	if (atomic_load(&t->sleeping)) {
+	// Sequentially consistent, as is the helpers' marking themselves asleep, so either a helper going
+	// to sleep sees this frame or this sees it asleep.
+	atomic_store(&t->generation, (atomic_load_explicit(&t->generation, memory_order_relaxed) & ~15u) + 16 + (unsigned) draw);
+	unsigned const asleep = atomic_load(&t->sleeping) & ((1u << draw) - 2);
+	if (asleep) {
 		pthread_mutex_lock(&t->bandMutex);
-		pthread_cond_broadcast(&t->bandCond);
+		for (int i = 1; i < draw; ++i) {
+			if (asleep & (1u << i)) {
+				pthread_cond_signal(&t->bandCond[i]);
+			}
+		}
 		pthread_mutex_unlock(&t->bandMutex);
 	}
 	chunksWork(nds, t);
 	int spins = 0;
-	while (atomic_load_explicit(&t->finished, memory_order_acquire) != (unsigned) t->helpers) {
+	while (atomic_load_explicit(&t->finished, memory_order_acquire) != (unsigned) draw - 1) {
 		if (++spins < SPINS) {
 			relax();
 		} else {
@@ -2876,9 +2924,47 @@ void gpu3dSync(struct NDS* nds) {
 	g->inFlight = false;
 }
 
+// Takes the time of the last frame (the CPU side's, which waits for the 3D frame and whose threads
+// the ones drawing it take turns with where there are few cores), run with the count set at the
+// frame before, and sets the count for the next. Frames with the 3D engine off don't count.
+static void chooseBands(struct RenderThread* t, int64_t frameTime) {
+	if (!t->enabled || t->bands <= t->base) {
+		return;
+	}
+	if (!t->tryFrame) {
+		if (--t->untilTry > 0) {
+			return;
+		}
+		t->tryTime[0] = t->tryTime[1] = 0;
+	} else {
+		// The first frame of each window is left out: its count's threads were just woken.
+		int const at = t->tryFrame - 1;
+		if (at % TRY_WINDOW) {
+			t->tryTime[(at / TRY_WINDOW) & 1] += frameTime;
+		}
+		bool const last = t->tryFrame == TRY_WINDOW * TRY_WINDOWS;
+		bool const lost = t->tryFrame == 2 * TRY_WINDOW && t->tryTime[1] > t->tryTime[0] + t->tryTime[0] / TRY_MARGIN;
+		if (last || lost) {
+			bool const more = last && t->tryTime[1] < t->tryTime[0] - t->tryTime[0] / TRY_MARGIN;
+			atomic_store_explicit(&t->drawers, more ? t->bands : t->base, memory_order_relaxed);
+			t->tryEvery = more != t->more ? TRY_EVERY : t->tryEvery * 2 < TRY_MOST ? t->tryEvery * 2 : TRY_MOST;
+			t->more = more;
+			t->tryFrame = 0;
+			t->untilTry = t->tryEvery;
+			return;
+		}
+	}
+	atomic_store_explicit(&t->drawers, ((t->tryFrame / TRY_WINDOW) & 1) ? t->bands : t->base, memory_order_relaxed);
+	t->tryFrame++;
+}
+
 void gpu3dRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	gpu3dSync(nds);
+	struct RenderThread* t = g->thread;
+	int64_t const busy = ndsBusyNanos();
+	int64_t const frameTime = busy - t->lastBusy;
+	t->lastBusy = busy;
 	gpu3dSyncGeometry(nds);
 	// The CPU side's matrices go after a frame without reads of them (the geometry engine's are the
 	// same now).
@@ -2892,6 +2978,7 @@ void gpu3dRender(struct NDS* nds) {
 		nds->video3dFrames++;
 		return;
 	}
+	chooseBands(t, frameTime);
 	memset(&g->r, 0, sizeof(g->r));
 	memcpy(g->r.edgeColor, g->edgeColor, sizeof(g->r.edgeColor));
 	g->r.alphaRef = g->alphaRef;
@@ -2923,7 +3010,6 @@ void gpu3dRender(struct NDS* nds) {
 	g->out = g->target ? g->frame2 : g->frame;
 	g->r.buffer = buffer;
 	g->r.frame = nds->frame;
-	struct RenderThread* t = g->thread;
 	if (!t->enabled) {
 		renderFrame(nds);
 		return;

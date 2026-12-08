@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 // The machine: both CPUs run in turn for short slices of time, and the events between them (video
@@ -590,7 +591,21 @@ static void runEvents(struct NDS* nds) {
 	}
 }
 
+static int64_t busyNanos, runStart;
+
+static int64_t nanosNow(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+// The frontend's time between frames isn't the emulator's.
+int64_t ndsBusyNanos(void) {
+	return busyNanos + (nanosNow() - runStart);
+}
+
 void ndsRunFrame(struct NDS* nds) {
+	runStart = nanosNow();
 	nds->frameDone = false;
 	nds->audioCount = 0;
 	nds->micStart = nds->now;
@@ -610,6 +625,7 @@ void ndsRunFrame(struct NDS* nds) {
 	video2dSync(nds);
 	// The frontend gives each frame its own sound.
 	nds->micCount = 0;
+	busyNanos += nanosNow() - runStart;
 }
 
 static FILE* traceFiles[2];
