@@ -630,6 +630,8 @@ enum { VIDEO2D_PALETTE, VIDEO2D_OAM, VIDEO2D_BG, VIDEO2D_OBJ };
 void video2dWrite(struct NDS*, int engine, int kind, uint32_t offset, uint32_t value, int size);
 void video2dRead(struct NDS*, int engine);
 void video2dStop(void);
+// The cores the emulator may run on (its affinity mask's), which its thread counts follow.
+int ndsCpus(void);
 // How long a helper thread with nothing to do spins, then how often it gives its core away, before
 // it sleeps: long where the host has cores to spare (waking from sleep is slower), short where the
 // emulator's threads outnumber them, so idle ones don't take turns from busy ones (NDS_SPINS and

@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 // The 3D engine ("DS 3D Video"): the geometry engine takes commands through its FIFO and builds
 // polygons in vertex and polygon RAM; SWAP_BUFFERS hands them to the rendering engine at the next
@@ -326,7 +325,7 @@ struct Gpu3D* gpu3dCreate(void) {
 	const char* geo = getenv("NDS_GEOMETRY_THREAD");
 	g->geo->enabled = !geo || atoi(geo) != 0;
 	const char* bands = getenv("NDS_3D_BANDS");
-	long const cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	int const cpus = ndsCpus();
 	g->thread->bands = bands ? atoi(bands) : cpus >= 8 ? 4 : cpus >= 6 ? 3 : 2;
 	g->thread->bands = g->thread->bands < 1 ? 1 : g->thread->bands > MAX_BANDS ? MAX_BANDS : g->thread->bands;
 	return g;
@@ -2641,9 +2640,14 @@ static void chunksWork(struct NDS* nds, struct RenderThread* t) {
 		int phase, c;
 		taskOf(i, &phase, &c);
 		if (phase) {
+			// Spinning, then yielding: the thread with the chunk may be waiting for a core.
 			for (int n = c > 0 ? c - 1 : 0; n <= c + 1 && n < CHUNKS; ++n) {
-				while (!atomic_load_explicit(&t->done[0][n], memory_order_acquire)) {
-					relax();
+				for (int spins = 0; !atomic_load_explicit(&t->done[0][n], memory_order_acquire); ++spins) {
+					if (spins < SPINS) {
+						relax();
+					} else {
+						sched_yield();
+					}
 				}
 			}
 		}

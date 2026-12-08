@@ -1338,7 +1338,7 @@ void video2dReset(struct NDS* nds) {
 			if (sscanf(drawers, "%d+%d", &a, &b) != 2) {
 				a = b = atoi(drawers) == 4 ? 2 : 1;
 			}
-		} else if (sysconf(_SC_NPROCESSORS_ONLN) >= 12) {
+		} else if (ndsCpus() >= 12) {
 			a = b = 2;
 		}
 		a = a < 1 ? 1 : a > MAX_DRAWERS - 1 ? MAX_DRAWERS - 1 : a;

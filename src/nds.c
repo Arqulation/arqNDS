@@ -2,6 +2,10 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+// sched_getaffinity and CPU_COUNT.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "nds.h"
 
 #include "arm.h"
@@ -12,6 +16,7 @@
 #include "spu.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -636,11 +641,25 @@ void ndsTrace(struct NDS* nds, const struct ArmCpu* cpu, int which) {
 	}
 }
 
+// The cores this process may run on: its affinity mask's, where the system gives one, else all
+// that are online. Thread counts follow it, so a run held to some cores doesn't start a thread for
+// each core of the machine.
+int ndsCpus(void) {
+#ifdef __linux__
+	cpu_set_t set;
+	if (sched_getaffinity(0, sizeof(set), &set) == 0 && CPU_COUNT(&set) > 0) {
+		return CPU_COUNT(&set);
+	}
+#endif
+	long const n = sysconf(_SC_NPROCESSORS_ONLN);
+	return n > 0 ? (int) n : 1;
+}
+
 static int idleSpins, idleYields;
 static pthread_once_t idleOnce = PTHREAD_ONCE_INIT;
 
 static void readIdle(void) {
-	bool const many = sysconf(_SC_NPROCESSORS_ONLN) >= 8;
+	bool const many = ndsCpus() >= 8;
 	const char* spins = getenv("NDS_SPINS");
 	const char* yields = getenv("NDS_YIELDS");
 	idleSpins = spins ? atoi(spins) : 4000;
