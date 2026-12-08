@@ -387,6 +387,15 @@ struct Compiler {
 		uint8_t* to;
 	} stubs[MAX_STUBS];
 	int stubCount;
+	// Block transfers' word-by-word way, with the cold code: the jumps there and where it comes
+	// back to.
+	struct SlowTransfer {
+		const struct Inst* in;
+		uint8_t* sites[2];
+		int siteCount;
+		uint8_t* resume;
+	} transfers[MAX_INSTS];
+	int transferCount;
 	struct JitLink* links;
 	int* linkCount;
 };
@@ -835,15 +844,11 @@ static void emitMem(struct Compiler* c, const struct Inst* in) {
 }
 
 // LDM and STM keep their first address in [rsp], as the base may be loaded over.
-static void emitMultiple(struct Compiler* c, const struct Inst* in) {
+// A block transfer word by word through the memory routines: [rsp] = the first word's address.
+static void emitTransferWords(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	struct Opnd const slot = M(RSP, 0);
 	uint32_t const pc = pcRead(in);
-	flush(c);
-	uint8_t* skip = condSkip(c, in->cond);
-	loadGuest(c, RAX, in->rn, in);
-	xLea(e, 4, RCX, M(RAX, transferStart(in)));
-	xStore(e, 4, slot, RCX);
 	int k = 0;
 	for (int i = 0; i < 16; ++i) {
 		if (!(in->list & (1u << i))) {
@@ -867,6 +872,59 @@ static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 		}
 		++k;
 	}
+}
+
+static void emitMultiple(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	struct Opnd const slot = M(RSP, 0);
+	uint32_t const pc = pcRead(in);
+	flush(c);
+	uint8_t* skip = condSkip(c, in->cond);
+	loadGuest(c, RAX, in->rn, in);
+	xLea(e, 4, RCX, M(RAX, transferStart(in)));
+	xStore(e, 4, slot, RCX);
+	// Words within one page the memory routines would reach directly go straight to the host's
+	// memory after the routines' test made once for them all; the rest go word by word through the
+	// routines, from the cold code (as arqGBA's transfers in RAM).
+	struct SlowTransfer* t = &c->transfers[c->transferCount++];
+	t->in = in;
+	t->siteCount = 0;
+	int const count = __builtin_popcount(in->list);
+	xAluI(e, X_AND, 4, R(RCX), ~3);
+	if (count > 1) {
+		xLea(e, 4, RAX, M(RCX, 4 * (count - 1)));
+		xAluRR(e, X_XOR, 4, R(RAX), RCX);
+		xShiftI(e, X_SHR, 4, R(RAX), 12);
+		t->sites[t->siteCount++] = xJcc(e, CC_NE, NULL);
+	}
+	xMovRR(e, 4, RAX, RCX);
+	xShiftI(e, X_SHR, 4, R(RAX), 12);
+	xMovI64(e, RDX, (uint64_t) (uintptr_t) (c->jc->pages + (in->load ? 0 : PAGE_ENTRIES)));
+	xLoad(e, 8, RAX, MI(RDX, RAX, 8, 0));
+	xTest(e, 8, R(RAX), RAX);
+	t->sites[t->siteCount++] = xJcc(e, CC_E, NULL);
+	xAluRR(e, X_ADD, 8, R(RAX), RCX);
+	int words = 0;
+	for (int i = 0; i < 16; ++i) {
+		if (!(in->list & (1u << i))) {
+			continue;
+		}
+		struct Opnd const at = M(RAX, 4 * words);
+		if (in->load) {
+			xLoad(e, 4, RDX, at);
+			storeGuest(c, i, RDX);
+		} else {
+			if (i == 15) {
+				xMovI(e, RDX, pc + (in->thumb ? 2 : 4));
+			} else {
+				loadGuest(c, RDX, i, in);
+			}
+			xStore(e, 4, at, RDX);
+		}
+		++words;
+	}
+	xAluI(e, X_ADD, 8, R(CYCLES), words * (c->core ? FAST_COST7 : FAST_COST9));
+	t->resume = e->p;
 	if (in->writeback) {
 		xLoad(e, 4, RAX, slot);
 		xLea(e, 4, RAX, M(RAX, transferEnd(in) - transferStart(in)));
@@ -1399,7 +1457,16 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 		// An instruction that halted the CPU or let an IRQ in has left already (jitMustStop).
 		goOn(c, next, last->thumb);
 	}
-	// Cold code: the stubs, one for each r15 and routine.
+	// Cold code: the block transfers' word-by-word ways, then the stubs, one for each r15 and
+	// routine.
+	for (int i = 0; i < c->transferCount; ++i) {
+		const struct SlowTransfer* t = &c->transfers[i];
+		for (int j = 0; j < t->siteCount; ++j) {
+			patchHere(e, t->sites[j]);
+		}
+		emitTransferWords(c, t->in);
+		xJmp(e, t->resume);
+	}
 	for (int i = 0; i < c->stubCount; ++i) {
 		struct Stub* s = &c->stubs[i];
 		uint8_t* site = s->site;
