@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // The 3D engine ("DS 3D Video"): the geometry engine takes commands through its FIFO and builds
 // polygons in vertex and polygon RAM; SWAP_BUFFERS hands them to the rendering engine at the next
@@ -51,7 +52,12 @@ struct Polygon {
 	int minY, maxY;
 };
 
-enum { MAX_BANDS = 8, SPINS = 4000, YIELDS = 2000 };
+enum { MAX_BANDS = 8, SPINS = 4000 };
+// A frame is drawn in chunks of lines, in order: each chunk's polygons (phase 0), then, once the
+// chunks beside it have theirs, its edge marking and fog (phase 1), which read the lines next to
+// it. So the first lines are done first, and the 2D engines' thread shows each chunk as soon as it
+// is (gpu3dFrameLine). Each line comes out the same however the lines are split.
+enum { CHUNK = 16, CHUNKS = 192 / CHUNK, TASKS = 2 * CHUNKS };
 
 // Decoded textures (renderFrame): each by its parameters but the repeat and flip bits, and its
 // palette, with what it was decoded from: for each 16K page of texture and palette space texel()
@@ -89,20 +95,31 @@ struct RenderThread {
 	bool started;
 	bool pending;
 	bool quit;
+	// Set while a frame renders, for the 2D engines' thread, which waits for it (gpu3dFrameLine).
+	atomic_bool busy;
+	// The buffer it draws into.
+	atomic_int drawing;
 	pthread_t thread;
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
-	// Bands of lines drawn at once: the rendering thread draws the first, helpers the others.
+	// Threads drawing a frame (NDS_3D_BANDS; by default half the host's cores, two to four, as more
+	// on a small host only take turns from the emulator's other threads): the rendering thread and
+	// helpers. Each takes the next of a frame's tasks (renderChunks) in turn.
 	int bands;
 	int helpers;
 	pthread_t helper[MAX_BANDS];
-	int phase;
 	atomic_uint generation;
 	atomic_uint finished;
 	atomic_int sleeping;
 	atomic_bool stop;
 	pthread_mutex_t bandMutex;
 	pthread_cond_t bandCond;
+	// The tasks taken so far this frame, and the chunks done in each phase. The 2D engines' thread
+	// waits on lineCond (with mutex) for a chunk to be done.
+	atomic_int nextTask;
+	atomic_bool done[2][CHUNKS];
+	atomic_int lineWaiters;
+	pthread_cond_t lineCond;
 };
 
 // The geometry engine's thread: the CPU's side unpacks the FIFO, holds commands behind a
@@ -110,6 +127,10 @@ struct RenderThread {
 // thread in order through a ring of words: a header (command, parameter count; or GEO_SWAP with
 // SWAP_BUFFERS' bits) and the parameters.
 enum { GEO_RING = 1 << 16, GEO_SWAP = 1 << 30, GEO_BATCH = 32 };
+// Not a command (games' FFh bytes are skipped as invalid): a write of GXSTAT's bit 15, which clears
+// the stack error and the projection stack pointer, sent to the geometry engine in turn with the
+// commands before it.
+enum { ACK_STACK_ERROR = 0xFF };
 
 struct GeometryThread {
 	bool enabled;
@@ -121,6 +142,9 @@ struct GeometryThread {
 	// are on their own cache line.
 	alignas(64) unsigned put;
 	unsigned room;
+	// Vertex commands sent since the last sync, and how many could be sent from then without
+	// filling polygon or vertex RAM (gpu3dSyncOverflow).
+	unsigned vertices, safeVertices;
 	atomic_uint produced;
 	alignas(64) atomic_uint consumed;
 	alignas(64) atomic_int sleeping;
@@ -130,7 +154,26 @@ struct GeometryThread {
 	pthread_cond_t cond;
 };
 
+// Matrices (4x4, 20.12, row-major), their stacks and the results of the tests that use them.
+struct Matrices {
+	int mode;
+	int32_t projection[16], position[16], vector[16], texture[16], clip[16];
+	bool clipDirty;
+	int32_t projStack[16], posStack[32][16], vecStack[32][16], texStack[16];
+	int projSp, posSp, texSp;
+	bool stackError;
+	bool boxInside;
+	int32_t posResult[4];
+	int16_t vecResult[3];
+};
+
 struct Gpu3D {
+	// The CPU's side, first.
+	// A frame renders on its own thread from line 214 until the next frame needs it.
+	struct RenderThread* thread;
+	// Commands run on a thread of their own (gpu3dSyncGeometry).
+	struct GeometryThread* geo;
+	bool inFlight;
 	// FIFO of (command, parameter).
 	uint8_t fifoCmd[FIFO_SIZE];
 	uint32_t fifoParam[FIFO_SIZE];
@@ -146,22 +189,21 @@ struct Gpu3D {
 	uint32_t swapParam;
 	// GXSTAT: the CPU's IRQ mode bits; the geometry's matrix stack error and box test result.
 	uint32_t gxstat;
-	bool stackError;
-	bool boxInside;
-	// Polygon or vertex RAM overflowed (DISP3DCNT bit 13, set when the geometry is next synced).
-	bool ramOverflow;
 	// GXSTAT's stack levels and error as the CPU side works them out from the commands it sends,
 	// so a read waits for the geometry thread only after a box test.
 	int shadowMode, shadowProjSp, shadowPosSp;
 	bool shadowError;
 	bool boxPending;
+	// While the CPU reads matrices or test results, it keeps a copy of the geometry engine's, worked
+	// out from the same commands, so the reads need not wait for the geometry thread; a frame without
+	// such reads drops it.
+	bool cpuMatrices, cpuMatricesRead;
+	struct Matrices cpu;
 
-	// Matrices (4x4, 20.12, row-major) and stacks.
-	int mtxMode;
-	int32_t projection[16], position[16], vector[16], texture[16], clip[16];
-	bool clipDirty;
-	int32_t projStack[16], posStack[32][16], vecStack[32][16], texStack[16];
-	int projSp, posSp, texSp;
+	// The geometry engine's side, on cache lines of its own (its thread writes it all the time).
+	alignas(64) struct Matrices m;
+	// Polygon or vertex RAM overflowed (DISP3DCNT bit 13, set when the geometry is next synced).
+	bool ramOverflow;
 
 	// Vertex state.
 	int32_t vx, vy, vz;
@@ -179,8 +221,6 @@ struct Gpu3D {
 	int stripCount;
 	bool stripOdd;
 	uint32_t viewport;
-	int32_t posResult[4];
-	int16_t vecResult[3];
 
 	// Geometry and render buffers.
 	struct Polygon* polys[2];
@@ -190,8 +230,8 @@ struct Gpu3D {
 	bool wBuffer[2];
 	bool manualSort[2];
 
-	// Rendering registers.
-	uint16_t edgeColor[8];
+	// Rendering registers, and the rendering's side.
+	alignas(64) uint16_t edgeColor[8];
 	uint8_t alphaRef;
 	uint32_t clearColor;
 	uint16_t clearDepth;
@@ -236,11 +276,6 @@ struct Gpu3D {
 	bool lastValid;
 	uint32_t lastMaps;
 
-	// A frame renders on its own thread from line 214 until the next frame needs it.
-	struct RenderThread* thread;
-	// Commands run on a thread of their own (gpu3dSyncGeometry).
-	struct GeometryThread* geo;
-	bool inFlight;
 	// The polygons in the order they're drawn: opaque ones as sent, then translucent ones.
 	const struct Polygon* order[MAX_POLYGONS];
 	int orderCount;
@@ -253,15 +288,23 @@ struct Gpu3D {
 	uint8_t transId[192][256];
 	uint8_t flags[192][256];
 	uint8_t stencil[192][256];
+	// Frames go into frame and frame2 in turn (target: the one drawn last), so one is drawn while the
+	// 2D engines' lines show the other; out is the one being drawn. Before a frame goes into one, the
+	// lines that show it, those queued before the last frame started (queuedAtFlip), are drawn.
+	uint32_t frame2[192][256];
+	uint32_t (*out)[256];
+	int target;
+	unsigned queuedAtFlip;
 };
 
 enum { F_FOG = 1, F_EDGE = 2, F_TRANS = 4 };
 
 struct Gpu3D* gpu3dCreate(void) {
-	struct Gpu3D* g = calloc(1, sizeof(struct Gpu3D));
+	struct Gpu3D* g = aligned_alloc(alignof(struct Gpu3D), sizeof(struct Gpu3D));
 	if (!g) {
 		return NULL;
 	}
+	memset(g, 0, sizeof(struct Gpu3D));
 	g->polys[0] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->thread = calloc(1, sizeof(struct RenderThread));
@@ -283,7 +326,8 @@ struct Gpu3D* gpu3dCreate(void) {
 	const char* geo = getenv("NDS_GEOMETRY_THREAD");
 	g->geo->enabled = !geo || atoi(geo) != 0;
 	const char* bands = getenv("NDS_3D_BANDS");
-	g->thread->bands = bands ? atoi(bands) : 4;
+	long const cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	g->thread->bands = bands ? atoi(bands) : cpus >= 8 ? 4 : cpus >= 6 ? 3 : 2;
 	g->thread->bands = g->thread->bands < 1 ? 1 : g->thread->bands > MAX_BANDS ? MAX_BANDS : g->thread->bands;
 	return g;
 }
@@ -293,6 +337,14 @@ void gpu3dDestroy(struct Gpu3D* g) {
 		return;
 	}
 	struct RenderThread* t = g->thread;
+	// A frame may still be rendering, with the helpers' bands.
+	if (t && t->started) {
+		pthread_mutex_lock(&t->mutex);
+		while (t->pending) {
+			pthread_cond_wait(&t->cond, &t->mutex);
+		}
+		pthread_mutex_unlock(&t->mutex);
+	}
 	if (t && t->helpers) {
 		pthread_mutex_lock(&t->bandMutex);
 		atomic_store(&t->stop, true);
@@ -307,15 +359,13 @@ void gpu3dDestroy(struct Gpu3D* g) {
 	}
 	if (t && t->started) {
 		pthread_mutex_lock(&t->mutex);
-		while (t->pending) {
-			pthread_cond_wait(&t->cond, &t->mutex);
-		}
 		t->quit = true;
 		pthread_cond_broadcast(&t->cond);
 		pthread_mutex_unlock(&t->mutex);
 		pthread_join(t->thread, NULL);
 		pthread_mutex_destroy(&t->mutex);
 		pthread_cond_destroy(&t->cond);
+		pthread_cond_destroy(&t->lineCond);
 	}
 	free(t);
 	struct GeometryThread* geo = g->geo;
@@ -359,16 +409,12 @@ static void multiply(int32_t* out, const int32_t* a, const int32_t* b) {
 
 // ClipMatrix = PositionMatrix * ProjectionMatrix ("CLIPMTX_RESULT").
 // The clip matrix is worked out when next used after a change of either matrix.
-static void updateClip(struct Gpu3D* g) {
-	g->clipDirty = true;
-}
-
-static const int32_t* clipMatrix(struct Gpu3D* g) {
-	if (g->clipDirty) {
-		multiply(g->clip, g->position, g->projection);
-		g->clipDirty = false;
+static const int32_t* clipMatrix(struct Matrices* mx) {
+	if (mx->clipDirty) {
+		multiply(mx->clip, mx->position, mx->projection);
+		mx->clipDirty = false;
 	}
-	return g->clip;
+	return mx->clip;
 }
 
 void gpu3dReset(struct NDS* nds) {
@@ -391,43 +437,35 @@ void gpu3dReset(struct NDS* nds) {
 	g->thread = thread;
 	g->geo = geo;
 	g->lastPolys = last;
-	identity(g->projection);
-	identity(g->position);
-	identity(g->vector);
-	identity(g->texture);
-	updateClip(g);
+	geo->safeVertices = 0;
+	identity(g->m.projection);
+	identity(g->m.position);
+	identity(g->m.vector);
+	identity(g->m.texture);
+	g->m.clipDirty = true;
 	g->clearDepth = 0x7FFF;
 	g->viewport = 0xBFFF0000;
 }
 
 // Parameters per command ("DS 3D I/O Map").
+// Per command, one more than its parameter count; 0 for a byte that is no command.
+static const uint8_t commandWords[256] = {
+	[0x10] = 2, [0x11] = 1, [0x12] = 2, [0x13] = 2, [0x14] = 2, [0x15] = 1, [0x16] = 17, [0x17] = 13,
+	[0x18] = 17, [0x19] = 13, [0x1A] = 10, [0x1B] = 4, [0x1C] = 4,
+	[0x20] = 2, [0x21] = 2, [0x22] = 2, [0x23] = 3, [0x24] = 2, [0x25] = 2, [0x26] = 2, [0x27] = 2,
+	[0x28] = 2, [0x29] = 2, [0x2A] = 2, [0x2B] = 2,
+	[0x30] = 2, [0x31] = 2, [0x32] = 2, [0x33] = 2, [0x34] = 33,
+	[0x40] = 2, [0x41] = 1, [0x50] = 2, [0x60] = 2, [0x70] = 4, [0x71] = 3, [0x72] = 2,
+};
+
 static int paramCount(uint8_t cmd) {
-	switch (cmd) {
-	case 0x10: case 0x12: case 0x13: case 0x14: case 0x20: case 0x21: case 0x22: case 0x24:
-	case 0x25: case 0x26: case 0x27: case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x30:
-	case 0x31: case 0x32: case 0x33: case 0x40: case 0x50: case 0x60: case 0x72:
-		return 1;
-	case 0x23: case 0x71:
-		return 2;
-	case 0x1B: case 0x1C: case 0x70:
-		return 3;
-	case 0x1A:
-		return 9;
-	case 0x17: case 0x19:
-		return 12;
-	case 0x16: case 0x18:
-		return 16;
-	case 0x34:
-		return 32;
-	default:
-		return 0;
-	}
+	return commandWords[cmd] ? commandWords[cmd] - 1 : 0;
 }
 
 // The commands the hardware knows; others are ignored and take no parameters ("Invalid GX
 // commands").
 static bool validCommand(uint8_t cmd) {
-	return (cmd >= 0x10 && cmd <= 0x1C) || (cmd >= 0x20 && cmd <= 0x2B) || (cmd >= 0x30 && cmd <= 0x34) || cmd == 0x40 || cmd == 0x41 || cmd == 0x50 || cmd == 0x60 || (cmd >= 0x70 && cmd <= 0x72);
+	return commandWords[cmd] != 0;
 }
 
 static int32_t sign10(uint32_t v) {
@@ -455,7 +493,7 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count);
 // S and T in the bottom row ("DS 3D Texture Coordinates"). x, y, z have 12 fraction bits; the
 // result keeps 4.
 static void texCoordTransform(struct Gpu3D* g, int32_t x, int32_t y, int32_t z) {
-	const int32_t* m = g->texture;
+	const int32_t* m = g->m.texture;
 	int64_t s = ((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8]) >> 20;
 	int64_t t = ((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9]) >> 20;
 	g->texS = (int16_t) (s + g->rawS);
@@ -471,7 +509,7 @@ static void vertex(struct NDS* nds, int32_t x, int32_t y, int32_t z) {
 		texCoordTransform(g, x, y, z);
 	}
 	// ( x y z 1.0 ) times the clip matrix.
-	const int32_t* m = clipMatrix(g);
+	const int32_t* m = clipMatrix(&g->m);
 	struct Vertex v;
 	v.x = (int32_t) (((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8] + ((int64_t) m[12] << 12)) >> 12);
 	v.y = (int32_t) (((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9] + ((int64_t) m[13] << 12)) >> 12);
@@ -690,7 +728,7 @@ static void lighting(struct Gpu3D* g) {
 	}
 }
 
-static void matrixCommand(struct Gpu3D* g, uint8_t cmd, const uint32_t* p) {
+static void matrixCommand(struct Matrices* mx, uint8_t cmd, const uint32_t* p) {
 	int32_t m[16];
 	identity(m);
 	switch (cmd) {
@@ -729,21 +767,21 @@ static void matrixCommand(struct Gpu3D* g, uint8_t cmd, const uint32_t* p) {
 	bool const load = cmd == 0x16 || cmd == 0x17;
 	// Mode 2 sets position and vector matrices together, except MTX_SCALE ("MTX_MODE").
 	int32_t* targets[2] = { NULL, NULL };
-	switch (g->mtxMode) {
+	switch (mx->mode) {
 	case 0:
-		targets[0] = g->projection;
+		targets[0] = mx->projection;
 		break;
 	case 1:
-		targets[0] = g->position;
+		targets[0] = mx->position;
 		break;
 	case 2:
-		targets[0] = g->position;
+		targets[0] = mx->position;
 		if (cmd != 0x1B) {
-			targets[1] = g->vector;
+			targets[1] = mx->vector;
 		}
 		break;
 	case 3:
-		targets[0] = g->texture;
+		targets[0] = mx->texture;
 		break;
 	}
 	for (int i = 0; i < 2; ++i) {
@@ -756,22 +794,22 @@ static void matrixCommand(struct Gpu3D* g, uint8_t cmd, const uint32_t* p) {
 			multiply(targets[i], m, targets[i]);
 		}
 	}
-	if (g->mtxMode < 3) {
-		updateClip(g);
+	if (mx->mode < 3) {
+		mx->clipDirty = true;
 	}
 }
 
 // The stack commands: in mode 1 they act on both position and vector stacks, as in mode 2.
-static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
-	int const mode = g->mtxMode;
+static void stackCommand(struct Matrices* mx, uint8_t cmd, uint32_t param) {
+	int const mode = mx->mode;
 	if (mode == 0 || mode == 3) {
-		int32_t* current = mode == 0 ? g->projection : g->texture;
-		int32_t* stack = mode == 0 ? g->projStack : g->texStack;
-		int* sp = mode == 0 ? &g->projSp : &g->texSp;
+		int32_t* current = mode == 0 ? mx->projection : mx->texture;
+		int32_t* stack = mode == 0 ? mx->projStack : mx->texStack;
+		int* sp = mode == 0 ? &mx->projSp : &mx->texSp;
 		switch (cmd) {
 		case 0x11:
 			if (mode == 0 && *sp > 0) {
-				g->stackError = true;
+				mx->stackError = true;
 			}
 			memcpy(stack, current, 16 * sizeof(int32_t));
 			*sp = (*sp + 1) & 1;
@@ -788,53 +826,53 @@ static void stackCommand(struct Gpu3D* g, uint8_t cmd, uint32_t param) {
 			break;
 		}
 		if (mode == 0) {
-			updateClip(g);
+			mx->clipDirty = true;
 		}
 		return;
 	}
 	switch (cmd) {
 	case 0x11:
-		if (g->posSp >= 31) {
-			g->stackError = true;
+		if (mx->posSp >= 31) {
+			mx->stackError = true;
 		}
-		memcpy(g->posStack[g->posSp & 31], g->position, sizeof(g->position));
-		memcpy(g->vecStack[g->posSp & 31], g->vector, sizeof(g->vector));
-		g->posSp = (g->posSp + 1) & 63;
+		memcpy(mx->posStack[mx->posSp & 31], mx->position, sizeof(mx->position));
+		memcpy(mx->vecStack[mx->posSp & 31], mx->vector, sizeof(mx->vector));
+		mx->posSp = (mx->posSp + 1) & 63;
 		break;
 	case 0x12: {
 		int offset = (int32_t) (param << 26) >> 26;
-		g->posSp = (g->posSp - offset) & 63;
-		if (g->posSp >= 31) {
-			g->stackError = true;
+		mx->posSp = (mx->posSp - offset) & 63;
+		if (mx->posSp >= 31) {
+			mx->stackError = true;
 		}
-		memcpy(g->position, g->posStack[g->posSp & 31], sizeof(g->position));
-		memcpy(g->vector, g->vecStack[g->posSp & 31], sizeof(g->vector));
+		memcpy(mx->position, mx->posStack[mx->posSp & 31], sizeof(mx->position));
+		memcpy(mx->vector, mx->vecStack[mx->posSp & 31], sizeof(mx->vector));
 		break;
 	}
 	case 0x13:
 	case 0x14: {
 		int at = (int) (param & 31);
 		if (at == 31) {
-			g->stackError = true;
+			mx->stackError = true;
 		}
 		if (cmd == 0x13) {
-			memcpy(g->posStack[at], g->position, sizeof(g->position));
-			memcpy(g->vecStack[at], g->vector, sizeof(g->vector));
+			memcpy(mx->posStack[at], mx->position, sizeof(mx->position));
+			memcpy(mx->vecStack[at], mx->vector, sizeof(mx->vector));
 		} else {
-			memcpy(g->position, g->posStack[at], sizeof(g->position));
-			memcpy(g->vector, g->vecStack[at], sizeof(g->vector));
+			memcpy(mx->position, mx->posStack[at], sizeof(mx->position));
+			memcpy(mx->vector, mx->vecStack[at], sizeof(mx->vector));
 		}
 		break;
 	}
 	}
-	updateClip(g);
+	mx->clipDirty = true;
 }
 
 static int32_t clipComponent(const int32_t* m, int i, int32_t x, int32_t y, int32_t z) {
 	return (int32_t) (((int64_t) x * m[i] + (int64_t) y * m[4 + i] + (int64_t) z * m[8 + i] + ((int64_t) m[12 + i] << 12)) >> 12);
 }
 
-static void boxTest(struct Gpu3D* g, const uint32_t* p) {
+static void boxTest(struct Matrices* mx, const uint32_t* p) {
 	int32_t const x = sign16(p[0]), y = sign16(p[0] >> 16), z = sign16(p[1]);
 	int32_t const w = sign16(p[1] >> 16), h = sign16(p[2]), d = sign16(p[2] >> 16);
 	int32_t corners[8][3];
@@ -850,10 +888,10 @@ static void boxTest(struct Gpu3D* g, const uint32_t* p) {
 		memset(a, 0, sizeof(a));
 		for (int k = 0; k < 4; ++k) {
 			const int32_t* c = corners[faces[f][k]];
-			a[k].x = clipComponent(clipMatrix(g), 0, c[0], c[1], c[2]);
-			a[k].y = clipComponent(clipMatrix(g), 1, c[0], c[1], c[2]);
-			a[k].z = clipComponent(clipMatrix(g), 2, c[0], c[1], c[2]);
-			a[k].w = clipComponent(clipMatrix(g), 3, c[0], c[1], c[2]);
+			a[k].x = clipComponent(clipMatrix(mx), 0, c[0], c[1], c[2]);
+			a[k].y = clipComponent(clipMatrix(mx), 1, c[0], c[1], c[2]);
+			a[k].z = clipComponent(clipMatrix(mx), 2, c[0], c[1], c[2]);
+			a[k].w = clipComponent(clipMatrix(mx), 3, c[0], c[1], c[2]);
 		}
 		int n = 4;
 		for (int c = 0; c < 3 && n; ++c) {
@@ -862,7 +900,77 @@ static void boxTest(struct Gpu3D* g, const uint32_t* p) {
 		}
 		inside = n > 0;
 	}
-	g->boxInside = inside;
+	mx->boxInside = inside;
+}
+
+// The matrix engine's part of a command: the matrix and stack commands, the tests, and GXSTAT's
+// acknowledgement of the stack error.
+static void matrixRun(struct Matrices* mx, uint8_t cmd, const uint32_t* p) {
+	switch (cmd) {
+	case 0x10:
+		mx->mode = p[0] & 3;
+		break;
+	case 0x11:
+	case 0x12:
+	case 0x13:
+	case 0x14:
+		stackCommand(mx, cmd, p[0]);
+		break;
+	case 0x15:
+		switch (mx->mode) {
+		case 0:
+			identity(mx->projection);
+			break;
+		case 1:
+			identity(mx->position);
+			break;
+		case 2:
+			identity(mx->position);
+			identity(mx->vector);
+			break;
+		case 3:
+			identity(mx->texture);
+			break;
+		}
+		if (mx->mode < 3) {
+			mx->clipDirty = true;
+		}
+		break;
+	case 0x16:
+	case 0x17:
+	case 0x18:
+	case 0x19:
+	case 0x1A:
+	case 0x1B:
+	case 0x1C:
+		matrixCommand(mx, cmd, p);
+		break;
+	case 0x70:
+		boxTest(mx, p);
+		break;
+	case 0x71: {
+		int32_t const x = sign16(p[0]), y = sign16(p[0] >> 16), z = sign16(p[1]);
+		for (int i = 0; i < 4; ++i) {
+			mx->posResult[i] = clipComponent(clipMatrix(mx), i, x, y, z);
+		}
+		break;
+	}
+	case 0x72: {
+		int32_t const v[3] = { sign10(p[0]) << 3, sign10(p[0] >> 10) << 3, sign10(p[0] >> 20) << 3 };
+		const int32_t* m = mx->vector;
+		for (int i = 0; i < 3; ++i) {
+			int32_t r = (int32_t) (((int64_t) v[0] * m[i] + (int64_t) v[1] * m[4 + i] + (int64_t) v[2] * m[8 + i]) >> 12);
+			// A 4-bit sign and 12-bit fraction.
+			mx->vecResult[i] = (int16_t) ((int16_t) (r << 4) >> 4);
+		}
+		break;
+	}
+	case ACK_STACK_ERROR:
+		mx->stackError = false;
+		mx->projSp = 0;
+		mx->texSp = 0;
+		break;
+	}
 }
 
 // Runs one command with its parameters.
@@ -877,34 +985,11 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 	}
 	switch (cmd) {
 	case 0x10:
-		g->mtxMode = p[0] & 3;
-		break;
 	case 0x11:
 	case 0x12:
 	case 0x13:
 	case 0x14:
-		stackCommand(g, cmd, p[0]);
-		break;
 	case 0x15:
-		switch (g->mtxMode) {
-		case 0:
-			identity(g->projection);
-			break;
-		case 1:
-			identity(g->position);
-			break;
-		case 2:
-			identity(g->position);
-			identity(g->vector);
-			break;
-		case 3:
-			identity(g->texture);
-			break;
-		}
-		if (g->mtxMode < 3) {
-			updateClip(g);
-		}
-		break;
 	case 0x16:
 	case 0x17:
 	case 0x18:
@@ -912,7 +997,10 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 	case 0x1A:
 	case 0x1B:
 	case 0x1C:
-		matrixCommand(g, cmd, p);
+	case 0x70:
+	case 0x72:
+	case ACK_STACK_ERROR:
+		matrixRun(&g->m, cmd, p);
 		break;
 	case 0x20:
 		setColor(g, p[0]);
@@ -923,7 +1011,7 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 		if ((g->texParam >> 30) == 2) {
 			texCoordTransform(g, n[0], n[1], n[2]);
 		}
-		const int32_t* m = g->vector;
+		const int32_t* m = g->m.vector;
 		for (int i = 0; i < 3; ++i) {
 			g->normal[i] = (int32_t) (((int64_t) n[0] * m[i] + (int64_t) n[1] * m[4 + i] + (int64_t) n[2] * m[8 + i]) >> 12);
 		}
@@ -935,7 +1023,7 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 		g->rawT = sign16(p[0] >> 16);
 		if ((g->texParam >> 30) == 1) {
 			// ( S T 1/16 1/16 ) times the texture matrix.
-			const int32_t* m = g->texture;
+			const int32_t* m = g->m.texture;
 			int64_t s = ((int64_t) g->rawS * m[0] + (int64_t) g->rawT * m[4] + (int64_t) m[8] + (int64_t) m[12]) >> 12;
 			int64_t t = ((int64_t) g->rawS * m[1] + (int64_t) g->rawT * m[5] + (int64_t) m[9] + (int64_t) m[13]) >> 12;
 			g->texS = (int16_t) s;
@@ -985,7 +1073,7 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 	case 0x32: {
 		int const light = (int) (p[0] >> 30);
 		int32_t const l[3] = { sign10(p[0]) << 3, sign10(p[0] >> 10) << 3, sign10(p[0] >> 20) << 3 };
-		const int32_t* m = g->vector;
+		const int32_t* m = g->m.vector;
 		for (int i = 0; i < 3; ++i) {
 			g->lightVec[light][i] = (int32_t) (((int64_t) l[0] * m[i] + (int64_t) l[1] * m[4 + i] + (int64_t) l[2] * m[8 + i]) >> 12);
 		}
@@ -1018,27 +1106,13 @@ static void execute(struct NDS* nds, uint8_t cmd, const uint32_t* p) {
 	case 0x60:
 		g->viewport = p[0];
 		break;
-	case 0x70:
-		boxTest(g, p);
-		break;
 	case 0x71:
+		// POS_TEST also sets the vertex position.
 		g->vx = sign16(p[0]);
 		g->vy = sign16(p[0] >> 16);
 		g->vz = sign16(p[1]);
-		for (int i = 0; i < 4; ++i) {
-			g->posResult[i] = clipComponent(clipMatrix(g), i, g->vx, g->vy, g->vz);
-		}
+		matrixRun(&g->m, cmd, p);
 		break;
-	case 0x72: {
-		int32_t const v[3] = { sign10(p[0]) << 3, sign10(p[0] >> 10) << 3, sign10(p[0] >> 20) << 3 };
-		const int32_t* m = g->vector;
-		for (int i = 0; i < 3; ++i) {
-			int32_t r = (int32_t) (((int64_t) v[0] * m[i] + (int64_t) v[1] * m[4 + i] + (int64_t) v[2] * m[8 + i]) >> 12);
-			// A 4-bit sign and 12-bit fraction.
-			g->vecResult[i] = (int16_t) ((int16_t) (r << 4) >> 4);
-		}
-		break;
-	}
 	}
 }
 
@@ -1065,15 +1139,16 @@ static void* geometryThread(void* argument) {
 	struct GeometryThread* t = argument;
 	unsigned next = 0;
 	uint32_t params[32];
+	int const spinFor = ndsIdleSpins(), yields = ndsIdleYields();
 	for (;;) {
 		int spins = 0;
 		while (atomic_load_explicit(&t->produced, memory_order_acquire) == next) {
 			if (atomic_load(&t->quit)) {
 				return NULL;
 			}
-			if (++spins < 4000) {
+			if (++spins < spinFor) {
 				geoRelax();
-			} else if (spins < 6000) {
+			} else if (spins < spinFor + yields) {
 				sched_yield();
 			} else {
 				pthread_mutex_lock(&t->mutex);
@@ -1114,6 +1189,26 @@ static void geoPublish(struct GeometryThread* t) {
 	}
 }
 
+// A command (or a swap) into the ring of a thread that has started.
+static inline void geoAppend(struct GeometryThread* t, uint32_t header, const uint32_t* params, int count) {
+	unsigned const at = t->put;
+	if (at + 1 + (unsigned) count - t->room > GEO_RING) {
+		geoPublish(t);
+		while (at + 1 + (unsigned) count - (t->room = atomic_load_explicit(&t->consumed, memory_order_acquire)) > GEO_RING) {
+			geoRelax();
+		}
+	}
+	t->ring[at % GEO_RING] = header | (uint32_t) count << 8;
+	t->vertices += (uint8_t) (header - 0x23) < 6;
+	for (int i = 0; i < count; ++i) {
+		t->ring[(at + 1 + (unsigned) i) % GEO_RING] = params[i];
+	}
+	t->put = at + 1 + (unsigned) count;
+	if (t->put - atomic_load_explicit(&t->produced, memory_order_relaxed) >= GEO_BATCH || (header & GEO_SWAP)) {
+		geoPublish(t);
+	}
+}
+
 static void geoPut(struct NDS* nds, uint32_t header, const uint32_t* params, int count) {
 	struct GeometryThread* t = nds->gpu3d->geo;
 	if (!t->started) {
@@ -1131,21 +1226,7 @@ static void geoPut(struct NDS* nds, uint32_t header, const uint32_t* params, int
 		}
 		t->started = true;
 	}
-	unsigned const at = t->put;
-	if (at + 1 + (unsigned) count - t->room > GEO_RING) {
-		geoPublish(t);
-		while (at + 1 + (unsigned) count - (t->room = atomic_load_explicit(&t->consumed, memory_order_acquire)) > GEO_RING) {
-			geoRelax();
-		}
-	}
-	t->ring[at % GEO_RING] = header | (uint32_t) count << 8;
-	for (int i = 0; i < count; ++i) {
-		t->ring[(at + 1 + (unsigned) i) % GEO_RING] = params[i];
-	}
-	t->put = at + 1 + (unsigned) count;
-	if (t->put - atomic_load_explicit(&t->produced, memory_order_relaxed) >= GEO_BATCH || (header & GEO_SWAP)) {
-		geoPublish(t);
-	}
+	geoAppend(t, header, params, count);
 }
 
 void gpu3dSyncGeometry(struct NDS* nds) {
@@ -1167,6 +1248,21 @@ void gpu3dSyncGeometry(struct NDS* nds) {
 		nds->disp3dcnt |= 0x2000;
 		g->ramOverflow = false;
 	}
+	// Each vertex adds at most one polygon of at most 10 vertices (a quad clipped by six planes).
+	int const buf = g->geometry, polys = MAX_POLYGONS - g->polyCount[buf], vertices = (MAX_VERTICES - g->vertexCount[buf]) / 10;
+	t->vertices = 0;
+	t->safeVertices = (unsigned) (polys < vertices ? polys : vertices);
+}
+
+void gpu3dSyncOverflow(struct NDS* nds) {
+	struct GeometryThread* t = nds->gpu3d->geo;
+	if (!t->started || t->vertices >= t->safeVertices) {
+		gpu3dSyncGeometry(nds);
+	}
+}
+
+static bool matrixCommandOrTest(uint8_t cmd) {
+	return (cmd >= 0x10 && cmd <= 0x1C) || (cmd >= 0x70 && cmd <= 0x72);
 }
 
 // A whole command from the FIFO: SWAP_BUFFERS is the CPU side's (it holds the FIFO), the others
@@ -1209,6 +1305,9 @@ static void issue(struct NDS* nds, uint8_t cmd, const uint32_t* params) {
 	case 0x70:
 		g->boxPending = true;
 		break;
+	}
+	if (g->cpuMatrices && matrixCommandOrTest(cmd)) {
+		matrixRun(&g->cpu, cmd, params);
 	}
 	if (g->geo->enabled) {
 		geoPut(nds, cmd, params, paramCount(cmd));
@@ -1315,6 +1414,21 @@ static void push(struct NDS* nds, uint8_t cmd, uint32_t param) {
 
 // Unpacks words written to GXFIFO: a packed command word, then each command's parameters in turn
 // ("GXFIFO / Packed Commands").
+// The packed command word's commands without parameters go in until one needs some.
+static void fifoUnpacked(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	while (g->packedIndex < g->packedCount) {
+		uint8_t cmd = g->packed[g->packedIndex];
+		int n = validCommand(cmd) ? paramCount(cmd) : 0;
+		if (n) {
+			g->paramsLeft = n;
+			return;
+		}
+		push(nds, cmd, 0);
+		g->packedIndex++;
+	}
+}
+
 static void fifoWrite(struct NDS* nds, uint32_t value) {
 	struct Gpu3D* g = nds->gpu3d;
 	if (g->paramsLeft > 0) {
@@ -1334,17 +1448,7 @@ static void fifoWrite(struct NDS* nds, uint32_t value) {
 			g->packedCount--;
 		}
 	}
-	// Commands without parameters go in until one needs some.
-	while (g->packedIndex < g->packedCount) {
-		uint8_t cmd = g->packed[g->packedIndex];
-		int n = validCommand(cmd) ? paramCount(cmd) : 0;
-		if (n) {
-			g->paramsLeft = n;
-			return;
-		}
-		push(nds, cmd, 0);
-		g->packedIndex++;
-	}
+	fifoUnpacked(nds);
 }
 
 void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
@@ -1361,7 +1465,6 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	}
 	if (a == 0x600 || a == 0x602) {
-		gpu3dSyncGeometry(nds);
 		// Bits 30-31 are writable; writing bit 15 clears the error and the projection stack.
 		uint32_t word = size == 4 ? value : (a == 0x602 ? value << 16 : value);
 		uint32_t mask = size == 4 ? 0xFFFFFFFF : (a == 0x602 ? 0xFFFF0000 : 0xFFFF);
@@ -1369,9 +1472,14 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 			g->gxstat = (g->gxstat & 0x3FFFFFFF) | (word & 0xC0000000u);
 		}
 		if ((mask & 0x8000) && (word & 0x8000)) {
-			g->stackError = false;
-			g->projSp = 0;
-			g->texSp = 0;
+			if (g->geo->enabled) {
+				geoPut(nds, ACK_STACK_ERROR, NULL, 0);
+			} else {
+				execute(nds, ACK_STACK_ERROR, NULL);
+			}
+			if (g->cpuMatrices) {
+				matrixRun(&g->cpu, ACK_STACK_ERROR, NULL);
+			}
 			g->shadowError = false;
 			g->shadowProjSp = 0;
 		}
@@ -1413,20 +1521,136 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	}
 }
 
+// Commands that issue does more with than send them to the geometry engine: the shadow stacks',
+// the box test's and SWAP_BUFFERS; while the CPU side keeps matrices of its own, all matrix
+// commands and tests.
+static bool issueWatches(const struct Gpu3D* g, uint8_t cmd) {
+	return (cmd >= 0x10 && cmd <= 0x14) || cmd == 0x50 || cmd == 0x70 || (g->cpuMatrices && matrixCommandOrTest(cmd));
+}
+
+// What gpu3dWrite does with each word written to GXFIFO, for a DMA's words from main RAM. While the
+// FIFO is empty, nothing waits behind a SWAP_BUFFERS and commands go to the geometry thread,
+// fifoWrite, push and issue come down to collecting each command's parameters and putting it in the
+// ring, done here with their state held locally; anything else goes through fifoWrite. The GXFIFO
+// IRQ is asked for once at the end if it held after any word, as nothing runs in between that could
+// see it sooner.
+void gpu3dFifoDma(struct NDS* nds, uint32_t source, int32_t step, uint32_t count) {
+	struct Gpu3D* g = nds->gpu3d;
+	struct GeometryThread* t = g->geo;
+	const uint8_t* const main = nds->main;
+	uint32_t const mask = nds->mainMask & ~3u;
+	unsigned const mode = g->gxstat >> 30;
+	bool irq = false;
+	uint32_t i = 0;
+	while (i < count) {
+		if (g->fifoCount || g->swapPending || !t->enabled || !t->started) {
+			const uint8_t* p = &main[source & mask];
+			fifoWrite(nds, p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24);
+			unsigned const level = fifoLevel(g);
+			irq |= (mode == 1 && level < 128) || (mode == 2 && level == 0);
+			++i;
+			source += (uint32_t) step;
+			continue;
+		}
+		// Until a SWAP_BUFFERS, the FIFO stays empty, so the IRQ's condition holds after each word
+		// (and after the word with the SWAP_BUFFERS, which puts at most three commands in the FIFO).
+		irq |= mode == 1 || mode == 2;
+		int paramsLeft = g->paramsLeft, packedIndex = g->packedIndex, packedCount = g->packedCount, collected = g->paramCount;
+		uint8_t cmd = g->cmd;
+		// While parameters are left, the packed command they're for and its parameter count.
+		uint8_t next = paramsLeft > 0 ? g->packed[packedIndex] : 0;
+		int need = paramCount(next);
+		while (i < count && !g->swapPending) {
+			const uint8_t* p = &main[source & mask];
+			uint32_t const value = p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+			++i;
+			source += (uint32_t) step;
+			if (paramsLeft > 0) {
+				// push: a parameter for the command being collected.
+				if (collected == 0) {
+					cmd = next;
+				}
+				g->params[collected++] = value;
+				if (collected >= need) {
+					if (issueWatches(g, cmd)) {
+						issue(nds, cmd, g->params);
+					} else {
+						geoAppend(t, cmd, g->params, paramCount(cmd));
+					}
+					collected = 0;
+				}
+				if (--paramsLeft > 0) {
+					continue;
+				}
+				packedIndex++;
+			} else {
+				packedCount = 0;
+				packedIndex = 0;
+				for (int b = 0; b < 4; ++b) {
+					g->packed[packedCount++] = (uint8_t) (value >> (8 * b));
+				}
+				while (packedCount > 1 && g->packed[packedCount - 1] == 0) {
+					packedCount--;
+				}
+			}
+			// fifoUnpacked, until a SWAP_BUFFERS holds the commands after it back.
+			while (packedIndex < packedCount && !g->swapPending) {
+				next = g->packed[packedIndex];
+				int const n = paramCount(next);
+				if (n) {
+					paramsLeft = n;
+					need = n;
+					break;
+				}
+				if (validCommand(next)) {
+					if (issueWatches(g, next)) {
+						issue(nds, next, g->params);
+					} else {
+						geoAppend(t, next, g->params, 0);
+					}
+				}
+				packedIndex++;
+			}
+		}
+		g->paramsLeft = paramsLeft;
+		g->packedIndex = packedIndex;
+		g->packedCount = packedCount;
+		g->paramCount = collected;
+		g->cmd = cmd;
+		// The rest of the word's commands go into the FIFO behind the SWAP_BUFFERS.
+		if (g->swapPending && !paramsLeft) {
+			fifoUnpacked(nds);
+		}
+	}
+	if (irq) {
+		ndsRequestIrq9(nds, IRQ_GXFIFO);
+	}
+}
+
 uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint32_t const a = address & 0xFFE;
 	bool const status = a == 0x600 || a == 0x602;
-	// The command ports read as nothing; the counts, test results and matrices need the geometry
-	// engine done with what it has.
-	if ((status && g->boxPending) || (a >= 0x604 && a < 0x6A4)) {
-		gpu3dSyncGeometry(nds);
-		g->boxPending = false;
+	// The command ports read as nothing. The counts need the geometry engine done with what it has;
+	// the test results and matrices come from the CPU side's copy, made from the geometry engine's
+	// when there is none.
+	bool const matrices = (status && g->boxPending) || (a >= 0x620 && a < 0x6A4);
+	if (matrices || a == 0x604 || a == 0x606) {
+		if (!matrices || !g->cpuMatrices) {
+			gpu3dSyncGeometry(nds);
+			g->boxPending = false;
+		}
+		if (matrices && !g->cpuMatrices) {
+			g->cpu = g->m;
+			g->cpuMatrices = true;
+		}
 	}
+	g->cpuMatricesRead |= matrices;
+	struct Matrices* const mx = g->cpuMatrices ? &g->cpu : &g->m;
 	uint32_t v = 0;
 	if (status) {
 		unsigned const level = fifoLevel(g);
-		v = (g->gxstat & 0xC0000001u) | (g->shadowError ? 0x8000u : 0) | (g->boxInside ? 2u : 0) | (uint32_t) (g->shadowPosSp & 31) << 8 | (uint32_t) (g->shadowProjSp & 1) << 13 | (level > 256 ? 256u : level) << 16;
+		v = (g->gxstat & 0xC0000001u) | (g->shadowError ? 0x8000u : 0) | (mx->boxInside ? 2u : 0) | (uint32_t) (g->shadowPosSp & 31) << 8 | (uint32_t) (g->shadowProjSp & 1) << 13 | (level > 256 ? 256u : level) << 16;
 		if (level < 128) {
 			v |= 1u << 25;
 		}
@@ -1440,14 +1664,14 @@ uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 		int const buf = g->geometry;
 		v = (uint32_t) g->polyCount[buf] | (uint32_t) g->vertexCount[buf] << 16;
 	} else if (a >= 0x620 && a < 0x630) {
-		v = (uint32_t) g->posResult[(a - 0x620) / 4];
+		v = (uint32_t) mx->posResult[(a - 0x620) / 4];
 	} else if (a >= 0x630 && a < 0x636) {
-		return (uint16_t) g->vecResult[(a - 0x630) / 2];
+		return (uint16_t) mx->vecResult[(a - 0x630) / 2];
 	} else if (a >= 0x640 && a < 0x680) {
-		v = (uint32_t) clipMatrix(g)[(a - 0x640) / 4];
+		v = (uint32_t) clipMatrix(mx)[(a - 0x640) / 4];
 	} else if (a >= 0x680 && a < 0x6A4) {
 		int const i = (int) (a - 0x680) / 4;
-		v = (uint32_t) g->vector[(i / 3) * 4 + i % 3];
+		v = (uint32_t) mx->vector[(i / 3) * 4 + i % 3];
 	} else if (a == 0x320) {
 		return 46;
 	}
@@ -1755,8 +1979,31 @@ static inline i32x4 load4i(const int32_t* p) {
 	return v;
 }
 
+// Doubles below 2^31 in size to integers, rounding towards zero: on AArch64 through 64 bits,
+// which stays in the vector registers.
+static inline i32x2 toInt2(f64x2 v) {
+#if defined(__aarch64__)
+	return __builtin_convertvector(__builtin_convertvector(v, i64x2), i32x2);
+#else
+	return __builtin_convertvector(v, i32x2);
+#endif
+}
+
 static inline i32x4 pick4(i32x4 mask, i32x4 a, i32x4 b) {
 	return (a & mask) | (b & ~mask);
+}
+
+// texWrap four at a time, for one coordinate: size is the texture's width or height, repeat and
+// flip its bits.
+static inline i32x4 wrap4(i32x4 s, int size, bool repeat, bool flip) {
+	i32x4 const last = { size - 1, size - 1, size - 1, size - 1 };
+	if (repeat) {
+		i32x4 const m = s & last;
+		return flip ? m ^ ((i32x4) ((s & size) != 0) & last) : m;
+	}
+	i32x4 const zero = { 0, 0, 0, 0 };
+	i32x4 const c = pick4((i32x4) (s < zero), zero, s);
+	return pick4((i32x4) (c > last), last, c);
 }
 
 // Integer division by 64 and 32, rounding towards zero as C's does.
@@ -1773,18 +2020,31 @@ static inline f64x2 pick2(i64x2 mask, f64x2 a, f64x2 b) {
 	return (f64x2) (((i64x2) a & mask) | ((i64x2) b & ~mask));
 }
 
-static void edgeAt(const struct Vertex* a, const struct Vertex* b, int y, struct Span* out) {
+// A vertex's 1/W, and its color and texture coordinates times it: what the edges interpolate.
+struct EdgeEnd {
+	double iw, r, g, b, s, t;
+};
+
+static void edgeEnd(const struct Vertex* v, struct EdgeEnd* e) {
+	e->iw = 1.0 / (v->w ? (double) v->w : 1.0);
+	e->r = v->r * e->iw;
+	e->g = v->g * e->iw;
+	e->b = v->b * e->iw;
+	e->s = v->s * e->iw;
+	e->t = v->t * e->iw;
+}
+
+static void edgeAt(const struct Vertex* a, const struct Vertex* b, const struct EdgeEnd* ea, const struct EdgeEnd* eb, int y, struct Span* out) {
 	double const dy = (double) (b->sy - a->sy);
 	double const f = dy != 0 ? (double) (y - a->sy) / dy : 0.0;
-	double const iwa = 1.0 / (a->w ? (double) a->w : 1.0), iwb = 1.0 / (b->w ? (double) b->w : 1.0);
 	out->x = (int32_t) (a->sx + (b->sx - a->sx) * f + 0.5);
 	out->vertical = a != b && a->sx == b->sx;
-	out->iw = iwa + (iwb - iwa) * f;
-	out->r = a->r * iwa + (b->r * iwb - a->r * iwa) * f;
-	out->g = a->g * iwa + (b->g * iwb - a->g * iwa) * f;
-	out->b = a->b * iwa + (b->b * iwb - a->b * iwa) * f;
-	out->s = a->s * iwa + (b->s * iwb - a->s * iwa) * f;
-	out->t = a->t * iwa + (b->t * iwb - a->t * iwa) * f;
+	out->iw = ea->iw + (eb->iw - ea->iw) * f;
+	out->r = ea->r + (eb->r - ea->r) * f;
+	out->g = ea->g + (eb->g - ea->g) * f;
+	out->b = ea->b + (eb->b - ea->b) * f;
+	out->s = ea->s + (eb->s - ea->s) * f;
+	out->t = ea->t + (eb->t - ea->t) * f;
 	out->depth = a->depth + ((double) b->depth - a->depth) * f;
 }
 
@@ -1854,6 +2114,20 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 	}
 	int const first = top > bandTop ? top : bandTop;
 	int const last = bottom < bandBottom ? bottom : bandBottom;
+	if (first > last) {
+		return;
+	}
+	struct EdgeEnd ends[10];
+	// Green or blue the same as red at every vertex interpolates the same (the same operations on
+	// the same values), so it divides once; toon and highlight shading read red alone.
+	bool sameG = true, sameB = true;
+	for (int i = 0; i < n; ++i) {
+		sameG &= p->v[i].g == p->v[i].r || mode == 2;
+		sameB &= p->v[i].b == p->v[i].r || mode == 2;
+	}
+	for (int i = 0; i < n; ++i) {
+		edgeEnd(&p->v[i], &ends[i]);
+	}
 	for (int y = first; y <= last; ++y) {
 		// The polygon's extent on this line, from where its edges cross it. An edge that moves more
 		// than a pixel per line (x-major) covers every pixel it passes on the line, so polygons that
@@ -1880,11 +2154,13 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				coverMin = cmin < coverMin ? cmin : coverMin;
 				coverMax = cmax > coverMax ? cmax : coverMax;
 			}
+			const struct EdgeEnd* ea = &ends[i];
+			const struct EdgeEnd* eb = &ends[(i + 1) % n];
 			if (y0 == y1) {
-				edgeAt(a, a, y, &spans[found++]);
-				edgeAt(b, b, y, &spans[found++]);
+				edgeAt(a, a, ea, ea, y, &spans[found++]);
+				edgeAt(b, b, eb, eb, y, &spans[found++]);
 			} else {
-				edgeAt(a, b, y, &spans[found++]);
+				edgeAt(a, b, ea, eb, y, &spans[found++]);
 			}
 		}
 		if (found == 0) {
@@ -1912,30 +2188,30 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
 		double const width = (double) (right.x - left.x);
-		// The span's position, 1/W and depth along it, two pixels at a time.
-		double fs[258], iws[258], depths[258];
+		// The span's position and depth along it, two pixels at a time (1/W follows for the pixels
+		// drawn).
+		double fs[258];
 		int32_t depthInts[260];
+		f64x2 const zero = { 0, 0 }, one = { 1, 1 }, tiny = { 1e-9, 1e-9 };
+		f64x2 const iwLeft = { left.iw, left.iw }, iwStep = { right.iw - left.iw, right.iw - left.iw };
 		{
-			f64x2 const zero = { 0, 0 }, one = { 1, 1 }, tiny = { 1e-9, 1e-9 };
-			f64x2 const w2 = { width, width };
-			f64x2 const iwLeft = { left.iw, left.iw }, iwStep = { right.iw - left.iw, right.iw - left.iw };
+			f64x2 const w2 = { width, width }, two = { 2, 2 };
 			f64x2 const dLeft = { left.depth, left.depth }, dStep = { right.depth - left.depth, right.depth - left.depth };
+			// Each pair's division starts a pair ahead, so an in-order core works on while it runs.
+			f64x2 along = { (double) (x0 - left.x), (double) (x0 + 1 - left.x) };
+			f64x2 next = width > 0 ? along / w2 : zero;
 			for (int x = x0; x <= x1; x += 2) {
-				f64x2 f = zero;
+				f64x2 f = next;
+				along += two;
 				if (width > 0) {
-					f64x2 const along = { (double) (x - left.x), (double) (x + 1 - left.x) };
-					f = along / w2;
+					next = along / w2;
 				}
 				f = pick2(f < zero, zero, f);
 				f = pick2(f > one, one, f);
-				f64x2 iw = iwLeft + iwStep * f;
-				iw = pick2(iw == zero, tiny, iw);
 				f64x2 const d = dLeft + dStep * f;
 				memcpy(&fs[x], &f, sizeof(f));
-				memcpy(&iws[x], &iw, sizeof(iw));
-				memcpy(&depths[x], &d, sizeof(d));
 				// Depths are below 2^24, so the signed conversion is the unsigned one.
-				i32x2 const di = __builtin_convertvector(d, i32x2);
+				i32x2 const di = toInt2(d);
 				memcpy(&depthInts[x], &di, sizeof(di));
 			}
 		}
@@ -1955,11 +2231,11 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				memcpy(&old, &g->depthBuf[y][x], sizeof(old));
 				i32x4 const pass = depthEqual ? (i32x4) (d + 0x200 >= old) & (i32x4) (d <= old + 0x200) : (i32x4) (d < old);
 				i32x4 const edge = (i32x4) (xs <= lx) | (i32x4) (xs >= rx2);
+				// Every pixel is written and those that pass are kept, without branches.
 				for (int i = 0; i < 4; ++i) {
-					if (pass[i]) {
-						edges[drawn] = rowEdge || edge[i];
-						at[drawn++] = x + i;
-					}
+					edges[drawn] = rowEdge || edge[i];
+					at[drawn] = x + i;
+					drawn -= pass[i];
 				}
 			}
 		}
@@ -1968,7 +2244,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 			if (wire && !edge) {
 				continue;
 			}
-			uint32_t const depth = (uint32_t) depths[x];
+			uint32_t const depth = (uint32_t) depthInts[x];
 			uint32_t const old = g->depthBuf[y][x];
 			// "Equal" allows +/-200h.
 			bool const pass = depthEqual ? (depth + 0x200 >= old && depth <= old + 0x200) : depth < old;
@@ -2007,10 +2283,12 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 			f64x2 const lt = { left.t, left.t }, st2 = { right.t - left.t, right.t - left.t };
 			for (int k = 0; k < drawn; k += 2) {
 				f64x2 const f = { fs[at[k]], fs[at[k + 1]] };
-				f64x2 const iw = { iws[at[k]], iws[at[k + 1]] };
-				i32x2 const r = __builtin_convertvector((lr + sr2 * f) / iw, i32x2);
-				i32x2 const gg = __builtin_convertvector((lg + sg2 * f) / iw, i32x2);
-				i32x2 const bb = __builtin_convertvector((lb + sb2 * f) / iw, i32x2);
+				f64x2 iw = iwLeft + iwStep * f;
+				iw = pick2(iw == zero, tiny, iw);
+				// Colors are in 0-63.
+				i32x2 const r = toInt2((lr + sr2 * f) / iw);
+				i32x2 const gg = sameG ? r : toInt2((lg + sg2 * f) / iw);
+				i32x2 const bb = sameB ? r : toInt2((lb + sb2 * f) / iw);
 				memcpy(&vrs[k], &r, sizeof(r));
 				memcpy(&vgs[k], &gg, sizeof(gg));
 				memcpy(&vbs[k], &bb, sizeof(bb));
@@ -2023,36 +2301,46 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 			}
 		}
 		int32_t trs[260], tgs[260], tbs[260], tas[260], srs[260], sgs[260], sbs[260];
-		for (int k = 0; k < drawn; ++k) {
-			int tr = 63, tg = 63, tb = 63, ta = 31;
-			if (decoded) {
-				int s = tss[k], t = tts[k];
-				texWrap(p->texParam, &s, &t);
-				uint32_t const v = decoded[(t << texShift) + s];
-				tr = (int) (v & 63);
-				tg = (int) ((v >> 6) & 63);
-				tb = (int) ((v >> 12) & 63);
-				ta = (int) (v >> 24);
-			} else if (textured) {
-				texel(nds, p->texParam, p->palette, tss[k], tts[k], &tr, &tg, &tb, &ta);
-				if (debug3d.pixel && debugPolygon >= 0 && debug3d.pixelX == at[k] && debug3d.pixelY == y) {
-					fprintf(stderr, "pixel %d,%d poly %d s %d t %d rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", at[k], y, debugPolygon, tss[k], tts[k], tr, tg, tb, ta, fs[at[k]], left.x, right.x);
-				}
+		if (decoded) {
+			// Texels four at a time; lanes past the last pixel read texel 0.
+			uint32_t const param = p->texParam;
+			int const texWidth = 8 << ((param >> 20) & 7), texHeight = 8 << ((param >> 23) & 7);
+			for (int k = drawn; k < ((drawn + 3) & ~3); ++k) {
+				tss[k] = tts[k] = 0;
 			}
-			trs[k] = tr;
-			tgs[k] = tg;
-			tbs[k] = tb;
-			tas[k] = ta;
-			// Toon and highlight shading take their color from the table at the red component.
-			if (mode == 2) {
+			for (int k = 0; k < drawn; k += 4) {
+				i32x4 const s4 = wrap4(load4i(&tss[k]), texWidth, param & (1u << 16), param & (1u << 18));
+				i32x4 const t4 = wrap4(load4i(&tts[k]), texHeight, param & (1u << 17), param & (1u << 19));
+				i32x4 const index = (t4 << texShift) + s4;
+				u32x4 const v = { decoded[index[0]], decoded[index[1]], decoded[index[2]], decoded[index[3]] };
+				i32x4 const tr = (i32x4) (v & 63), tg = (i32x4) ((v >> 6) & 63), tb = (i32x4) ((v >> 12) & 63), ta = (i32x4) (v >> 24);
+				memcpy(&trs[k], &tr, sizeof(tr));
+				memcpy(&tgs[k], &tg, sizeof(tg));
+				memcpy(&tbs[k], &tb, sizeof(tb));
+				memcpy(&tas[k], &ta, sizeof(ta));
+			}
+		} else {
+			for (int k = 0; k < drawn; ++k) {
+				int tr = 63, tg = 63, tb = 63, ta = 31;
+				if (textured) {
+					texel(nds, p->texParam, p->palette, tss[k], tts[k], &tr, &tg, &tb, &ta);
+					if (debug3d.pixel && debugPolygon >= 0 && debug3d.pixelX == at[k] && debug3d.pixelY == y) {
+						fprintf(stderr, "pixel %d,%d poly %d s %d t %d rgb %d %d %d a %d f %.3f left.x %d right.x %d\n", at[k], y, debugPolygon, tss[k], tts[k], tr, tg, tb, ta, fs[at[k]], left.x, right.x);
+					}
+				}
+				trs[k] = tr;
+				tgs[k] = tg;
+				tbs[k] = tb;
+				tas[k] = ta;
+			}
+		}
+		// Toon and highlight shading take their color from the table at the red component.
+		if (mode == 2) {
+			for (int k = 0; k < drawn; ++k) {
 				uint16_t c = g->r.toonTable[(vrs[k] >> 1) & 31];
 				srs[k] = expand(c & 0x1F);
 				sgs[k] = expand((c >> 5) & 0x1F);
 				sbs[k] = expand((c >> 10) & 0x1F);
-			} else {
-				srs[k] = vrs[k];
-				sgs[k] = vgs[k];
-				sbs[k] = vbs[k];
 			}
 		}
 		for (int k = drawn; k < ((drawn + 3) & ~3); ++k) {
@@ -2108,7 +2396,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 		for (int k = 0; k < drawn; ++k) {
 			int const x = at[k];
 			int r = rs[k], gr = gs[k], b = bs4[k], a = as[k];
-			uint32_t const depth = (uint32_t) depths[x];
+			uint32_t const depth = (uint32_t) depthInts[x];
 			// Alpha test; fully transparent pixels draw nothing.
 			if (a == 0 || ((d3 & 4) && a <= g->r.alphaRef)) {
 				continue;
@@ -2118,7 +2406,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				if ((g->flags[y][x] & F_TRANS) && g->transId[y][x] == id) {
 					continue;
 				}
-				uint32_t const oldPixel = g->frame[y][x];
+				uint32_t const oldPixel = g->out[y][x];
 				int const oa = (int) ((oldPixel >> 24) & 0x1F);
 				if ((d3 & 8) && oa != 0) {
 					int orr = (int) (oldPixel & 63), og = (int) ((oldPixel >> 6) & 63), ob = (int) ((oldPixel >> 12) & 63);
@@ -2127,7 +2415,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 					b = (b * (a + 1) + ob * (31 - a)) / 32;
 					a = a > oa ? a : oa;
 				}
-				g->frame[y][x] = pack(r, gr, b, a);
+				g->out[y][x] = pack(r, gr, b, a);
 				// The fog flag ANDs with a translucent polygon's.
 				g->flags[y][x] = (uint8_t) ((g->flags[y][x] & (fog ? 0xFF : ~F_FOG)) | F_TRANS);
 				g->transId[y][x] = (uint8_t) id;
@@ -2138,7 +2426,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				if (debug3d.dump) {
 					debugWriter[y][x] = (int16_t) debugPolygon;
 				}
-				g->frame[y][x] = pack(r, gr, b, 31);
+				g->out[y][x] = pack(r, gr, b, 31);
 				g->depthBuf[y][x] = depth;
 				g->attrId[y][x] = (uint8_t) id;
 				g->flags[y][x] = (uint8_t) ((fog ? F_FOG : 0) | (edges[k] ? F_EDGE : 0));
@@ -2189,7 +2477,7 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 				u32x4 const color = { plain, plain, plain, plain };
 				u32x4 const depth = { clearDepth, clearDepth, clearDepth, clearDepth };
 				for (int x = 0; x < 256; x += 4) {
-					memcpy(&g->frame[y][x], &color, sizeof(color));
+					memcpy(&g->out[y][x], &color, sizeof(color));
 					memcpy(&g->depthBuf[y][x], &depth, sizeof(depth));
 				}
 				memset(g->flags[y], (cc & 0x8000) ? F_FOG : 0, sizeof(g->flags[y]));
@@ -2202,7 +2490,7 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 				uint16_t c = texWord16(nds, 0x40000 + off);
 				uint16_t dd = texWord16(nds, 0x60000 + off);
 				uint32_t d = dd & 0x7FFFu;
-				g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
+				g->out[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), (c & 0x8000) ? 31 : 0);
 				g->depthBuf[y][x] = d * 0x200 + ((d + 1) / 0x8000) * 0x1FF;
 				g->flags[y][x] = (dd & 0x8000) ? F_FOG : 0;
 			}
@@ -2259,8 +2547,8 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 				}
 				if (mark) {
 					uint16_t c = g->r.edgeColor[id >> 3];
-					int a = (int) ((g->frame[y][x] >> 24) & 0x1F);
-					g->frame[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), a);
+					int a = (int) ((g->out[y][x] >> 24) & 0x1F);
+					g->out[y][x] = pack(expand(c & 0x1F), expand((c >> 5) & 0x1F), expand((c >> 10) & 0x1F), a);
 				}
 			}
 		}
@@ -2284,7 +2572,7 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 				u32x4 const d = { g->fogDensity[g->depthBuf[y][x] >> 9], g->fogDensity[g->depthBuf[y][x + 1] >> 9], g->fogDensity[g->depthBuf[y][x + 2] >> 9], g->fogDensity[g->depthBuf[y][x + 3] >> 9] };
 				u32x4 const inv = 128 - d;
 				u32x4 px;
-				memcpy(&px, &g->frame[y][x], sizeof(px));
+				memcpy(&px, &g->out[y][x], sizeof(px));
 				u32x4 r = px & 63, gg = (px >> 6) & 63, b = (px >> 12) & 63, a = (px >> 24) & 0x1F;
 				// Below 2^16 in every lane, so 16-bit multiplies do.
 				if (!alphaOnly) {
@@ -2296,7 +2584,7 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 				u32x4 const out = r | gg << 6 | b << 12 | a << 24;
 				u32x4 const mask = (u32x4) (fogged != 0);
 				px = (out & mask) | (px & ~mask);
-				memcpy(&g->frame[y][x], &px, sizeof(px));
+				memcpy(&g->out[y][x], &px, sizeof(px));
 			}
 		}
 	}
@@ -2310,29 +2598,77 @@ static void relax(void) {
 #endif
 }
 
-static void bandLines(int band, int bands, int* top, int* bottom) {
-	*top = 192 * band / bands;
-	*bottom = 192 * (band + 1) / bands - 1;
-}
-
 struct Helper {
 	struct RenderThread* t;
-	int band;
 };
 
 static struct Helper helperArgs[MAX_BANDS];
+
+// Task i of a frame: the first two chunks' polygons, then each next chunk's polygons and the edges
+// and fog of the chunk two before it, then the last two chunks' edges and fog.
+static void taskOf(int i, int* phase, int* chunk) {
+	if (i < 2) {
+		*phase = 0;
+		*chunk = i;
+	} else if (i >= TASKS - 2) {
+		*phase = 1;
+		*chunk = i - TASKS + CHUNKS;
+	} else if (i & 1) {
+		*phase = 1;
+		*chunk = (i - 3) / 2;
+	} else {
+		*phase = 0;
+		*chunk = i / 2 + 1;
+	}
+}
+
+static void chunksReset(struct RenderThread* t) {
+	atomic_store(&t->nextTask, 0);
+	for (int c = 0; c < CHUNKS; ++c) {
+		atomic_store(&t->done[0][c], false);
+		atomic_store(&t->done[1][c], false);
+	}
+}
+
+// Takes tasks until there are none left. A chunk's edges and fog wait for the polygons of the
+// chunks beside it, which other threads have taken already.
+static void chunksWork(struct NDS* nds, struct RenderThread* t) {
+	for (;;) {
+		int const i = atomic_fetch_add(&t->nextTask, 1);
+		if (i >= TASKS) {
+			return;
+		}
+		int phase, c;
+		taskOf(i, &phase, &c);
+		if (phase) {
+			for (int n = c > 0 ? c - 1 : 0; n <= c + 1 && n < CHUNKS; ++n) {
+				while (!atomic_load_explicit(&t->done[0][n], memory_order_acquire)) {
+					relax();
+				}
+			}
+		}
+		renderBand(nds, c * CHUNK, c * CHUNK + CHUNK - 1, phase);
+		atomic_store(&t->done[phase][c], true);
+		if (phase && atomic_load(&t->lineWaiters)) {
+			pthread_mutex_lock(&t->mutex);
+			pthread_cond_broadcast(&t->lineCond);
+			pthread_mutex_unlock(&t->mutex);
+		}
+	}
+}
 
 static void* bandHelper(void* argument) {
 	struct Helper* h = argument;
 	struct RenderThread* t = h->t;
 	unsigned seen = 0;
+	int const spinFor = ndsIdleSpins(), yields = ndsIdleYields();
 	for (;;) {
 		unsigned now;
 		int spins = 0;
 		while ((now = atomic_load_explicit(&t->generation, memory_order_acquire)) == seen) {
-			if (++spins < SPINS) {
+			if (++spins < spinFor) {
 				relax();
-			} else if (spins < SPINS + YIELDS) {
+			} else if (spins < spinFor + yields) {
 				sched_yield();
 			} else {
 				pthread_mutex_lock(&t->bandMutex);
@@ -2348,22 +2684,20 @@ static void* bandHelper(void* argument) {
 		if (atomic_load(&t->stop)) {
 			return NULL;
 		}
-		int top, bottom;
-		bandLines(h->band, t->bands, &top, &bottom);
-		renderBand(t->nds, top, bottom, t->phase);
+		chunksWork(t->nds, t);
 		atomic_fetch_add_explicit(&t->finished, 1, memory_order_release);
 	}
 }
 
-// Runs a phase over all the bands, and returns when every band has done it.
-static void bandsRun(struct NDS* nds, int phase) {
+// Draws a frame's chunks with the helpers, and returns when every task is done.
+static void renderChunks(struct NDS* nds) {
 	struct RenderThread* t = nds->gpu3d->thread;
 	if (t->bands > 1 && !t->helpers) {
 		t->nds = nds;
 		pthread_mutex_init(&t->bandMutex, NULL);
 		pthread_cond_init(&t->bandCond, NULL);
 		for (int i = 1; i < t->bands; ++i) {
-			helperArgs[i] = (struct Helper) { t, i };
+			helperArgs[i] = (struct Helper) { t };
 			if (pthread_create(&t->helper[t->helpers], NULL, bandHelper, &helperArgs[i]) != 0) {
 				break;
 			}
@@ -2372,10 +2706,9 @@ static void bandsRun(struct NDS* nds, int phase) {
 		t->bands = t->helpers + 1;
 	}
 	if (t->bands <= 1) {
-		renderBand(nds, 0, 191, phase);
+		chunksWork(nds, t);
 		return;
 	}
-	t->phase = phase;
 	atomic_store(&t->finished, 0);
 	atomic_fetch_add(&t->generation, 1);
 	if (atomic_load(&t->sleeping)) {
@@ -2383,9 +2716,7 @@ static void bandsRun(struct NDS* nds, int phase) {
 		pthread_cond_broadcast(&t->bandCond);
 		pthread_mutex_unlock(&t->bandMutex);
 	}
-	int top, bottom;
-	bandLines(0, t->bands, &top, &bottom);
-	renderBand(nds, top, bottom, phase);
+	chunksWork(nds, t);
 	int spins = 0;
 	while (atomic_load_explicit(&t->finished, memory_order_acquire) != (unsigned) t->helpers) {
 		if (++spins < SPINS) {
@@ -2480,20 +2811,30 @@ static void renderFrame(struct NDS* nds) {
 	for (int i = 0; i < nt; ++i) {
 		g->order[g->orderCount++] = translucent[i];
 	}
-	bandsRun(nds, 0);
-	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
+	if (d3 & 0x80) {
+		fogTableFor(g, d3);
+	}
+	chunksReset(g->thread);
+	if (!(debug3d.dump && debug3d.dumpFrame == g->r.frame)) {
+		renderChunks(nds);
+		return;
+	}
+	// A frame being listed: each phase over all lines, the polygons' writers listed in between.
+	renderBand(nds, 0, 191, 0);
+	{
 		FILE* f = fopen("writers.txt", "w");
 		for (int y = 0; y < 192; ++y) {
 			for (int x = 0; x < 256; ++x) {
-				fprintf(f, "%d %d %d %06x id %d d %06x fl %d\n", x, y, debugWriter[y][x], g->frame[y][x] & 0x3FFFF, g->attrId[y][x], g->depthBuf[y][x], g->flags[y][x]);
+				fprintf(f, "%d %d %d %06x id %d d %06x fl %d\n", x, y, debugWriter[y][x], g->out[y][x] & 0x3FFFF, g->attrId[y][x], g->depthBuf[y][x], g->flags[y][x]);
 			}
 		}
 		fclose(f);
 	}
-	if (d3 & 0x80) {
-		fogTableFor(g, d3);
+	renderBand(nds, 0, 191, 1);
+	for (int c = 0; c < CHUNKS; ++c) {
+		atomic_store(&g->thread->done[0][c], true);
+		atomic_store(&g->thread->done[1][c], true);
 	}
-	bandsRun(nds, 1);
 }
 
 static void* renderThread(void* argument) {
@@ -2510,6 +2851,7 @@ static void* renderThread(void* argument) {
 		renderFrame(t->nds);
 		pthread_mutex_lock(&t->mutex);
 		t->pending = false;
+		atomic_store(&t->busy, false);
 		pthread_cond_broadcast(&t->cond);
 	}
 	pthread_mutex_unlock(&t->mutex);
@@ -2534,10 +2876,14 @@ void gpu3dRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	gpu3dSync(nds);
 	gpu3dSyncGeometry(nds);
-	video2dSync(nds);
+	// The CPU side's matrices go after a frame without reads of them (the geometry engine's are the
+	// same now).
+	g->cpuMatrices &= g->cpuMatricesRead;
+	g->cpuMatricesRead = false;
 	readDebug3d();
 	if (!(nds->powcnt1 & 4)) {
-		memset(g->frame, 0, sizeof(g->frame));
+		video2dSync(nds);
+		memset(g->target ? g->frame2 : g->frame, 0, sizeof(g->frame));
 		g->lastValid = false;
 		nds->video3dFrames++;
 		return;
@@ -2567,6 +2913,10 @@ void gpu3dRender(struct NDS* nds) {
 	memcpy(g->lastPolys, g->polys[buffer], (size_t) count * sizeof(struct Polygon));
 	g->lastValid = true;
 	nds->video3dFrames++;
+	video2dDrawnA(nds, g->queuedAtFlip);
+	g->queuedAtFlip = video2dQueued();
+	g->target ^= 1;
+	g->out = g->target ? g->frame2 : g->frame;
 	g->r.buffer = buffer;
 	g->r.frame = nds->frame;
 	struct RenderThread* t = g->thread;
@@ -2578,6 +2928,7 @@ void gpu3dRender(struct NDS* nds) {
 		t->nds = nds;
 		pthread_mutex_init(&t->mutex, NULL);
 		pthread_cond_init(&t->cond, NULL);
+		pthread_cond_init(&t->lineCond, NULL);
 		if (pthread_create(&t->thread, NULL, renderThread, t) != 0) {
 			t->enabled = false;
 			renderFrame(nds);
@@ -2585,20 +2936,47 @@ void gpu3dRender(struct NDS* nds) {
 		}
 		t->started = true;
 	}
+	chunksReset(t);
+	atomic_store(&t->drawing, g->target);
 	pthread_mutex_lock(&t->mutex);
 	t->pending = true;
+	atomic_store(&t->busy, true);
 	pthread_cond_broadcast(&t->cond);
 	pthread_mutex_unlock(&t->mutex);
 	g->inFlight = true;
 }
 
-const uint32_t* gpu3dFrameLine(struct NDS* nds, int line) {
-	return nds->gpu3d->frame[line < 0 ? 0 : line > 191 ? 191 : line];
+const uint32_t* gpu3dFrameLine(struct NDS* nds, int line, int buffer) {
+	struct Gpu3D* const g = nds->gpu3d;
+	struct RenderThread* t = g->thread;
+	int const y = line < 0 ? 0 : line > 191 ? 191 : line;
+	if (atomic_load(&t->busy) && atomic_load(&t->drawing) == buffer) {
+		// While a frame is drawn, the line's chunk.
+		atomic_bool* const done = &t->done[1][y / CHUNK];
+		for (int spins = 0; spins < SPINS && !atomic_load_explicit(done, memory_order_acquire); ++spins) {
+			relax();
+		}
+		if (!atomic_load_explicit(done, memory_order_acquire)) {
+			pthread_mutex_lock(&t->mutex);
+			atomic_fetch_add(&t->lineWaiters, 1);
+			while (!atomic_load(done)) {
+				pthread_cond_wait(&t->lineCond, &t->mutex);
+			}
+			atomic_fetch_sub(&t->lineWaiters, 1);
+			pthread_mutex_unlock(&t->mutex);
+		}
+	}
+	return (buffer ? g->frame2 : g->frame)[y];
+}
+
+int gpu3dBuffer(const struct NDS* nds) {
+	return nds->gpu3d->target;
 }
 
 const uint32_t* gpu3dLine(struct NDS* nds, int line) {
+	struct Gpu3D* const g = nds->gpu3d;
 	gpu3dSync(nds);
-	return nds->gpu3d->frame[line < 0 ? 0 : line > 191 ? 191 : line];
+	return (g->target ? g->frame2 : g->frame)[line < 0 ? 0 : line > 191 ? 191 : line];
 }
 
 // A state holds the engine up to its per-pixel buffers (refilled by each frame drawn), then the
@@ -2619,6 +2997,10 @@ void gpu3dStateSave(struct NDS* nds, uint8_t* out) {
 	gpu3dSync(nds);
 	gpu3dSyncGeometry(nds);
 	memcpy(out, g, stateHead());
+	// The frame drawn last goes where frame is.
+	if (g->target) {
+		memcpy(out + offsetof(struct Gpu3D, frame), g->frame2, sizeof(g->frame));
+	}
 	out += stateHead();
 	for (int b = 0; b < 2; ++b) {
 		memcpy(out, g->polys[b], (size_t) g->polyCount[b] * sizeof(struct Polygon));
@@ -2654,7 +3036,10 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	g->geo = geo;
 	g->lastPolys = last;
 	g->texCache = texCache;
+	g->target = 0;
 	g->inFlight = false;
+	g->cpuMatrices = false;
+	geo->safeVertices = 0;
 	// What was kept from frames drawn before goes: the decoded textures, the fog table, and the frame
 	// the next one is compared with.
 	texCacheClear(texCache);

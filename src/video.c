@@ -56,7 +56,7 @@ uint16_t videoReadRegister(struct NDS* nds, uint32_t a) {
 		if (a >= 0x1000) {
 			return 0;
 		}
-		gpu3dSyncGeometry(nds);
+		gpu3dSyncOverflow(nds);
 		return nds->disp3dcnt;
 	case 0x064:
 		return a < 0x1000 ? (uint16_t) nds->dispcapcnt : 0;
@@ -180,7 +180,7 @@ void videoWriteRegister(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) 
 		return;
 	case 0x060:
 		if (!b) {
-			gpu3dSyncGeometry(nds);
+			gpu3dSyncOverflow(nds);
 			merge(&nds->disp3dcnt, v, mask & 0x7FFF);
 			// Bits 12 and 13 acknowledge by writing 1.
 			nds->disp3dcnt &= ~(v & mask & 0x3000);

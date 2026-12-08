@@ -195,30 +195,10 @@ static bool commonWrite(struct NDS* nds, struct CpuIo* io, bool arm9, uint32_t a
 	return false;
 }
 
-static uint16_t read9(struct NDS* nds, uint32_t a) {
-	uint16_t value;
-	if (a < 0x070 || (a >= 0x1000 && a < 0x1070)) {
-		return videoReadRegister(nds, a);
-	}
-	if (commonRead(nds, &nds->io9, true, a, &value)) {
-		return value;
-	}
-	if (a >= 0x0E0 && a < 0x0F0) {
-		return half32(nds->io9.dmaFill[(a - 0x0E0) / 4], a);
-	}
-	if (a >= 0x240 && a < 0x24A) {
-		// VRAMCNT A-I and WRAMCNT read back: GBATEK lists VRAMCNT as write-only, but games save a
-		// bank's setting by reading it and restore it after mapping the bank to the LCDC.
-		uint8_t bytes[10];
-		memcpy(bytes, nds->vramControl, 7);
-		bytes[7] = nds->wramControl;
-		bytes[8] = nds->vramControl[7];
-		bytes[9] = nds->vramControl[8];
-		return (uint16_t) (bytes[a - 0x240] | bytes[a - 0x240 + 1] << 8);
-	}
+// The division and square root units (280h-2BFh), which some games use all the time: io9Read and
+// io9Write come here for them straight away.
+static uint16_t mathsRead(struct NDS* nds, uint32_t a) {
 	switch (a) {
-	case 0x204:
-		return nds->io9.exmem;
 	case 0x280:
 		return (uint16_t) (nds->divControl | (nds->arm9.time < nds->divDone ? 0x8000 : 0));
 	case 0x282:
@@ -256,6 +236,37 @@ static uint16_t read9(struct NDS* nds, uint32_t a) {
 	case 0x2BC:
 	case 0x2BE:
 		return half64((int64_t) nds->sqrtParam, a);
+	}
+	return 0;
+}
+
+static uint16_t read9(struct NDS* nds, uint32_t a) {
+	uint16_t value;
+	if (a < 0x070 || (a >= 0x1000 && a < 0x1070)) {
+		return videoReadRegister(nds, a);
+	}
+	if (commonRead(nds, &nds->io9, true, a, &value)) {
+		return value;
+	}
+	if (a >= 0x0E0 && a < 0x0F0) {
+		return half32(nds->io9.dmaFill[(a - 0x0E0) / 4], a);
+	}
+	if (a >= 0x240 && a < 0x24A) {
+		// VRAMCNT A-I and WRAMCNT read back: GBATEK lists VRAMCNT as write-only, but games save a
+		// bank's setting by reading it and restore it after mapping the bank to the LCDC.
+		uint8_t bytes[10];
+		memcpy(bytes, nds->vramControl, 7);
+		bytes[7] = nds->wramControl;
+		bytes[8] = nds->vramControl[7];
+		bytes[9] = nds->vramControl[8];
+		return (uint16_t) (bytes[a - 0x240] | bytes[a - 0x240 + 1] << 8);
+	}
+	if (a >= 0x280 && a < 0x2C0) {
+		return mathsRead(nds, a);
+	}
+	switch (a) {
+	case 0x204:
+		return nds->io9.exmem;
 	case 0x300:
 		return nds->io9.postFlag;
 	case 0x304:
@@ -265,6 +276,43 @@ static uint16_t read9(struct NDS* nds, uint32_t a) {
 		return (uint16_t) gpu3dRead(nds, 0x04000000 | a, 2);
 	}
 	return 0;
+}
+
+static void mathsWriteHalf(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
+	switch (a) {
+	case 0x280:
+		merge16(&nds->divControl, v, mask, 3);
+		mathsWrite(nds);
+		return;
+	case 0x290:
+	case 0x292:
+	case 0x294:
+	case 0x296:
+		merge64(&nds->divNumer, v, mask, a);
+		mathsWrite(nds);
+		return;
+	case 0x298:
+	case 0x29A:
+	case 0x29C:
+	case 0x29E:
+		merge64(&nds->divDenom, v, mask, a);
+		mathsWrite(nds);
+		return;
+	case 0x2B0:
+		merge16(&nds->sqrtControl, v, mask, 1);
+		sqrtWrite(nds);
+		return;
+	case 0x2B8:
+	case 0x2BA:
+	case 0x2BC:
+	case 0x2BE: {
+		int64_t param = (int64_t) nds->sqrtParam;
+		merge64(&param, v, mask, a);
+		nds->sqrtParam = (uint64_t) param;
+		sqrtWrite(nds);
+		return;
+	}
+	}
 }
 
 static void write9(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
@@ -307,44 +355,16 @@ static void write9(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 		}
 		return;
 	}
+	if (a >= 0x280 && a < 0x2C0) {
+		mathsWriteHalf(nds, a, v, mask);
+		return;
+	}
 	switch (a) {
 	case 0x204: {
 		// Bits 0-6 are this CPU's; 7-15 the ARM9 sets for both.
 		merge16(&nds->io9.exmem, v, mask, 0xE8FF);
 		nds->io9.exmem |= 0x2000;
 		nds->io7.exmem = (uint16_t) ((nds->io7.exmem & 0x7F) | (nds->io9.exmem & 0xFF80));
-		return;
-	}
-	case 0x280:
-		merge16(&nds->divControl, v, mask, 3);
-		mathsWrite(nds);
-		return;
-	case 0x290:
-	case 0x292:
-	case 0x294:
-	case 0x296:
-		merge64(&nds->divNumer, v, mask, a);
-		mathsWrite(nds);
-		return;
-	case 0x298:
-	case 0x29A:
-	case 0x29C:
-	case 0x29E:
-		merge64(&nds->divDenom, v, mask, a);
-		mathsWrite(nds);
-		return;
-	case 0x2B0:
-		merge16(&nds->sqrtControl, v, mask, 1);
-		sqrtWrite(nds);
-		return;
-	case 0x2B8:
-	case 0x2BA:
-	case 0x2BC:
-	case 0x2BE: {
-		int64_t param = (int64_t) nds->sqrtParam;
-		merge64(&param, v, mask, a);
-		nds->sqrtParam = (uint64_t) param;
-		sqrtWrite(nds);
 		return;
 	}
 	case 0x300:
@@ -497,10 +517,11 @@ uint32_t io9Read(struct NDS* nds, uint32_t address, int size) {
 	if (isCart(a)) {
 		return (nds->io9.exmem & (1u << 11)) ? 0 : cartRead(nds, address, size);
 	}
+	uint16_t (*const reader)(struct NDS*, uint32_t) = a >= 0x280 && a < 0x2C0 ? mathsRead : read9;
 	if (size == 4) {
-		return read9(nds, a) | (uint32_t) read9(nds, a + 2) << 16;
+		return reader(nds, a) | (uint32_t) reader(nds, a + 2) << 16;
 	}
-	uint16_t half = read9(nds, a & ~1u);
+	uint16_t half = reader(nds, a & ~1u);
 	return size == 2 ? half : (a & 1) ? half >> 8 : half & 0xFF;
 }
 
@@ -533,14 +554,15 @@ void io9Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		gpu3dWrite(nds, address, value, size);
 		return;
 	}
+	void (*const writer)(struct NDS*, uint32_t, uint16_t, uint16_t) = a >= 0x280 && a < 0x2C0 ? mathsWriteHalf : write9;
 	if (size == 4) {
-		write9(nds, a, (uint16_t) value, 0xFFFF);
-		write9(nds, a + 2, (uint16_t) (value >> 16), 0xFFFF);
+		writer(nds, a, (uint16_t) value, 0xFFFF);
+		writer(nds, a + 2, (uint16_t) (value >> 16), 0xFFFF);
 	} else if (size == 2) {
-		write9(nds, a, (uint16_t) value, 0xFFFF);
+		writer(nds, a, (uint16_t) value, 0xFFFF);
 	} else {
 		int shift = (a & 1) * 8;
-		write9(nds, a & ~1u, (uint16_t) (value << shift), (uint16_t) (0xFF << shift));
+		writer(nds, a & ~1u, (uint16_t) (value << shift), (uint16_t) (0xFF << shift));
 	}
 }
 

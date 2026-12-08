@@ -383,6 +383,7 @@ uint32_t ndsBusRead9(struct NDS* nds, uint32_t address, int size) {
 	case 0x04:
 		return io9Read(nds, address, size);
 	case 0x05:
+		video2dRead(nds, (address & (SIZE_PALETTE - 1)) >= 0x400);
 		return loadSized(&nds->palette[address & (SIZE_PALETTE - 1)], size);
 	case 0x06: {
 		// Display capture writes VRAM from the drawing threads.
@@ -392,6 +393,7 @@ uint32_t ndsBusRead9(struct NDS* nds, uint32_t address, int size) {
 		return pages ? vramRead(nds, pages, offset, size) : 0;
 	}
 	case 0x07:
+		video2dRead(nds, (address & (SIZE_OAM - 1)) >= 0x400);
 		return loadSized(&nds->oam[address & (SIZE_OAM - 1)], size);
 	case 0x08:
 	case 0x09:
@@ -474,13 +476,8 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	case 0x05:
 		// Palette, VRAM and OAM ignore 8-bit writes.
 		if (size > 1) {
-			video2dSync(nds);
 			uint32_t const at = address & (SIZE_PALETTE - 1);
-			if (loadSized(&nds->palette[at], size) != (size == 4 ? value : value & 0xFFFF)) {
-				nds->video2dGen[at >= 0x400]++;
-			}
-			storeSized(&nds->palette[at], value, size);
-			video2dPaletteWritten(nds, at, size);
+			video2dWrite(nds, at >= 0x400, VIDEO2D_PALETTE, at, value, size);
 		}
 		return;
 	case 0x06: {
@@ -496,12 +493,8 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	}
 	case 0x07:
 		if (size > 1) {
-			video2dSync(nds);
 			uint32_t const at = address & (SIZE_OAM - 1);
-			if (loadSized(&nds->oam[at], size) != (size == 4 ? value : value & 0xFFFF)) {
-				nds->video2dGen[at >= 0x400]++;
-			}
-			storeSized(&nds->oam[at], value, size);
+			video2dWrite(nds, at >= 0x400, VIDEO2D_OAM, at, value, size);
 		}
 		return;
 	}

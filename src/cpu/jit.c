@@ -653,6 +653,13 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 		}
 		bool const thumb = cpu->cpsr & PSR_T;
 		uint32_t const address = (cpu->r[15] - (thumb ? 2 : 4)) & ~(thumb ? 1u : 3u);
+		// A compiled block's entry where the indirect jumps find it (kept to valid blocks alone)
+		// saves walking the table.
+		const struct JitEntry* const fast = &c->entries[slot(address | thumb)];
+		if (fast->key == (address | thumb) && fast->entry) {
+			c->enter(nds, fast->entry);
+			continue;
+		}
 		struct Block* b = lookup(c, address | thumb);
 		if (!b) {
 			b = compile(nds, core, address, thumb);

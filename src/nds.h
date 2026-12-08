@@ -589,6 +589,9 @@ void io7Write(struct NDS*, uint32_t address, uint32_t value, int size);
 void vramRemap(struct NDS*);
 uint32_t vramRead(const struct NDS*, const uint16_t* pages, uint32_t offset, int size);
 void vramWrite(struct NDS*, const uint16_t* pages, uint32_t offset, uint32_t value, int size);
+// The write itself, and the generations of what it changes; engine (0 A, 1 B, -1 neither) is whose
+// BGs or OBJs the mapping is.
+void vramStore(struct NDS*, const uint16_t* pages, uint32_t offset, uint32_t value, int size, int engine);
 // A byte of VRAM as an engine sees it at a mapping's offset.
 const uint8_t* vramAt(const struct NDS*, const uint16_t* pages, uint32_t offset);
 
@@ -615,9 +618,24 @@ void video2dRenderLine(struct NDS*, int line);
 // Waits for the queued lines to be drawn: before VRAM, palette, OAM or the VRAM mapping change, and
 // before the screens are read.
 void video2dSync(struct NDS*);
-// After the CPU or DMA wrote palette RAM (offset, bytes).
-void video2dPaletteWritten(struct NDS*, uint32_t offset, int size);
+// The same for one engine's lines (0 A, 1 B).
+void video2dSyncEngine(struct NDS*, int engine);
+// The lines queued so far, and a wait for engine A's threads to have drawn the first n of them.
+unsigned video2dQueued(void);
+void video2dDrawnA(struct NDS*, unsigned n);
+// What an engine's drawing threads read and nothing else on the CPUs' side does: its half of the
+// palette and of OAM, and the VRAM mapped to its BGs and OBJs (VIDEO2D_BG, VIDEO2D_OBJ: offset as in
+// those mappings). The CPU's and DMA's writes to them, and the reads, which see those writes.
+enum { VIDEO2D_PALETTE, VIDEO2D_OAM, VIDEO2D_BG, VIDEO2D_OBJ };
+void video2dWrite(struct NDS*, int engine, int kind, uint32_t offset, uint32_t value, int size);
+void video2dRead(struct NDS*, int engine);
 void video2dStop(void);
+// How long a helper thread with nothing to do spins, then how often it gives its core away, before
+// it sleeps: long where the host has cores to spare (waking from sleep is slower), short where the
+// emulator's threads outnumber them, so idle ones don't take turns from busy ones (NDS_SPINS and
+// NDS_YIELDS set them).
+int ndsIdleSpins(void);
+int ndsIdleYields(void);
 // After a state is loaded: what lines were last drawn from is forgotten, so each is drawn again.
 void video2dForget(struct NDS*);
 void video2dReset(struct NDS*);

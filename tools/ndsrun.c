@@ -34,11 +34,17 @@
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
 //   --time                 how long each frame took to run: the mean, median, 95th percentile and worst
 //   --time-from F          the same, counting only frames from F on (past a game's start)
+//                          Both also give the processor time per frame: this thread's (the CPUs and
+//                          what runs with them) and the whole program's (with the drawing threads).
+
+static double clockMilliseconds(clockid_t clock) {
+	struct timespec t;
+	clock_gettime(clock, &t);
+	return (double) t.tv_sec * 1e3 + (double) t.tv_nsec / 1e6;
+}
 
 static double milliseconds(void) {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (double) t.tv_sec * 1e3 + (double) t.tv_nsec / 1e6;
+	return clockMilliseconds(CLOCK_MONOTONIC);
 }
 
 static int compareTimes(const void* a, const void* b) {
@@ -328,6 +334,7 @@ int main(int argc, char** argv) {
 	}
 	double* times = timing && frames >= first ? malloc((size_t) (frames - first + 1) * sizeof(double)) : NULL;
 	size_t timed = 0;
+	double threadStart = 0, processStart = 0;
 	for (long f = first; f <= frames; ++f) {
 		if (stateOut && f == stateAt) {
 			size_t const size = ndsStateSize(nds);
@@ -404,6 +411,10 @@ int main(int argc, char** argv) {
 			}
 			ndsSetMicrophone(nds, noise, 600);
 		}
+		if (times && f == (timeFrom > first ? timeFrom : first)) {
+			threadStart = clockMilliseconds(CLOCK_THREAD_CPUTIME_ID);
+			processStart = clockMilliseconds(CLOCK_PROCESS_CPUTIME_ID);
+		}
 		double const start = times ? milliseconds() : 0;
 		ndsRunFrame(nds);
 		if (times && f >= timeFrom) {
@@ -449,8 +460,10 @@ int main(int argc, char** argv) {
 			total += times[i];
 		}
 		qsort(times, timed, sizeof(double), compareTimes);
-		printf("time %zu frames %.3f s: mean %.2f ms, median %.2f, p95 %.2f, worst %.2f\n", timed, total / 1e3, total / (double) timed,
-			times[timed / 2], times[timed * 95 / 100], times[timed - 1]);
+		double const thread = clockMilliseconds(CLOCK_THREAD_CPUTIME_ID) - threadStart;
+		double const process = clockMilliseconds(CLOCK_PROCESS_CPUTIME_ID) - processStart;
+		printf("time %zu frames %.3f s: mean %.2f ms, median %.2f, p95 %.2f, worst %.2f; cpu per frame %.2f ms, all threads %.2f\n", timed, total / 1e3,
+			total / (double) timed, times[timed / 2], times[timed * 95 / 100], times[timed - 1], thread / (double) timed, process / (double) timed);
 	}
 	free(times);
 	if (wav) {

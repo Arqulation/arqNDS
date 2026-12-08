@@ -11,9 +11,11 @@
 #include "gpu3d.h"
 #include "spu.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // The machine: both CPUs run in turn for short slices of time, and the events between them (video
 // lines, timers, DMA, the card, sound) happen at the slice edges.
@@ -632,4 +634,25 @@ void ndsTrace(struct NDS* nds, const struct ArmCpu* cpu, int which) {
 		fclose(traceFiles[i]);
 		traceFiles[i] = NULL;
 	}
+}
+
+static int idleSpins, idleYields;
+static pthread_once_t idleOnce = PTHREAD_ONCE_INIT;
+
+static void readIdle(void) {
+	bool const many = sysconf(_SC_NPROCESSORS_ONLN) >= 8;
+	const char* spins = getenv("NDS_SPINS");
+	const char* yields = getenv("NDS_YIELDS");
+	idleSpins = spins ? atoi(spins) : 4000;
+	idleYields = yields ? atoi(yields) : many ? 2000 : 50;
+}
+
+int ndsIdleSpins(void) {
+	pthread_once(&idleOnce, readIdle);
+	return idleSpins;
+}
+
+int ndsIdleYields(void) {
+	pthread_once(&idleOnce, readIdle);
+	return idleYields;
 }

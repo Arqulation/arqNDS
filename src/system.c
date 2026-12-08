@@ -232,6 +232,14 @@ static void dmaRun(struct NDS* nds, bool arm9, int channel) {
 		uint32_t source = d->nowSource, dest = d->nowDest;
 		cost = arm9BusCycles(source, size, false) + arm9BusCycles(dest, size, false) + (int64_t) (units - 1) * (arm9BusCycles(source, size, true) + arm9BusCycles(dest, size, true));
 		bool const fromMain = (source >> 24) == 0x02;
+		// Words for GXFIFO (040004xxh below 440h) from main RAM, the usual geometry DMA.
+		bool const toFifo = toGeometry && (dest & 0xFFF) >= 0x400 && (dest & 0xFFF) < 0x440 && (lastDest & 0xFFF) >= 0x400 && (lastDest & 0xFFF) < 0x440;
+		if (toFifo && fromMain && size == 4) {
+			gpu3dFifoDma(nds, source, sourceStep, units);
+			source += (uint32_t) (sourceStep * (int64_t) units);
+			dest += (uint32_t) (destStep * (int64_t) units);
+			units = 0;
+		}
 		for (uint32_t i = 0; i < units; ++i) {
 			uint32_t value;
 			if (fromMain) {

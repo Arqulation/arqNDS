@@ -222,29 +222,15 @@ static void nextSample(struct NDS* nds, int i) {
 			c->loopSaved = true;
 		}
 		uint8_t byte = (uint8_t) sampleData(nds, c->source + 4 + (uint32_t) c->position / 2, 1);
-		int data = (c->position & 1) ? byte >> 4 : byte & 0xF;
-		int32_t t = adpcmTable[c->adpcmIndex];
-		int32_t diff = t / 8;
-		if (data & 1) {
-			diff += t / 4;
-		}
-		if (data & 2) {
-			diff += t / 2;
-		}
-		if (data & 4) {
-			diff += t;
-		}
-		if (data & 8) {
-			c->adpcmValue -= diff;
-			if (c->adpcmValue < -0x7FFF) {
-				c->adpcmValue = -0x7FFF;
-			}
-		} else {
-			c->adpcmValue += diff;
-			if (c->adpcmValue > 0x7FFF) {
-				c->adpcmValue = 0x7FFF;
-			}
-		}
+		int const data = (byte >> ((c->position & 1) * 4)) & 0xF;
+		// Without branches on the bits, which no predictor guesses: the table's steps are positive,
+		// so the divisions are shifts, and only the side the value moves towards is clamped.
+		int32_t const t = adpcmTable[c->adpcmIndex];
+		int32_t const diff = (t >> 3) + ((t >> 2) & -(data & 1)) + ((t >> 1) & -((data >> 1) & 1)) + (t & -((data >> 2) & 1));
+		bool const down = data & 8;
+		int32_t const low = down ? -0x7FFF : INT32_MIN, high = down ? INT32_MAX : 0x7FFF;
+		int32_t const v = c->adpcmValue + (down ? -diff : diff);
+		c->adpcmValue = v < low ? low : v > high ? high : v;
 		c->adpcmIndex += indexTable[data & 7];
 		c->adpcmIndex = c->adpcmIndex < 0 ? 0 : c->adpcmIndex > 88 ? 88 : c->adpcmIndex;
 		c->sample = c->adpcmValue;
@@ -272,6 +258,8 @@ static int32_t factor7(uint32_t v) {
 	v &= 0x7F;
 	return v == 127 ? 128 : (int32_t) v;
 }
+
+static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* left, const int64_t* right);
 
 // One sample: the channels on by 1024 bus cycles, mixed, captured and output.
 static void mixSample(struct NDS* nds) {
@@ -363,12 +351,18 @@ static void mixSample(struct NDS* nds) {
 		}
 		cp->counter = counter & 0xFFFF;
 	}
-	// Output selection, master volume, bias and clipping to 10 bits.
+	output(nds, mixL, mixR, left, right);
+}
+
+// Output selection (the mixer, or channels 1 and 3 as they are), master volume, bias and clipping
+// to 10 bits, as a sample of the frontend's audio.
+static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* left, const int64_t* right) {
+	struct Spu* s = nds->spu;
 	int64_t outs[2];
 	for (int side = 0; side < 2; ++side) {
 		int sel = (s->soundcnt >> (side ? 10 : 8)) & 3;
 		int64_t mix = side ? mixR : mixL;
-		int64_t* chans = side ? right : left;
+		const int64_t* chans = side ? right : left;
 		switch (sel) {
 		case 1:
 			mix = chans[1];
@@ -411,9 +405,55 @@ static void mixSample(struct NDS* nds) {
 // Fast mode makes its samples eight at a time.
 enum { FAST_SAMPLES = 8 };
 
+// The eight samples while no capture runs: nothing writes memory as they are made, so each channel's
+// eight come in turn, and then the mixes, with mixSample's arithmetic.
+static void mixBatch(struct NDS* nds) {
+	struct Spu* s = nds->spu;
+	static const int shifts[4] = { 0, 1, 2, 4 };
+	int64_t mixL[FAST_SAMPLES] = { 0 }, mixR[FAST_SAMPLES] = { 0 };
+	// Channels 1 and 3, which the output can take as they are.
+	int64_t left[FAST_SAMPLES][4] = { { 0 } }, right[FAST_SAMPLES][4] = { { 0 } };
+	for (int i = 0; i < 16; ++i) {
+		struct Channel* c = &s->ch[i];
+		// A stopped channel without Hold gives nothing, and stays stopped.
+		if (!c->active && !(c->control & 0x8000)) {
+			continue;
+		}
+		int const shift = shifts[(c->control >> 8) & 3];
+		int64_t const volume = factor7(c->control);
+		int32_t const pan = factor7(c->control >> 16);
+		bool const mixed = !(i == 1 && (s->soundcnt & 0x1000)) && !(i == 3 && (s->soundcnt & 0x2000));
+		for (int n = 0; n < FAST_SAMPLES; ++n) {
+			if (c->active) {
+				runChannel(nds, i, 512);
+			} else if (!(c->control & 0x8000)) {
+				break;
+			}
+			int64_t const v = (((int64_t) c->sample << 4) >> shift) * volume;
+			int64_t const l = (v * (128 - pan)) >> 10, r = (v * pan) >> 10;
+			if (mixed) {
+				mixL[n] += l;
+				mixR[n] += r;
+			}
+			if (i == 1 || i == 3) {
+				left[n][i] = l;
+				right[n][i] = r;
+			}
+		}
+	}
+	for (int n = 0; n < FAST_SAMPLES; ++n) {
+		output(nds, mixL[n], mixR[n], left[n], right[n]);
+	}
+}
+
 void spuEvent(struct NDS* nds, int64_t when) {
+	struct Spu* s = nds->spu;
 	int const samples = nds->fast ? FAST_SAMPLES : 1;
 	ndsSchedule(nds, EV_SPU, when + (int64_t) samples * SAMPLE_PERIOD);
+	if (nds->fast && !((s->cap[0].control | s->cap[1].control) & 0x80)) {
+		mixBatch(nds);
+		return;
+	}
 	for (int i = 0; i < samples; ++i) {
 		mixSample(nds);
 	}

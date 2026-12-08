@@ -8,8 +8,10 @@
 #include "video.h"
 
 #include <pthread.h>
+#include <stdalign.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -57,12 +59,16 @@ struct Line {
 // Each drawing thread has its own.
 static _Thread_local struct Line lines[2];
 
-// A line as the renderer needs it: the registers when its HBlank began. The memories it reads
-// (VRAM, palette, OAM) and the VRAM mapping don't change while lines wait (see video2dSync).
+// A line as the renderer needs it: the registers when its HBlank began. The VRAM mapping doesn't
+// change while lines wait (see video2dSync); the memories they read (VRAM, palette, OAM) are written
+// in turn with them (video2dWrite).
 struct LineJob {
 	int line;
-	// An engine whose line would come out as it already is on the screen isn't drawn.
-	bool skip[2];
+	// The 3D engine's frame count and buffer, and where each engine's log of writes was, when it was
+	// queued.
+	uint32_t frame3d;
+	int buffer3d;
+	unsigned writes[2];
 	bool capturing;
 	bool winVertical[2][2];
 	uint16_t powcnt1;
@@ -83,23 +89,34 @@ struct LineKey {
 
 static struct LineKey lineKeys[2][192];
 
-// The window states of the line being drawn.
+// The window states of the line being drawn, and its 3D buffer.
 static _Thread_local bool drawWinVertical[2][2];
+static _Thread_local int draw3d;
 
 // Lines are drawn on a thread of their own, in the order they were queued.
-enum { QUEUE = 256, SPINS = 4000, YIELDS = 2000 };
-// Each engine has a thread of its own, or two (one for even lines, one for odd ones) when there
-// are cores for them (NDS_2D_THREADS 2 or 4; 4 from twelve logical CPUs up).
-enum { MAX_DRAWERS = 4 };
+enum { QUEUE = 256, SPINS = 4000 };
+// Each engine has threads of its own, which share its lines (line number modulo their count):
+// NDS_2D_THREADS "A+B" for A and B threads, or 4 for two each (the default from twelve logical CPUs
+// up; one each below).
+enum { MAX_DRAWERS = 6 };
 static struct {
 	bool enabled;
 	bool started;
 	int drawers;
+	// The first drawersA draw engine A's lines, the rest engine B's, each a share of the lines
+	// (line number modulo the engine's drawers).
+	int drawersA;
 	struct NDS* nds;
 	struct LineJob jobs[QUEUE];
-	atomic_uint queued;
-	atomic_uint drawn[MAX_DRAWERS];
-	atomic_int sleeping;
+	// The counters each on a cache line of its own: the CPUs' thread writes queued, each drawer its
+	// drawn. The CPUs' thread looks at the drawers' again only when the queue may be full (room: the
+	// fewest drawn when it last looked).
+	alignas(64) atomic_uint queued;
+	unsigned room;
+	struct {
+		alignas(64) atomic_uint n;
+	} drawn[MAX_DRAWERS];
+	alignas(64) atomic_int sleeping;
 	atomic_bool quit;
 	pthread_t thread[MAX_DRAWERS];
 	pthread_mutex_t mutex;
@@ -110,6 +127,27 @@ static const uint8_t* bgVram(struct NDS* nds, bool b, uint32_t offset) {
 	offset &= b ? 0x1FFFF : 0x7FFFF;
 	const uint8_t* page = (b ? nds->vramPageBgB : nds->vramPageBgA)[offset >> 14];
 	return page ? page + (offset & 0x3FFF) : NULL;
+}
+
+// size bytes of BG VRAM from offset on, where they lie in one run of host memory (pages mapped one
+// after another, short of where the offsets wrap): its start, else NULL.
+static const uint8_t* bgVramRun(struct NDS* nds, bool b, uint32_t offset, uint32_t size) {
+	uint32_t const limit = b ? 0x20000 : 0x80000;
+	offset &= limit - 1;
+	if (size > limit - offset) {
+		return NULL;
+	}
+	const uint8_t* const* pages = b ? nds->vramPageBgB : nds->vramPageBgA;
+	const uint8_t* const first = pages[offset >> 14];
+	if (!first) {
+		return NULL;
+	}
+	for (uint32_t page = (offset >> 14) + 1; page <= (offset + size - 1) >> 14; ++page) {
+		if (pages[page] != first + ((page - (offset >> 14)) << 14)) {
+			return NULL;
+		}
+	}
+	return first + (offset & 0x3FFF);
 }
 
 static uint16_t bgVram16(struct NDS* nds, bool b, uint32_t offset) {
@@ -378,6 +416,41 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 		}
 		return;
 	}
+	// Tiles whose map and characters each lie in one run of host memory: read straight from it,
+	// without looking each page up.
+	if (kind == AFFINE || kind == AFFINE_EXT) {
+		unsigned const tiles = width >> 3;
+		bool const ext = kind == AFFINE_EXT;
+		const uint8_t* const map = bgVramRun(nds, b, screenBase, tiles * tiles * (ext ? 2 : 1));
+		const uint8_t* const chars = bgVramRun(nds, b, charBase, ext ? 0x10000 : 0x4000);
+		if (map && chars) {
+			for (int px = 0; px < 256; ++px) {
+				int sx = mh == 1 ? px : px - px % mh;
+				int32_t cx = e->bgxNow[i] + pa * sx;
+				int32_t cy = e->bgyNow[i] + pc * sx;
+				int32_t ix = cx >> 8, iy = cy >> 8;
+				if (wrap) {
+					ix &= (int32_t) width - 1;
+					iy &= (int32_t) height - 1;
+				} else if (ix < 0 || iy < 0 || ix >= (int32_t) width || iy >= (int32_t) height) {
+					out[px] = 0;
+					continue;
+				}
+				unsigned const ux = (unsigned) ix, uy = (unsigned) iy;
+				unsigned const at = (uy >> 3) * tiles + (ux >> 3);
+				if (!ext) {
+					uint8_t const index = chars[map[at] * 64u + (uy & 7) * 8 + (ux & 7)];
+					out[px] = index ? PX_OPAQUE | paletteRgb(nds, b, false, index) : 0;
+					continue;
+				}
+				uint16_t const entry = read16(map + at * 2);
+				unsigned const tx = (ux & 7) ^ (entry & 0x400 ? 7 : 0), ty = (uy & 7) ^ (entry & 0x800 ? 7 : 0);
+				uint8_t const index = chars[(entry & 0x3FFu) * 64 + ty * 8 + tx];
+				out[px] = index ? paletteColor(nds, b, index, entry >> 12, extended, slot) : 0;
+			}
+			return;
+		}
+	}
 	for (int px = 0; px < 256; ++px) {
 		int sx = mh == 1 ? px : px - px % mh;
 		int32_t cx = e->bgxNow[i] + pa * sx;
@@ -433,7 +506,17 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 // 3D as engine A's BG0: 256 pixels then 256 transparent, scrolled by BG0HOFS ("DS 3D Final 2D
 // Output").
 static void bg3d(struct NDS* nds, struct Engine2D* e, int line, uint32_t* out) {
-	const uint32_t* src = gpu3dFrameLine(nds, line);
+	const uint32_t* src = gpu3dFrameLine(nds, line, draw3d);
+	// Unscrolled, as it nearly always is: four pixels at a time.
+	if (!(e->bghofs[0] & 511)) {
+		for (int px = 0; px < 256; px += 4) {
+			u32x4 const p = load4(src + px);
+			u32x4 const alpha = (p >> 24) & 0x1F;
+			u32x4 const v = ((uint32_t) (PX_OPAQUE | PX_3D) | alpha << (uint32_t) PX_ALPHA_SHIFT | (p & (uint32_t) PX_RGB)) & nonzero(alpha);
+			memcpy(out + px, &v, sizeof(v));
+		}
+		return;
+	}
 	for (int px = 0; px < 256; ++px) {
 		unsigned x = (unsigned) (px + e->bghofs[0]) & 511;
 		if (x >= 256) {
@@ -900,7 +983,7 @@ static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graph
 	}
 	uint32_t const writeOffset = ((c >> 18) & 3) * 0x8000;
 	bool const a3d = c & (1u << 24);
-	const uint32_t* a3dLine = a3d ? gpu3dFrameLine(nds, line) : NULL;
+	const uint32_t* a3dLine = a3d ? gpu3dFrameLine(nds, line, draw3d) : NULL;
 	int const source = (c >> 29) & 3;
 	int eva = c & 0x1F, evb = (c >> 8) & 0x1F;
 	eva = eva > 16 ? 16 : eva;
@@ -957,6 +1040,7 @@ static void wait(int* spins) {
 static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 	int const line = job->line;
 	memcpy(drawWinVertical[0], job->winVertical[0], sizeof(drawWinVertical[0]));
+	draw3d = job->buffer3d;
 	bool const swap = job->powcnt1 & 0x8000;
 	uint32_t* outA = (swap ? nds->screenTop : nds->screenBottom) + line * NDS_WIDTH;
 	uint32_t graphics[256];
@@ -1020,14 +1104,6 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 	toRgb888(bl, outB);
 }
 
-static void drawLine(struct NDS* nds, const struct LineJob* job) {
-	if (!job->skip[0]) {
-		drawEngineA(nds, job);
-	}
-	if (!job->skip[1]) {
-		drawEngineB(nds, job);
-	}
-}
 
 // Whether an engine's line has the same inputs as when it was last drawn; if not, they're kept.
 static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* job) {
@@ -1040,7 +1116,7 @@ static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* j
 	key.e = engine ? job->b : job->a;
 	// Engine A's BG0 as 3D shows the 3D engine's frame.
 	if (!engine && (key.e.dispcnt & 0x108) == 0x108) {
-		key.frame3d = nds->video3dFrames;
+		key.frame3d = job->frame3d;
 	}
 	struct LineKey* last = &lineKeys[engine][job->line];
 	if (!memcmp(last, &key, sizeof(key))) {
@@ -1050,20 +1126,98 @@ static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* j
 	return false;
 }
 
+// An engine's line that would come out as it already is on the screen isn't drawn; engine A's lines
+// with a capture or VRAM display always are. Decided where the line is drawn, after the writes before
+// it.
+static bool skipLine(const struct NDS* nds, int engine, const struct LineJob* job) {
+	if (!engine && (((job->a.dispcnt >> 16) & 3) != 1 || job->capturing)) {
+		lineKeys[0][job->line].valid = false;
+		return false;
+	}
+	return unchanged(nds, engine, job);
+}
+
+static void drawLine(struct NDS* nds, const struct LineJob* job) {
+	if (!skipLine(nds, 0, job)) {
+		drawEngineA(nds, job);
+	}
+	if (!skipLine(nds, 1, job)) {
+		drawEngineB(nds, job);
+	}
+}
+
+// Writes to an engine's palette, OAM or VRAM made while its thread still has lines to draw from
+// before them, where the engine has one thread: they wait in order in the engine's log, which the
+// thread works through to each line's place in it before drawing the line, and the CPUs' thread goes
+// on. Its own reads of them, and anything that waits for the lines (video2dSync), make the writes
+// left first.
+enum { WRITES = 8192 };
+struct Write {
+	uint32_t offset;
+	uint32_t value;
+	uint8_t kind;
+	uint8_t size;
+};
+static struct WriteLog {
+	struct Write w[WRITES];
+	// Written by the CPUs' thread.
+	unsigned put;
+	// The writes made: by the engine's thread, or by the CPUs' thread when it has no lines left.
+	alignas(64) atomic_uint made;
+} writeLog[2];
+
+static void writeNow(struct NDS* nds, int engine, int kind, uint32_t offset, uint32_t value, int size) {
+	if (kind == VIDEO2D_BG || kind == VIDEO2D_OBJ) {
+		const uint16_t* const pages = kind == VIDEO2D_BG ? (engine ? nds->vramBgB : nds->vramBgA) : (engine ? nds->vramObjB : nds->vramObjA);
+		vramStore(nds, pages, offset, value, size, engine);
+		return;
+	}
+	uint8_t* const p = (kind == VIDEO2D_PALETTE ? nds->palette : nds->oam) + offset;
+	uint32_t const old = size == 4 ? read16(p) | (uint32_t) read16(p + 2) << 16 : read16(p);
+	if (old != (size == 4 ? value : value & 0xFFFF)) {
+		nds->video2dGen[engine]++;
+	}
+	p[0] = (uint8_t) value;
+	p[1] = (uint8_t) (value >> 8);
+	if (size == 4) {
+		p[2] = (uint8_t) (value >> 16);
+		p[3] = (uint8_t) (value >> 24);
+	}
+	if (kind == VIDEO2D_PALETTE) {
+		video2dPaletteWritten(nds, offset, size);
+	}
+}
+
+// Makes an engine's logged writes up to upTo.
+static void applyWrites(struct NDS* nds, int engine, unsigned upTo) {
+	struct WriteLog* const log = &writeLog[engine];
+	unsigned at = atomic_load_explicit(&log->made, memory_order_relaxed);
+	if (at == upTo) {
+		return;
+	}
+	for (; at != upTo; ++at) {
+		const struct Write* const w = &log->w[at % WRITES];
+		writeNow(nds, engine, w->kind, w->offset, w->value, w->size);
+	}
+	atomic_store_explicit(&log->made, at, memory_order_release);
+}
+
 static void* drawThread(void* argument) {
 	int const drawer = (int) (intptr_t) argument;
-	int const engine = drawer & 1;
-	int const parity = queue.drawers == 4 ? drawer >> 1 : -1;
+	int const engine = drawer >= queue.drawersA;
+	int const shares = engine ? queue.drawers - queue.drawersA : queue.drawersA;
+	int const share = engine ? drawer - queue.drawersA : drawer;
 	unsigned next = 0;
+	int const spinFor = ndsIdleSpins(), yields = ndsIdleYields();
 	for (;;) {
 		int spins = 0;
 		while (atomic_load_explicit(&queue.queued, memory_order_acquire) == next) {
 			if (atomic_load(&queue.quit)) {
 				return NULL;
 			}
-			if (++spins < SPINS) {
+			if (++spins < spinFor) {
 				relax();
-			} else if (spins < SPINS + YIELDS) {
+			} else if (spins < spinFor + yields) {
 				sched_yield();
 			} else {
 				pthread_mutex_lock(&queue.mutex);
@@ -1077,7 +1231,10 @@ static void* drawThread(void* argument) {
 			}
 		}
 		const struct LineJob* job = &queue.jobs[next % QUEUE];
-		if ((parity < 0 || (job->line & 1) == parity) && !job->skip[engine]) {
+		if (shares == 1) {
+			applyWrites(queue.nds, engine, job->writes[engine]);
+		}
+		if (job->line % shares == share && !skipLine(queue.nds, engine, job)) {
 			if (engine) {
 				drawEngineB(queue.nds, job);
 			} else {
@@ -1085,18 +1242,83 @@ static void* drawThread(void* argument) {
 			}
 		}
 		++next;
-		atomic_store_explicit(&queue.drawn[drawer], next, memory_order_release);
+		atomic_store_explicit(&queue.drawn[drawer].n, next, memory_order_release);
 	}
 }
 
 void video2dSync(struct NDS* nds) {
-	(void) nds;
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	int spins = 0;
 	for (int i = 0; i < queue.drawers; ++i) {
-		while (atomic_load_explicit(&queue.drawn[i], memory_order_acquire) != queued) {
+		while (atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire) != queued) {
 			wait(&spins);
 		}
+	}
+	applyWrites(nds, 0, writeLog[0].put);
+	applyWrites(nds, 1, writeLog[1].put);
+}
+
+// Whether an engine's threads have drawn every line queued.
+static bool drawnAll(int engine) {
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	int const from = engine ? queue.drawersA : 0, to = engine ? queue.drawers : queue.drawersA;
+	for (int i = from; i < to; ++i) {
+		if (atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire) != queued) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void video2dSyncEngine(struct NDS* nds, int engine) {
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	int spins = 0;
+	int const from = engine ? queue.drawersA : 0, to = engine ? queue.drawers : queue.drawersA;
+	for (int i = from; i < to; ++i) {
+		while (atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire) != queued) {
+			wait(&spins);
+		}
+	}
+	applyWrites(nds, engine, writeLog[engine].put);
+}
+
+unsigned video2dQueued(void) {
+	return atomic_load_explicit(&queue.queued, memory_order_relaxed);
+}
+
+void video2dDrawnA(struct NDS* nds, unsigned n) {
+	(void) nds;
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	// A count from before the threads were last stopped (and the count started again) waits for nothing.
+	if ((int) (queued - n) < 0) {
+		return;
+	}
+	int spins = 0;
+	for (int i = 0; i < queue.drawersA; ++i) {
+		while ((int) (n - atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire)) > 0) {
+			wait(&spins);
+		}
+	}
+}
+
+void video2dWrite(struct NDS* nds, int engine, int kind, uint32_t offset, uint32_t value, int size) {
+	struct WriteLog* const log = &writeLog[engine];
+	int const drawers = engine ? queue.drawers - queue.drawersA : queue.drawersA;
+	if (queue.started && drawers == 1) {
+		unsigned const made = atomic_load_explicit(&log->made, memory_order_acquire);
+		if ((log->put != made || !drawnAll(engine)) && log->put - made < WRITES) {
+			log->w[log->put % WRITES] = (struct Write) { offset, value, (uint8_t) kind, (uint8_t) size };
+			++log->put;
+			return;
+		}
+	}
+	video2dSyncEngine(nds, engine);
+	writeNow(nds, engine, kind, offset, value, size);
+}
+
+void video2dRead(struct NDS* nds, int engine) {
+	if (writeLog[engine].put != atomic_load_explicit(&writeLog[engine].made, memory_order_acquire)) {
+		video2dSyncEngine(nds, engine);
 	}
 }
 
@@ -1110,7 +1332,19 @@ void video2dReset(struct NDS* nds) {
 		const char* env = getenv("NDS_2D_THREAD");
 		queue.enabled = !env || atoi(env) != 0;
 		const char* drawers = getenv("NDS_2D_THREADS");
-		queue.drawers = drawers ? (atoi(drawers) == 4 ? 4 : 2) : sysconf(_SC_NPROCESSORS_ONLN) >= 12 ? 4 : 2;
+		int a = 1, b = 1;
+		if (drawers) {
+			// "4" (two each), or "A+B".
+			if (sscanf(drawers, "%d+%d", &a, &b) != 2) {
+				a = b = atoi(drawers) == 4 ? 2 : 1;
+			}
+		} else if (sysconf(_SC_NPROCESSORS_ONLN) >= 12) {
+			a = b = 2;
+		}
+		a = a < 1 ? 1 : a > MAX_DRAWERS - 1 ? MAX_DRAWERS - 1 : a;
+		b = b < 1 ? 1 : b > MAX_DRAWERS - a ? MAX_DRAWERS - a : b;
+		queue.drawersA = a;
+		queue.drawers = a + b;
 	}
 	queue.nds = nds;
 }
@@ -1133,15 +1367,17 @@ void video2dStop(void) {
 	}
 	queue.started = false;
 	atomic_store(&queue.quit, false);
+	applyWrites(queue.nds, 0, writeLog[0].put);
+	applyWrites(queue.nds, 1, writeLog[1].put);
 	// Threads started again begin at the first job.
 	atomic_store(&queue.queued, 0);
+	queue.room = 0;
 	for (int i = 0; i < queue.drawers; ++i) {
-		atomic_store(&queue.drawn[i], 0);
+		atomic_store(&queue.drawn[i].n, 0);
 	}
 }
 
 void video2dFrameStart(struct NDS* nds) {
-	gpu3dSync(nds);
 	for (int b = 0; b < 2; ++b) {
 		struct Engine2D* e = b ? &nds->engineB : &nds->engineA;
 		for (int i = 0; i < 2; ++i) {
@@ -1162,14 +1398,10 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	job.dispcapcnt = nds->dispcapcnt;
 	job.a = nds->engineA;
 	job.b = nds->engineB;
-	// Lines with a capture or VRAM display are always drawn.
-	uint32_t const dispA = job.a.dispcnt;
-	bool const fixedA = ((dispA >> 16) & 3) == 1 && !job.capturing;
-	job.skip[0] = fixedA && unchanged(nds, 0, &job);
-	if (!fixedA) {
-		lineKeys[0][line].valid = false;
-	}
-	job.skip[1] = unchanged(nds, 1, &job);
+	job.frame3d = nds->video3dFrames;
+	job.buffer3d = gpu3dBuffer(nds);
+	job.writes[0] = writeLog[0].put;
+	job.writes[1] = writeLog[1].put;
 	if (nds->capturing && line == 191) {
 		nds->capturing = false;
 		nds->dispcapcnt &= ~0x80000000u;
@@ -1207,11 +1439,17 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		queue.started = true;
 	}
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
-	int spins = 0;
-	for (int i = 0; i < queue.drawers; ++i) {
-		while (queued - atomic_load_explicit(&queue.drawn[i], memory_order_acquire) >= QUEUE) {
-			wait(&spins);
+	if (queued - queue.room >= QUEUE) {
+		int spins = 0;
+		unsigned room = queued;
+		for (int i = 0; i < queue.drawers; ++i) {
+			unsigned drawn;
+			while (queued - (drawn = atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire)) >= QUEUE) {
+				wait(&spins);
+			}
+			room = queued - drawn > queued - room ? drawn : room;
 		}
+		queue.room = room;
 	}
 	queue.jobs[queued % QUEUE] = job;
 	atomic_store(&queue.queued, queued + 1);

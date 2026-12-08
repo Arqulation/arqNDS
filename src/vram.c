@@ -222,8 +222,17 @@ uint32_t vramRead(const struct NDS* nds, const uint16_t* pages, uint32_t offset,
 }
 
 void vramWrite(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t value, int size) {
+	// A bank mapped to an engine's BGs or OBJs is read only by that engine's drawing threads.
+	bool const bg = pages == nds->vramBgA || pages == nds->vramBgB;
+	if (bg || pages == nds->vramObjA || pages == nds->vramObjB) {
+		video2dWrite(nds, pages == nds->vramBgB || pages == nds->vramObjB, bg ? VIDEO2D_BG : VIDEO2D_OBJ, offset, value, size);
+		return;
+	}
 	video2dSync(nds);
-	int const engine = pages == nds->vramBgA || pages == nds->vramObjA ? 0 : pages == nds->vramBgB || pages == nds->vramObjB ? 1 : -1;
+	vramStore(nds, pages, offset, value, size, -1);
+}
+
+void vramStore(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t value, int size, int engine) {
 	uint16_t mask = pages[offset >> 14];
 	while (mask) {
 		int bank = __builtin_ctz(mask);
