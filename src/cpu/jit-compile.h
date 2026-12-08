@@ -142,6 +142,12 @@ static inline bool mullCompiles(int core, const struct Inst* in) {
 	return in->rd != 15 && in->rdHi != 15 && !(core && in->setFlags);
 }
 
+// The ARM9's halfword multiplies (SMULxy, SMLAxy, SMULWy, SMLAWy, SMLALxy), but for r15 in any of
+// their registers. They leave NZCV alone; the accumulating ones but SMLALxy set Q on overflow.
+static inline bool smulCompiles(int core, const struct Inst* in) {
+	return core == 0 && in->rd != 15 && in->rn != 15 && in->rm != 15 && in->rs != 15;
+}
+
 // MSR to the CPSR's flags alone, on the ARM9.
 static inline bool msrCompiles(int core, const struct Inst* in) {
 	return !in->spsr && !(in->fieldMask & 0x00FFFFFF) && (in->op2.isImm || in->op2.rm != 15) && core == 0;
@@ -216,6 +222,8 @@ static inline int flagsRead(int core, const struct Inst* in) {
 		return mulCompiles(core, in) ? 0 : F_ALL;
 	case I_MULL:
 		return mullCompiles(core, in) ? 0 : F_ALL;
+	case I_SMUL:
+		return smulCompiles(core, in) ? 0 : F_ALL;
 	case I_CLZ:
 		return in->rd != 15 && in->rm != 15 ? 0 : F_ALL;
 	case I_BL1:

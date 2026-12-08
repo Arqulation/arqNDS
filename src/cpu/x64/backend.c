@@ -940,6 +940,69 @@ static void emitMull(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
+// The signed top or bottom half of a register, as bit 5 (x) or 6 (y) of the opcode picks.
+static void smulHalf(struct Emitter* e, int reg, bool top) {
+	if (top) {
+		xShiftI(e, X_SAR, 4, R(reg), 16);
+	} else {
+		xMovsx(e, reg, 2, R(reg));
+	}
+}
+
+// Rd = eax + Rn, setting Q when the sum overflows; changes eax and edx.
+static void smulAccumulate(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	xAluRM(e, X_ADD, 4, RAX, guest(c, in->rn));
+	xSetcc(e, CC_O, R(RDX));
+	xMovzx(e, RDX, 1, R(RDX));
+	xShiftI(e, X_SHL, 4, R(RDX), 27);
+	xAluRR(e, X_OR, 4, cpsrSlot(c->core), RDX);
+	storeGuest(c, in->rd, RAX);
+}
+
+static void emitSmul(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint8_t* skip = condSkip(c, in->cond);
+	bool const xTop = in->opcode & 0x20;
+	loadGuest(c, RAX, in->rm, in);
+	loadGuest(c, RCX, in->rs, in);
+	smulHalf(e, RCX, in->opcode & 0x40);
+	if (in->op == 0x9) {
+		// Rm times the half, bits 47-16 of the 48-bit product.
+		xMovsxd(e, RAX, R(RAX));
+		xMovsxd(e, RCX, R(RCX));
+		xImul(e, 8, RAX, R(RCX));
+		xShiftI(e, X_SAR, 8, R(RAX), 16);
+		if (xTop) {
+			storeGuest(c, in->rd, RAX);
+		} else {
+			smulAccumulate(c, in);
+		}
+	} else {
+		smulHalf(e, RAX, xTop);
+		xImul(e, 4, RAX, R(RCX));
+		if (in->op == 0x8) {
+			smulAccumulate(c, in);
+		} else if (in->op == 0xA) {
+			// RdHi is in the Rd field, RdLo in the accumulator's.
+			xMovsxd(e, RAX, R(RAX));
+			loadGuest(c, RDX, in->rd, in);
+			xShiftI(e, X_SHL, 8, R(RDX), 32);
+			loadGuest(c, RCX, in->rn, in);
+			xAluRR(e, X_OR, 8, R(RDX), RCX);
+			xAluRR(e, X_ADD, 8, R(RAX), RDX);
+			storeGuest(c, in->rn, RAX);
+			xShiftI(e, X_SHR, 8, R(RAX), 32);
+			storeGuest(c, in->rd, RAX);
+		} else {
+			storeGuest(c, in->rd, RAX);
+		}
+	}
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
 static void emitClz(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* skip = condSkip(c, in->cond);
@@ -1256,6 +1319,13 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 		case I_MULL:
 			if (mullCompiles(core, in)) {
 				emitMull(c, in);
+			} else {
+				emitInterpret(c, in);
+			}
+			break;
+		case I_SMUL:
+			if (smulCompiles(core, in)) {
+				emitSmul(c, in);
 			} else {
 				emitInterpret(c, in);
 			}

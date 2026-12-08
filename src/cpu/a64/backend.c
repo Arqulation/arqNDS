@@ -912,6 +912,66 @@ static void emitMull(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
+// rd = the signed top or bottom half of rn, as bit 5 (x) or 6 (y) of the opcode picks.
+static void smulHalf(struct Emitter* e, int rd, int rn, bool top) {
+	if (top) {
+		aAsrImm(e, rd, rn, 16);
+	} else {
+		aSxth(e, rd, rn);
+	}
+}
+
+// Rd = w0 + Rn, setting Q when the sum overflows; changes w1, w16 and the host's flags.
+static void smulAccumulate(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	aDp(e, A_ADDS, hostReg[in->rd], 0, hostReg[in->rn], S_LSL, 0);
+	aCset(e, 1, C_VS);
+	aLdr(e, 16, NDS_REG, cpsrOffset(c->core));
+	aDp(e, A_ORR, 16, 16, 1, S_LSL, 27);
+	aStr(e, 16, NDS_REG, cpsrOffset(c->core));
+}
+
+static void emitSmul(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint8_t* skip = condSkip(c, in->cond);
+	bool const xTop = in->opcode & 0x20;
+	smulHalf(e, 1, hostReg[in->rs], in->opcode & 0x40);
+	switch (in->op) {
+	case 0x8:
+		smulHalf(e, 0, hostReg[in->rm], xTop);
+		aMadd(e, 0, 0, 1, ZR);
+		smulAccumulate(c, in);
+		break;
+	case 0x9:
+		// Rm times the half, bits 47-16 of the 48-bit product.
+		aSmull(e, 0, hostReg[in->rm], 1);
+		aAsrImmX(e, 0, 0, 16);
+		if (xTop) {
+			aMov(e, hostReg[in->rd], 0);
+		} else {
+			smulAccumulate(c, in);
+		}
+		break;
+	case 0xA:
+		// RdHi is in the Rd field, RdLo in the accumulator's.
+		smulHalf(e, 0, hostReg[in->rm], xTop);
+		aSmull(e, 0, 0, 1);
+		aMov(e, 16, hostReg[in->rn]);
+		aDp(e, A_ORR | W64, 16, 16, hostReg[in->rd], S_LSL, 32);
+		aDp(e, A_ADD | W64, 0, 0, 16, S_LSL, 0);
+		aMov(e, hostReg[in->rn], 0);
+		aLsrImmX(e, hostReg[in->rd], 0, 32);
+		break;
+	default:
+		smulHalf(e, 0, hostReg[in->rm], xTop);
+		aMadd(e, hostReg[in->rd], 0, 1, ZR);
+		break;
+	}
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
 static void emitClz(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint8_t* skip = condSkip(c, in->cond);
@@ -1240,6 +1300,13 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 		case I_MULL:
 			if (mullCompiles(core, in)) {
 				emitMull(c, in);
+			} else {
+				emitInterpret(c, in);
+			}
+			break;
+		case I_SMUL:
+			if (smulCompiles(core, in)) {
+				emitSmul(c, in);
 			} else {
 				emitInterpret(c, in);
 			}
