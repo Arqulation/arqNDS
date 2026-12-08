@@ -589,6 +589,9 @@ void io7Write(struct NDS*, uint32_t address, uint32_t value, int size);
 void vramRemap(struct NDS*);
 uint32_t vramRead(const struct NDS*, const uint16_t* pages, uint32_t offset, int size);
 void vramWrite(struct NDS*, const uint16_t* pages, uint32_t offset, uint32_t value, int size);
+// Where ARM7 code at address runs from VRAM bank C or D alone: its 4K page in the two banks (CODE_VRAM7
+// in cpu/jit.h), else -1.
+int vramArm7CodePage(const struct NDS*, uint32_t address);
 // The write itself, and the generations of what it changes; engine (0 A, 1 B, -1 neither) is whose
 // BGs or OBJs the mapping is.
 void vramStore(struct NDS*, const uint16_t* pages, uint32_t offset, uint32_t value, int size, int engine);

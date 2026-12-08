@@ -154,13 +154,13 @@ struct Jit {
 	uint8_t* codeStart;
 	uint8_t* codeNext;
 	uint8_t* codeEnd;
-	struct Aliases aliases[CODE_PAGES];
+	struct Aliases aliases[CODE_ALL_PAGES];
 	// The DTCM's pages when they were mapped above 4000000h, to clear them again.
 	uint32_t dtcmFirst, dtcmCount;
 	// The memory map the blocks and tables were made for.
-	uint32_t map[8];
+	uint32_t map[9];
 	struct JitCore core[2];
-	struct PageBlocks pages[CODE_PAGES];
+	struct PageBlocks pages[CODE_ALL_PAGES];
 	// A block of one instruction, for code that isn't kept (VRAM, I/O).
 	struct Block once;
 	struct JitInst onceInst;

@@ -198,6 +198,17 @@ void vramRemap(struct NDS* nds) {
 	pagePointers(nds, nds->vramObjB, 8, nds->vramPageObjB);
 	pagePointers(nds, nds->vramTexture, 32, nds->vramPageTexture);
 	pagePointers(nds, nds->vramTexPalette, 8, nds->vramPageTexPalette);
+	if (nds->jit) {
+		jitMemoryChanged(nds);
+	}
+}
+
+int vramArm7CodePage(const struct NDS* nds, uint32_t address) {
+	uint16_t const mask = nds->vramArm7[(address & 0x3FFFF) >> 14];
+	if (mask != 1u << BANK_C && mask != 1u << BANK_D) {
+		return -1;
+	}
+	return (int) ((bankOffset(nds, __builtin_ctz(mask), address & 0x3FFFF) - bankStart[BANK_C]) >> 12);
 }
 
 // Where `offset` in an area falls in a bank that is mapped there.

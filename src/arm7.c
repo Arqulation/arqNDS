@@ -168,6 +168,12 @@ void ndsWrite7(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	case 0x06:
 		// VRAM given to the ARM7 takes byte writes too.
 		vramWrite(nds, nds->vramArm7, address & 0x3FFFF, value, size);
+		if (nds->jit) {
+			int const page = vramArm7CodePage(nds, address);
+			if (page >= 0) {
+				jitInvalidate(nds, CODE_VRAM7 + page, address & 0xFFF);
+			}
+		}
 		return;
 	}
 }
@@ -447,6 +453,10 @@ static int jitCodePage(struct NDS* nds, uint32_t address) {
 		uint32_t offset;
 		uint8_t* p = wram7(nds, address);
 		return p ? wramPage(nds, p, &offset) : CODE_NONE;
+	}
+	case 0x06: {
+		int const page = vramArm7CodePage(nds, address);
+		return page >= 0 ? CODE_VRAM7 + page : CODE_NONE;
 	}
 	}
 	return CODE_NONE;

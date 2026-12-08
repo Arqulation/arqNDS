@@ -23,7 +23,11 @@ enum {
 	CODE_WRAM7 = CODE_SHARED + ((32 << 10) >> 12),
 	CODE_ITCM = CODE_WRAM7 + ((64 << 10) >> 12),
 	CODE_PAGES = CODE_ITCM + ((32 << 10) >> 12),
-	// Code that is never written (the BIOSes), and code that isn't compiled (VRAM, I/O).
+	// VRAM banks C and D, while one alone is given to the ARM7 at a place: kept out of
+	// NDS.codePages (whose size save states depend on), as their writes are never fast.
+	CODE_VRAM7 = CODE_PAGES,
+	CODE_ALL_PAGES = CODE_VRAM7 + ((256 << 10) >> 12),
+	// Code that is never written (the BIOSes), and code that isn't compiled (other VRAM, I/O).
 	CODE_FIXED = -2,
 	CODE_NONE = -1,
 };

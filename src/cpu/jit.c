@@ -133,10 +133,10 @@ void jitDestroy(struct NDS* nds) {
 		free(j->core[i].entries);
 		free(j->core[i].pages);
 	}
-	for (int p = 0; p < CODE_PAGES; ++p) {
+	for (int p = 0; p < CODE_ALL_PAGES; ++p) {
 		free(j->aliases[p].list);
 	}
-	for (int p = 0; p < CODE_PAGES; ++p) {
+	for (int p = 0; p < CODE_ALL_PAGES; ++p) {
 		free(j->pages[p].list);
 	}
 	free(j);
@@ -227,7 +227,7 @@ static void mapPage(struct NDS* nds, int core, uint32_t vpage) {
 // Fills both cores' tables from the memory map as it stands.
 static void mapAll(struct NDS* nds) {
 	struct Jit* j = nds->jit;
-	for (int p = 0; p < CODE_PAGES; ++p) {
+	for (int p = 0; p < CODE_ALL_PAGES; ++p) {
 		j->aliases[p].count = 0;
 	}
 	for (uint32_t v = j->dtcmFirst; v < j->dtcmFirst + j->dtcmCount; ++v) {
@@ -274,6 +274,9 @@ static void currentMap(const struct NDS* nds, uint32_t* map) {
 	map[4] = nds->wramControl;
 	map[5] = nds->mainMask;
 	map[6] = nds->dsiMode;
+	// VRAM banks C and D where given to the ARM7 (their code pages, CODE_VRAM7).
+	uint8_t const vc = nds->vramControl[2], vd = nds->vramControl[3];
+	map[8] = ((vc & 0x87) == 0x82 ? vc : 0) | ((vd & 0x87) == 0x82 ? vd : 0) << 8;
 	// What the ARM9's fetch costs come from (jitCodeCost, priced as blocks are compiled): the
 	// protection unit's regions and which of them the instruction cache holds.
 	uint32_t h = 2166136261u;
@@ -285,7 +288,7 @@ static void currentMap(const struct NDS* nds, uint32_t* map) {
 }
 
 void jitMemoryChanged(struct NDS* nds) {
-	uint32_t map[8];
+	uint32_t map[9];
 	currentMap(nds, map);
 	if (memcmp(map, nds->jit->map, sizeof(map))) {
 		jitFlush(nds);
@@ -307,7 +310,7 @@ void jitFlush(struct NDS* nds) {
 		}
 		c->linksUsed = 0;
 	}
-	for (int p = 0; p < CODE_PAGES; ++p) {
+	for (int p = 0; p < CODE_ALL_PAGES; ++p) {
 		j->pages[p].count = 0;
 	}
 	memset(nds->codePages, 0, sizeof(nds->codePages));
@@ -389,7 +392,7 @@ static void addToPage(struct NDS* nds, int page, uint32_t entry) {
 	if (p->count == 1 || b->end > p->end) {
 		p->end = b->end;
 	}
-	if (!nds->codePages[page]) {
+	if (page < CODE_PAGES && !nds->codePages[page]) {
 		nds->codePages[page] = 1;
 		codePageChanged(nds, page);
 	}
@@ -421,7 +424,7 @@ void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 			++i;
 		}
 	}
-	if (!p->count && nds->codePages[page]) {
+	if (!p->count && page < CODE_PAGES && nds->codePages[page]) {
 		nds->codePages[page] = 0;
 		codePageChanged(nds, page);
 	}
