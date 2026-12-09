@@ -89,6 +89,8 @@ struct Block {
 	uint32_t next;
 	bool isIdle;
 	struct JitIdle idle;
+	// The CPU's mode as the block was compiled (its code checks it where it matters).
+	uint8_t mode;
 };
 
 // Where blocks go on to a key, so the sites can be pointed at its block when it's compiled.

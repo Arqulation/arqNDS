@@ -890,12 +890,63 @@ static void emitTransferWords(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
+// A guest register to or from a slot of struct NDS; changes rdx.
+static void guestToSlot(struct Compiler* c, int r, uint32_t to) {
+	if (hostReg[r] >= 0) {
+		xStore(&c->e, 4, ndsField(to), hostReg[r]);
+	} else {
+		xLoad(&c->e, 4, RDX, regSlot(c->core, r));
+		xStore(&c->e, 4, ndsField(to), RDX);
+	}
+}
+
+static void slotToGuest(struct Compiler* c, int r, uint32_t from) {
+	if (hostReg[r] >= 0) {
+		xLoad(&c->e, 4, hostReg[r], ndsField(from));
+	} else {
+		xLoad(&c->e, 4, RDX, ndsField(from));
+		xStore(&c->e, 4, regSlot(c->core, r), RDX);
+	}
+}
+
+// LDM^ and STM^ (userBlockCompiles): before the transfer, the current mode's r13 and r14 in the list
+// go to its bank's slots and, for a store, the user bank's come in; after it, a load's go to the user
+// bank, and the current mode's come back.
+static void userSwap(struct Compiler* c, const struct Inst* in, int bank, bool before) {
+	for (int r = 13; r <= 14 && bank > 0; ++r) {
+		if (!(in->list & (1u << r))) {
+			continue;
+		}
+		uint32_t const mine = bankSlot(c->core, bank, r - 13), user = bankSlot(c->core, 0, r - 13);
+		if (before) {
+			guestToSlot(c, r, mine);
+			if (!in->load) {
+				slotToGuest(c, r, user);
+			}
+		} else {
+			if (in->load) {
+				guestToSlot(c, r, user);
+			}
+			slotToGuest(c, r, mine);
+		}
+	}
+}
+
 static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	struct Opnd const slot = M(RSP, 0);
 	uint32_t const pc = pcRead(in);
 	flush(c);
 	uint8_t* skip = condSkip(c, in->cond);
+	uint8_t* other = NULL;
+	int const bank = in->userBank ? modeBank(c->block->mode) : 0;
+	if (in->userBank) {
+		xLoad(e, 4, RAX, cpsrSlot(c->core));
+		xAluI(e, X_AND, 4, R(RAX), 0x1F);
+		xAluI(e, X_CMP, 4, R(RAX), c->block->mode);
+		other = xJcc(e, CC_NE, NULL);
+		userSwap(c, in, bank, true);
+	}
 	loadGuest(c, RAX, in->rn, in);
 	xLea(e, 4, RCX, M(RAX, transferStart(in)));
 	xStore(e, 4, slot, RCX);
@@ -946,12 +997,22 @@ static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 		xLea(e, 4, RAX, M(RAX, transferEnd(in) - transferStart(in)));
 		storeGuest(c, in->rn, RAX);
 	}
+	if (in->userBank) {
+		userSwap(c, in, bank, false);
+	}
 	if (!in->load) {
 		storeExit(c, pc);
 	}
 	if (in->load && (in->list & 0x8000)) {
 		xLoad(e, 4, RAX, regSlot(c->core, 15));
 		loadedPcEax(c);
+	}
+	if (other) {
+		uint8_t* over = xJmp(e, NULL);
+		patchHere(e, other);
+		xStoreI(e, 4, regSlot(c->core, 15), pc);
+		interpretCall(c, in, pc);
+		patchHere(e, over);
 	}
 	if (skip) {
 		patchHere(e, skip);
@@ -1543,7 +1604,7 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 			}
 			break;
 		case I_BLOCK:
-			if (blockCompiles(in)) {
+			if (blockCompiles(in) || (userBlockCompiles(in) && modeBank(c->block->mode) >= 0)) {
 				emitMultiple(c, in);
 			} else {
 				emitInterpret(c, in);

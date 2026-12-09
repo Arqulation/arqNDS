@@ -266,6 +266,39 @@ static inline bool returnCompiles(const struct Inst* in) {
 	return in->op == ALU_MOV && !op->isImm && !op->byReg && op->type == SHIFT_LSL && !op->amount && op->rm != 15;
 }
 
+// LDM^ without r15, and STM^: the user bank's registers. In the mode the block was compiled in, the
+// code swaps r13 and r14 with the user bank's through the banks' slots (the current mode's slots are
+// free while it runs); in another mode it hands them to the interpreter. The base is below r13 and
+// isn't written back.
+static inline bool userBlockCompiles(const struct Inst* in) {
+	return in->kind == I_BLOCK && in->userBank && in->list && !(in->load && (in->list & 0x8000)) && in->rn < 13 && !in->writeback;
+}
+
+// The register bank of a mode, as ARM(selectBank) has it (0 for User and System), or -1 for FIQ (whose
+// r8-r12 are banked too) and for modes that don't exist.
+static inline int modeBank(unsigned mode) {
+	switch (mode) {
+	case 0x10:
+	case 0x1F:
+		return 0;
+	case 0x12:
+		return 2;
+	case 0x13:
+		return 3;
+	case 0x17:
+		return 4;
+	case 0x1B:
+		return 5;
+	default:
+		return -1;
+	}
+}
+
+// The slot of r13 (k 0) or r14 (k 1) in a bank, in struct NDS.
+static inline uint32_t bankSlot(int core, int bank, int k) {
+	return (uint32_t) (jitCpuOffset(core) + offsetof(struct ArmCpu, bank) + 4 * (size_t) (7 * bank + k));
+}
+
 // The carry a shifter leaves, where an instruction's flags take it from the shifter.
 static inline int shifterCarry(const struct Inst* in) {
 	const struct Operand* op = &in->op2;

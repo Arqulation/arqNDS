@@ -577,6 +577,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	b->guard = NULL;
 	b->leave = NULL;
 	b->isIdle = readingLoop(&c->pool[first], count, address, &b->idle.written);
+	b->mode = (uint8_t) c->ops.cpu(nds)->mode;
 	b->idle.valid = false;
 	if (j->compiles) {
 		struct JitLink links[MAX_LINKS];

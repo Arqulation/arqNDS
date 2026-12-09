@@ -871,11 +871,44 @@ static void emitTransferWords(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
+// LDM^ and STM^ (userBlockCompiles): before the transfer, the current mode's r13 and r14 in the list
+// go to its bank's slots and, for a store, the user bank's come in; after it, a load's go to the user
+// bank, and the current mode's come back.
+static void userSwap(struct Compiler* c, const struct Inst* in, int bank, bool before) {
+	struct Emitter* e = &c->e;
+	for (int r = 13; r <= 14 && bank > 0; ++r) {
+		if (!(in->list & (1u << r))) {
+			continue;
+		}
+		uint32_t const mine = bankSlot(c->core, bank, r - 13), user = bankSlot(c->core, 0, r - 13);
+		if (before) {
+			aStr(e, hostReg[r], NDS_REG, mine);
+			if (!in->load) {
+				aLdr(e, hostReg[r], NDS_REG, user);
+			}
+		} else {
+			if (in->load) {
+				aStr(e, hostReg[r], NDS_REG, user);
+			}
+			aLdr(e, hostReg[r], NDS_REG, mine);
+		}
+	}
+}
+
 static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint32_t const pc = pcRead(in);
 	flush(c);
 	uint8_t* skip = condSkip(c, in->cond);
+	uint8_t* other = NULL;
+	int const bank = in->userBank ? modeBank(c->block->mode) : 0;
+	if (in->userBank) {
+		aLdr(e, 0, NDS_REG, cpsrOffset(c->core));
+		aLogicImm(e, A_AND_IMM, 0, 0, 0x1F);
+		aDpImm(e, A_SUBS_IMM, ZR, 0, c->block->mode);
+		other = aBcond(e, C_NE, NULL);
+		userSwap(c, in, bank, true);
+	}
 	int const n = hostReg[in->rn];
 	aAddImm(e, 3, n, transferEnd(in), 16);
 	aAddImm(e, 2, n, transferStart(in), 16);
@@ -931,12 +964,23 @@ static void emitMultiple(struct Compiler* c, const struct Inst* in) {
 	if (in->writeback) {
 		storeGuest(c, in->rn, 3);
 	}
+	if (in->userBank) {
+		userSwap(c, in, bank, false);
+	}
 	if (!in->load) {
 		storeExit(c, pc);
 	}
 	if (in->load && (in->list & 0x8000)) {
 		aLdr(e, 0, NDS_REG, regOffset(c->core, 15));
 		loadedPcW0(c);
+	}
+	if (other) {
+		uint8_t* over = aB(e, NULL);
+		patchHere(e, other);
+		aMovImm(e, 16, pc);
+		aStr(e, 16, NDS_REG, regOffset(c->core, 15));
+		interpretCall(c, in, pc);
+		patchHere(e, over);
 	}
 	if (skip) {
 		patchHere(e, skip);
@@ -1489,7 +1533,7 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 			ended = true;
 			break;
 		case I_BLOCK:
-			if (blockCompiles(in)) {
+			if (blockCompiles(in) || (userBlockCompiles(in) && modeBank(c->block->mode) >= 0)) {
 				emitMultiple(c, in);
 			} else {
 				emitInterpret(c, in);
