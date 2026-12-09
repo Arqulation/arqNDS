@@ -1559,6 +1559,68 @@ static bool issueWatches(const struct Gpu3D* g, uint8_t cmd) {
 	return (cmd >= 0x10 && cmd <= 0x14) || cmd == 0x50 || cmd == 0x70 || (g->cpuMatrices && matrixCommandOrTest(cmd));
 }
 
+// For gpu3dFifoDma, with no command's parameters being collected: a packed word at offset at of main
+// RAM (size bytes, of which left words are the DMA's) and its commands' parameters after it, straight
+// into the geometry thread's ring, as the word-by-word way puts them there. Returns the words taken,
+// or 0 where they aren't all in the DMA (or run past the end of RAM) or a command is one the CPU's
+// side watches (issueWatches), which go word by word. The last command with parameters goes in
+// lastCmd; the packed word's commands in g->packed.
+static uint32_t fifoPacked(struct Gpu3D* g, struct GeometryThread* t, const uint8_t* main, uint32_t at, uint32_t size, uint32_t left, uint8_t* lastCmd) {
+	uint32_t header;
+	memcpy(&header, main + at, 4);
+	uint8_t cmds[4];
+	for (int b = 0; b < 4; ++b) {
+		cmds[b] = (uint8_t) (header >> (8 * b));
+	}
+	int count = 4;
+	while (count > 1 && cmds[count - 1] == 0) {
+		count--;
+	}
+	uint32_t params = 0;
+	for (int k = 0; k < count; ++k) {
+		if (issueWatches(g, cmds[k])) {
+			return 0;
+		}
+		params += (uint32_t) paramCount(cmds[k]);
+	}
+	if (1 + params > left || at + 4 * (1 + params) > size) {
+		return 0;
+	}
+	unsigned put = t->put;
+	unsigned const words = (unsigned) count + params;
+	if (put + words - t->room > GEO_RING) {
+		geoPublish(t);
+		while (put + words - (t->room = atomic_load_explicit(&t->consumed, memory_order_acquire)) > GEO_RING) {
+			geoRelax();
+		}
+	}
+	const uint8_t* from = main + at + 4;
+	for (int k = 0; k < count; ++k) {
+		uint8_t const cmd = cmds[k];
+		int const n = paramCount(cmd);
+		if (!n) {
+			if (!validCommand(cmd)) {
+				continue;
+			}
+		} else {
+			*lastCmd = cmd;
+		}
+		t->ring[put % GEO_RING] = cmd | (uint32_t) n << 8;
+		t->vertices += (uint8_t) (cmd - 0x23) < 6;
+		for (int i = 0; i < n; ++i) {
+			memcpy(&t->ring[(put + 1 + (unsigned) i) % GEO_RING], from + 4 * i, 4);
+		}
+		put += 1 + (unsigned) n;
+		from += 4 * n;
+	}
+	t->put = put;
+	memcpy(g->packed, cmds, sizeof(cmds));
+	if (put - atomic_load_explicit(&t->produced, memory_order_relaxed) >= GEO_BATCH) {
+		geoPublish(t);
+	}
+	return 1 + params;
+}
+
 // What gpu3dWrite does with each word written to GXFIFO, for a DMA's words from main RAM. While the
 // FIFO is empty, nothing waits behind a SWAP_BUFFERS and commands go to the geometry thread,
 // fifoWrite, push and issue come down to collecting each command's parameters and putting it in the
@@ -1592,6 +1654,15 @@ void gpu3dFifoDma(struct NDS* nds, uint32_t source, int32_t step, uint32_t count
 		uint8_t next = paramsLeft > 0 ? g->packed[packedIndex] : 0;
 		int need = paramCount(next);
 		while (i < count && !g->swapPending) {
+			if (paramsLeft <= 0 && collected == 0 && step == 4) {
+				uint32_t const took = fifoPacked(g, t, main, source & mask, mask + 4, count - i, &cmd);
+				if (took) {
+					packedCount = packedIndex = g->packed[3] ? 4 : g->packed[2] ? 3 : g->packed[1] ? 2 : 1;
+					i += took;
+					source += 4 * took;
+					continue;
+				}
+			}
 			const uint8_t* p = &main[source & mask];
 			uint32_t const value = p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
 			++i;
