@@ -522,7 +522,7 @@ static void describeInput(void) {
 	static const struct retro_input_descriptor pads[] = {
 		D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
 		D(L, "L"), D(R, "R"), D(START, "Start"), D(SELECT, "Select"), D(L2, "Swap Screens"), D(R2, "Touch at the Cursor"),
-		D(R3, "Touch at the Cursor"),
+		D(R3, "Touch at the Cursor"), D(L3, "Blow into the Microphone"),
 		{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
 		{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
 		{ 0, 0, 0, 0, NULL },
