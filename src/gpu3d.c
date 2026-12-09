@@ -8,6 +8,9 @@
 
 #include "nds.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdalign.h>
@@ -2182,6 +2185,30 @@ static inline f64x2 pick2(i64x2 mask, f64x2 a, f64x2 b) {
 	return (f64x2) (((i64x2) a & mask) | ((i64x2) b & ~mask));
 }
 
+// Quotients a/b by a b shared with others: recip2(b), then quotient2(a, b, that) for each a. On ARM64
+// it is Markstein's correction, exactly the rounded quotient without dividing: y = 1/b rounded and
+// q0 = a*y within an ulp of a/b make r = a - b*q0 exact when fused, and q0 + r*y rounds to a/b.
+// Elsewhere (no fused multiply-add in SSE2) the plain division.
+static inline f64x2 recip2(f64x2 b) {
+#if defined(__aarch64__)
+	f64x2 const one = { 1, 1 };
+	return one / b;
+#else
+	return b;
+#endif
+}
+
+static inline f64x2 quotient2(f64x2 a, f64x2 b, f64x2 y) {
+#if defined(__aarch64__)
+	float64x2_t const q0 = vmulq_f64((float64x2_t) a, (float64x2_t) y);
+	float64x2_t const r = vfmsq_f64((float64x2_t) a, q0, (float64x2_t) b);
+	return (f64x2) vfmaq_f64(q0, r, (float64x2_t) y);
+#else
+	(void) y;
+	return a / b;
+#endif
+}
+
 // A vertex's 1/W, and its color and texture coordinates times it: what the edges interpolate.
 struct EdgeEnd {
 	double iw, r, g, b, s, t;
@@ -2468,16 +2495,17 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				f64x2 const f = { fs[at[k]], fs[at[k + 1]] };
 				f64x2 iw = iwLeft + iwStep * f;
 				iw = pick2(iw == zero, tiny, iw);
+				f64x2 const per = recip2(iw);
 				// Colors are in 0-63.
-				i32x2 const r = toInt2((lr + sr2 * f) / iw);
-				i32x2 const gg = sameG ? r : toInt2((lg + sg2 * f) / iw);
-				i32x2 const bb = sameB ? r : toInt2((lb + sb2 * f) / iw);
+				i32x2 const r = toInt2(quotient2(lr + sr2 * f, iw, per));
+				i32x2 const gg = sameG ? r : toInt2(quotient2(lg + sg2 * f, iw, per));
+				i32x2 const bb = sameB ? r : toInt2(quotient2(lb + sb2 * f, iw, per));
 				memcpy(&vrs[k], &r, sizeof(r));
 				memcpy(&vgs[k], &gg, sizeof(gg));
 				memcpy(&vbs[k], &bb, sizeof(bb));
 				if (textured) {
-					i32x2 const ts = __builtin_convertvector((ls + ss2 * f) / iw, i32x2) >> 4;
-					i32x2 const tt = __builtin_convertvector((lt + st2 * f) / iw, i32x2) >> 4;
+					i32x2 const ts = __builtin_convertvector(quotient2(ls + ss2 * f, iw, per), i32x2) >> 4;
+					i32x2 const tt = __builtin_convertvector(quotient2(lt + st2 * f, iw, per), i32x2) >> 4;
 					memcpy(&tss[k], &ts, sizeof(ts));
 					memcpy(&tts[k], &tt, sizeof(tt));
 				}
