@@ -1713,10 +1713,12 @@ uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 
 void gpu3dVBlank(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
-	gpu3dSync(nds);
+	// A swap gives back the list the frame in flight is drawn from, so it waits for the frame;
+	// without one the frame goes on being drawn (a game at 30 frames a second swaps every other one).
 	if (!g->swapPending) {
 		return;
 	}
+	gpu3dSync(nds);
 	if (g->geo->enabled) {
 		geoPut(nds, GEO_SWAP | g->swapParam << 16, NULL, 0);
 	} else {
@@ -2960,7 +2962,6 @@ static void chooseBands(struct RenderThread* t, int64_t frameTime) {
 
 void gpu3dRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
-	gpu3dSync(nds);
 	struct RenderThread* t = g->thread;
 	int64_t const busy = ndsBusyNanos();
 	int64_t const frameTime = busy - t->lastBusy;
@@ -2972,6 +2973,7 @@ void gpu3dRender(struct NDS* nds) {
 	g->cpuMatricesRead = false;
 	readDebug3d();
 	if (!(nds->powcnt1 & 4)) {
+		gpu3dSync(nds);
 		video2dSync(nds);
 		memset(g->target ? g->frame2 : g->frame, 0, sizeof(g->frame));
 		g->lastValid = false;
@@ -2979,24 +2981,29 @@ void gpu3dRender(struct NDS* nds) {
 		return;
 	}
 	chooseBands(t, frameTime);
-	memset(&g->r, 0, sizeof(g->r));
-	memcpy(g->r.edgeColor, g->edgeColor, sizeof(g->r.edgeColor));
-	g->r.alphaRef = g->alphaRef;
-	g->r.clearColor = g->clearColor;
-	g->r.clearDepth = g->clearDepth;
-	g->r.clearOffset = g->clearOffset;
-	g->r.fogColor = g->fogColor;
-	g->r.fogOffset = g->fogOffset;
-	memcpy(g->r.fogTable, g->fogTable, sizeof(g->r.fogTable));
-	memcpy(g->r.toonTable, g->toonTable, sizeof(g->r.toonTable));
-	g->r.disp3dcnt = nds->disp3dcnt;
-	memcpy(g->r.texture, nds->vramPageTexture, sizeof(g->r.texture));
-	memcpy(g->r.texPalette, nds->vramPageTexPalette, sizeof(g->r.texPalette));
+	// The registers go to the frame being drawn only once it's done: a frame like the last one
+	// leaves it drawing on.
+	struct RenderRegs r;
+	memset(&r, 0, sizeof(r));
+	memcpy(r.edgeColor, g->edgeColor, sizeof(r.edgeColor));
+	r.alphaRef = g->alphaRef;
+	r.clearColor = g->clearColor;
+	r.clearDepth = g->clearDepth;
+	r.clearOffset = g->clearOffset;
+	r.fogColor = g->fogColor;
+	r.fogOffset = g->fogOffset;
+	memcpy(r.fogTable, g->fogTable, sizeof(r.fogTable));
+	memcpy(r.toonTable, g->toonTable, sizeof(r.toonTable));
+	r.disp3dcnt = nds->disp3dcnt;
+	memcpy(r.texture, nds->vramPageTexture, sizeof(r.texture));
+	memcpy(r.texPalette, nds->vramPageTexPalette, sizeof(r.texPalette));
 	int const buffer = g->geometry ^ 1;
 	int const count = g->polyCount[buffer];
-	if (g->lastValid && !debug3d.dump && count == g->lastCount && g->manualSort[buffer] == g->lastSort && nds->vramMaps == g->lastMaps && !memcmp(&g->r, &g->lastR, sizeof(g->r)) && !memcmp(g->polys[buffer], g->lastPolys, (size_t) count * sizeof(struct Polygon))) {
+	if (g->lastValid && !debug3d.dump && count == g->lastCount && g->manualSort[buffer] == g->lastSort && nds->vramMaps == g->lastMaps && !memcmp(&r, &g->lastR, sizeof(r)) && !memcmp(g->polys[buffer], g->lastPolys, (size_t) count * sizeof(struct Polygon))) {
 		return;
 	}
+	gpu3dSync(nds);
+	g->r = r;
 	g->lastR = g->r;
 	g->lastCount = count;
 	g->lastSort = g->manualSort[buffer];
