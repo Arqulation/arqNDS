@@ -288,7 +288,8 @@ struct Gpu3D {
 	// (NULL where texel() is called for each pixel instead).
 	struct TexCache* texCache;
 	const uint32_t* polyTex[MAX_POLYGONS];
-	// What the last frame was drawn from: when a frame has the same, it comes out the same.
+	// What the last frame was drawn from: when a frame has the same, it comes out the same. The frame
+	// is drawn from this copy of its polygons, so the lists can swap while it's drawn.
 	struct RenderRegs lastR;
 	struct Polygon* lastPolys;
 	int lastCount;
@@ -1713,12 +1714,10 @@ uint32_t gpu3dRead(struct NDS* nds, uint32_t address, int size) {
 
 void gpu3dVBlank(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
-	// A swap gives back the list the frame in flight is drawn from, so it waits for the frame;
-	// without one the frame goes on being drawn (a game at 30 frames a second swaps every other one).
+	// The frame in flight is drawn from its own copy of the polygons, so it goes on being drawn.
 	if (!g->swapPending) {
 		return;
 	}
-	gpu3dSync(nds);
 	if (g->geo->enabled) {
 		geoPut(nds, GEO_SWAP | g->swapParam << 16, NULL, 0);
 	} else {
@@ -2122,7 +2121,7 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 	int const id = (int) ((attr >> 24) & 0x3F);
 	bool const wire = polyAlpha == 0;
 	bool const textured = (d3 & 1) && ((p->texParam >> 26) & 7) != 0;
-	const uint32_t* const decoded = textured ? g->polyTex[p - g->polys[g->r.buffer]] : NULL;
+	const uint32_t* const decoded = textured ? g->polyTex[p - g->lastPolys] : NULL;
 	int const texShift = 3 + (int) ((p->texParam >> 20) & 7);
 	bool const depthEqual = attr & (1u << 14);
 	bool const updateDepth = attr & (1u << 11);
@@ -2530,7 +2529,7 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 		for (int i = 0; i < g->orderCount; ++i) {
 			const struct Polygon* poly = g->order[i];
 			if (poly->maxY >= top && poly->minY <= bottom) {
-				debugPolygon = (int) (poly - g->polys[g->r.buffer]);
+				debugPolygon = (int) (poly - g->lastPolys);
 				renderPolygon(nds, poly, top, bottom);
 			}
 		}
@@ -2810,10 +2809,9 @@ static void fogTableFor(struct Gpu3D* g, uint16_t d3) {
 
 static void renderFrame(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
-	int const buf = g->r.buffer;
 	uint16_t const d3 = g->r.disp3dcnt;
-	int const count = g->polyCount[buf];
-	struct Polygon* polys = g->polys[buf];
+	int const count = g->lastCount;
+	struct Polygon* polys = g->lastPolys;
 	if (debug3d.dump && debug3d.dumpFrame == g->r.frame) {
 		for (int i = 0; i < count; ++i) {
 			const struct Polygon* pp = &polys[i];
@@ -2859,7 +2857,7 @@ static void renderFrame(struct NDS* nds) {
 			g->order[g->orderCount++] = &polys[i];
 		}
 	}
-	if (!g->manualSort[buf]) {
+	if (!g->lastSort) {
 		qsort(translucent, (size_t) nt, sizeof(translucent[0]), compareTranslucent);
 	}
 	for (int i = 0; i < nt; ++i) {
