@@ -597,13 +597,48 @@ static void vertex(struct NDS* nds, int32_t x, int32_t y, int32_t z) {
 	}
 }
 
+// n / d and n / 31, truncated as C's integer division. A 32-bit host has no 64-bit divide and calls
+// a slow one, so there the quotient comes another way where that gives the same integer: by 31 in 32
+// bits when n fits, and otherwise from doubles while |n| < 2^53, where the double quotient's rounding
+// error (under |n/d| / 2^53) is below 1/|d|, the least gap between n/d and an integer it isn't.
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+static inline double exactDouble(int64_t v) {
+	return (double) (int32_t) (v >> 32) * 4294967296.0 + (double) (uint32_t) v;
+}
+
+static inline bool under53(int64_t v) {
+	return v > -(INT64_C(1) << 53) && v < (INT64_C(1) << 53);
+}
+#endif
+
+static inline int64_t quotient64(int64_t n, int64_t d) {
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+	if (under53(n) && under53(d)) {
+		double const q = exactDouble(n) / exactDouble(d);
+		if (q > -2147483648.0 && q < 2147483648.0) {
+			return (int32_t) q;
+		}
+	}
+#endif
+	return n / d;
+}
+
+static inline int64_t by31(int64_t n) {
+#if UINTPTR_MAX <= 0xFFFFFFFFu
+	if (n == (int32_t) n) {
+		return (int32_t) n / 31;
+	}
+#endif
+	return n / 31;
+}
+
 static int32_t component(const struct Vertex* v, int c) {
 	return c == 0 ? v->x : c == 1 ? v->y : v->z;
 }
 
 static struct Vertex lerpVertex(const struct Vertex* a, const struct Vertex* b, int64_t num, int64_t den) {
 	struct Vertex o;
-#define L(f) o.f = (int32_t) (a->f + (den ? (((int64_t) b->f - a->f) * num) / den : 0))
+#define L(f) o.f = (int32_t) (a->f + (den ? quotient64(((int64_t) b->f - a->f) * num, den) : 0))
 	L(x);
 	L(y);
 	L(z);
@@ -761,14 +796,14 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	for (int i = 0; i < n; ++i) {
 		struct Vertex* v = &a[i];
 		int64_t w = v->w ? v->w : 1;
-		v->sx = (int32_t) (((int64_t) (v->x + w) * width) / (2 * w) + x1);
-		v->sy = 191 - (int32_t) (((int64_t) (v->y + w) * height) / (2 * w) + y1);
+		v->sx = (int32_t) (quotient64((int64_t) (v->x + w) * width, 2 * w) + x1);
+		v->sy = 191 - (int32_t) (quotient64((int64_t) (v->y + w) * height, 2 * w) + y1);
 		int64_t depth;
 		if (p->wBuffer) {
 			depth = w;
 		} else {
 			// z/w from -1..1 to 0..FFFFFFh, the range CLEAR_DEPTH expands to.
-			depth = (((int64_t) v->z << 14) / w + 0x3FFF) << 9;
+			depth = (quotient64((int64_t) v->z << 14, w) + 0x3FFF) << 9;
 		}
 		v->depth = (uint32_t) (depth < 0 ? 0 : depth > 0xFFFFFF ? 0xFFFFFF : depth);
 		if (v->sy < p->minY) {
@@ -810,9 +845,9 @@ static void lighting(struct Gpu3D* g) {
 			shine = (int64_t) g->shininess[(shine >> 5) > 127 ? 127 : (shine >> 5)] << 4;
 		}
 		for (int c = 0; c < 3; ++c) {
-			out[c] += (spe[c] * lc[c] * shine) / 31;
-			out[c] += (dif[c] * lc[c] * diffuse) / 31;
-			out[c] += ((int64_t) amb[c] * lc[c] << 12) / 31;
+			out[c] += by31(spe[c] * lc[c] * shine);
+			out[c] += by31(dif[c] * lc[c] * diffuse);
+			out[c] += by31((int64_t) amb[c] * lc[c] << 12);
 		}
 	}
 	int32_t* dst[3] = { &g->colorR, &g->colorG, &g->colorB };
