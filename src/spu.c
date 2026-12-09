@@ -150,6 +150,23 @@ static uint32_t sampleData(struct NDS* nds, uint32_t address, int size) {
 	return ndsRead7(nds, address, size);
 }
 
+// One ADPCM nibble: the value and index on, and the value as the sample. Without branches on the
+// bits, which no predictor guesses: the table's steps are positive, so the divisions are shifts,
+// and only the side the value moves towards is clamped.
+static inline void adpcmStep(struct Channel* c, int data) {
+	int32_t const t = adpcmTable[c->adpcmIndex];
+	int32_t const diff = (t >> 3) + ((t >> 2) & -(data & 1)) + ((t >> 1) & -((data >> 1) & 1)) + (t & -((data >> 2) & 1));
+	bool const down = data & 8;
+	int32_t const low = down ? -0x7FFF : INT32_MIN, high = down ? INT32_MAX : 0x7FFF;
+	int32_t const v = c->adpcmValue + (down ? -diff : diff);
+	c->adpcmValue = v < low ? low : v > high ? high : v;
+	c->adpcmIndex += indexTable[data & 7];
+	c->adpcmIndex = c->adpcmIndex < 0 ? 0 : c->adpcmIndex > 88 ? 88 : c->adpcmIndex;
+	c->sample = c->adpcmValue;
+}
+
+static void runChannel(struct NDS* nds, int i, uint32_t ticks);
+
 static void nextSample(struct NDS* nds, int i) {
 	struct Spu* s = nds->spu;
 	struct Channel* c = &s->ch[i];
@@ -222,21 +239,61 @@ static void nextSample(struct NDS* nds, int i) {
 			c->loopSaved = true;
 		}
 		uint8_t byte = (uint8_t) sampleData(nds, c->source + 4 + (uint32_t) c->position / 2, 1);
-		int const data = (byte >> ((c->position & 1) * 4)) & 0xF;
-		// Without branches on the bits, which no predictor guesses: the table's steps are positive,
-		// so the divisions are shifts, and only the side the value moves towards is clamped.
-		int32_t const t = adpcmTable[c->adpcmIndex];
-		int32_t const diff = (t >> 3) + ((t >> 2) & -(data & 1)) + ((t >> 1) & -((data >> 1) & 1)) + (t & -((data >> 2) & 1));
-		bool const down = data & 8;
-		int32_t const low = down ? -0x7FFF : INT32_MIN, high = down ? INT32_MAX : 0x7FFF;
-		int32_t const v = c->adpcmValue + (down ? -diff : diff);
-		c->adpcmValue = v < low ? low : v > high ? high : v;
-		c->adpcmIndex += indexTable[data & 7];
-		c->adpcmIndex = c->adpcmIndex < 0 ? 0 : c->adpcmIndex > 88 ? 88 : c->adpcmIndex;
-		c->sample = c->adpcmValue;
+		adpcmStep(c, (byte >> ((c->position & 1) * 4)) & 0xF);
 		break;
 	}
 	}
+}
+
+// A channel's next `count` samples, each after 512 more timer ticks, into out: runChannel's and
+// nextSample's work with what stays the same through the batch worked out once. PCM and ADPCM
+// samples read from main RAM, away from the delayed start, the end and ADPCM's loop point, are made
+// here; the rest go through nextSample.
+static void channelBatch(struct NDS* nds, int i, int count, int32_t* out) {
+	struct Channel* c = &nds->spu->ch[i];
+	int const fmt = format(c);
+	if (fmt == 3 || c->timer == 0) {
+		for (int n = 0; n < count; ++n) {
+			if (c->active) {
+				runChannel(nds, i, 512);
+			}
+			out[n] = c->sample;
+		}
+		return;
+	}
+	int32_t const total = totalSamples(c);
+	int const repeat = (int) ((c->control >> 27) & 3);
+	int32_t loopAt = fmt == 2 && repeat == 1 && !c->loopSaved ? loopSamples(c) : -1;
+	uint32_t const timer = c->timer, source = c->source, mask = nds->mainMask;
+	const uint8_t* const main = nds->main;
+	uint32_t counter = c->counter;
+	for (int n = 0; n < count; ++n) {
+		if (c->active) {
+			counter += 512;
+			while (counter >= 0x10000 && c->active) {
+				counter = counter - 0x10000 + timer;
+				int32_t const p = c->position + 1;
+				uint32_t const address = fmt == 0 ? source + (uint32_t) p : fmt == 1 ? source + (uint32_t) p * 2 : source + 4 + (uint32_t) p / 2;
+				if (p <= 0 || p >= total || p == loopAt || (address >> 24) != 0x02) {
+					nextSample(nds, i);
+					loopAt = fmt == 2 && repeat == 1 && !c->loopSaved ? loopSamples(c) : -1;
+					continue;
+				}
+				c->position = p;
+				if (fmt == 0) {
+					c->sample = (int8_t) main[address & mask] << 8;
+				} else if (fmt == 1) {
+					const uint8_t* const q = &main[address & mask & ~1u];
+					c->sample = (int16_t) (q[0] | q[1] << 8);
+				} else {
+					adpcmStep(c, (main[address & mask] >> ((p & 1) * 4)) & 0xF);
+				}
+			}
+			counter &= 0xFFFF;
+		}
+		out[n] = c->sample;
+	}
+	c->counter = counter;
 }
 
 // Runs a channel's timer for `ticks` half-bus-clock ticks.
@@ -423,13 +480,11 @@ static void mixBatch(struct NDS* nds) {
 		int64_t const volume = factor7(c->control);
 		int32_t const pan = factor7(c->control >> 16);
 		bool const mixed = !(i == 1 && (s->soundcnt & 0x1000)) && !(i == 3 && (s->soundcnt & 0x2000));
+		// A channel that stops without Hold has made 0 since.
+		int32_t samples[FAST_SAMPLES];
+		channelBatch(nds, i, FAST_SAMPLES, samples);
 		for (int n = 0; n < FAST_SAMPLES; ++n) {
-			if (c->active) {
-				runChannel(nds, i, 512);
-			} else if (!(c->control & 0x8000)) {
-				break;
-			}
-			int64_t const v = (((int64_t) c->sample << 4) >> shift) * volume;
+			int64_t const v = (((int64_t) samples[n] << 4) >> shift) * volume;
 			int64_t const l = (v * (128 - pan)) >> 10, r = (v * pan) >> 10;
 			if (mixed) {
 				mixL[n] += l;
