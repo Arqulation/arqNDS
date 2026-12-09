@@ -153,15 +153,19 @@ static uint32_t sampleData(struct NDS* nds, uint32_t address, int size) {
 // One ADPCM nibble: the value and index on, and the value as the sample. Without branches on the
 // bits, which no predictor guesses: the table's steps are positive, so the divisions are shifts,
 // and only the side the value moves towards is clamped.
-static inline void adpcmStep(struct Channel* c, int data) {
-	int32_t const t = adpcmTable[c->adpcmIndex];
+static inline void adpcmNibble(int32_t* value, int32_t* index, int data) {
+	int32_t const t = adpcmTable[*index];
 	int32_t const diff = (t >> 3) + ((t >> 2) & -(data & 1)) + ((t >> 1) & -((data >> 1) & 1)) + (t & -((data >> 2) & 1));
 	bool const down = data & 8;
 	int32_t const low = down ? -0x7FFF : INT32_MIN, high = down ? INT32_MAX : 0x7FFF;
-	int32_t const v = c->adpcmValue + (down ? -diff : diff);
-	c->adpcmValue = v < low ? low : v > high ? high : v;
-	c->adpcmIndex += indexTable[data & 7];
-	c->adpcmIndex = c->adpcmIndex < 0 ? 0 : c->adpcmIndex > 88 ? 88 : c->adpcmIndex;
+	int32_t const v = *value + (down ? -diff : diff);
+	*value = v < low ? low : v > high ? high : v;
+	int32_t const next = *index + indexTable[data & 7];
+	*index = next < 0 ? 0 : next > 88 ? 88 : next;
+}
+
+static inline void adpcmStep(struct Channel* c, int data) {
+	adpcmNibble(&c->adpcmValue, &c->adpcmIndex, data);
 	c->sample = c->adpcmValue;
 }
 
@@ -286,6 +290,63 @@ static void psgBatch(struct Channel* c, int i, int count, int32_t* out) {
 	c->noise = noise;
 }
 
+// channelBatch for PCM and ADPCM (format fmt, a constant in each copy), with the channel's state in
+// locals between the samples nextSample makes.
+static inline __attribute__((always_inline)) void pcmBatch(struct NDS* nds, struct Channel* c, int i, int fmt, int count, int32_t* out) {
+	int32_t const total = totalSamples(c);
+	int const repeat = (int) ((c->control >> 27) & 3);
+	int32_t loopAt = fmt == 2 && repeat == 1 && !c->loopSaved ? loopSamples(c) : -1;
+	uint32_t const timer = c->timer, source = c->source, mask = nds->mainMask;
+	const uint8_t* const main = nds->main;
+	uint32_t counter = c->counter;
+	int32_t position = c->position, sample = c->sample, value = c->adpcmValue, index = c->adpcmIndex;
+	bool active = c->active;
+	for (int n = 0; n < count; ++n) {
+		if (active) {
+			counter += 512;
+			while (counter >= 0x10000) {
+				counter = counter - 0x10000 + timer;
+				int32_t const p = position + 1;
+				uint32_t const address = fmt == 0 ? source + (uint32_t) p : fmt == 1 ? source + (uint32_t) p * 2 : source + 4 + (uint32_t) p / 2;
+				if (p <= 0 || p >= total || p == loopAt || (address >> 24) != 0x02) {
+					c->position = position;
+					c->sample = sample;
+					c->adpcmValue = value;
+					c->adpcmIndex = index;
+					nextSample(nds, i);
+					position = c->position;
+					sample = c->sample;
+					value = c->adpcmValue;
+					index = c->adpcmIndex;
+					active = c->active;
+					loopAt = fmt == 2 && repeat == 1 && !c->loopSaved ? loopSamples(c) : -1;
+					if (!active) {
+						break;
+					}
+					continue;
+				}
+				position = p;
+				if (fmt == 0) {
+					sample = (int8_t) main[address & mask] << 8;
+				} else if (fmt == 1) {
+					const uint8_t* const q = &main[address & mask & ~1u];
+					sample = (int16_t) (q[0] | q[1] << 8);
+				} else {
+					adpcmNibble(&value, &index, (main[address & mask] >> ((p & 1) * 4)) & 0xF);
+					sample = value;
+				}
+			}
+			counter &= 0xFFFF;
+		}
+		out[n] = sample;
+	}
+	c->counter = counter;
+	c->position = position;
+	c->sample = sample;
+	c->adpcmValue = value;
+	c->adpcmIndex = index;
+}
+
 // A channel's next `count` samples, each after 512 more timer ticks, into out: runChannel's and
 // nextSample's work with what stays the same through the batch worked out once. PCM and ADPCM
 // samples read from main RAM, away from the delayed start, the end and ADPCM's loop point, are made
@@ -303,39 +364,13 @@ static void channelBatch(struct NDS* nds, int i, int count, int32_t* out) {
 		psgBatch(c, i, count, out);
 		return;
 	}
-	int32_t const total = totalSamples(c);
-	int const repeat = (int) ((c->control >> 27) & 3);
-	int32_t loopAt = fmt == 2 && repeat == 1 && !c->loopSaved ? loopSamples(c) : -1;
-	uint32_t const timer = c->timer, source = c->source, mask = nds->mainMask;
-	const uint8_t* const main = nds->main;
-	uint32_t counter = c->counter;
-	for (int n = 0; n < count; ++n) {
-		if (c->active) {
-			counter += 512;
-			while (counter >= 0x10000 && c->active) {
-				counter = counter - 0x10000 + timer;
-				int32_t const p = c->position + 1;
-				uint32_t const address = fmt == 0 ? source + (uint32_t) p : fmt == 1 ? source + (uint32_t) p * 2 : source + 4 + (uint32_t) p / 2;
-				if (p <= 0 || p >= total || p == loopAt || (address >> 24) != 0x02) {
-					nextSample(nds, i);
-					loopAt = fmt == 2 && repeat == 1 && !c->loopSaved ? loopSamples(c) : -1;
-					continue;
-				}
-				c->position = p;
-				if (fmt == 0) {
-					c->sample = (int8_t) main[address & mask] << 8;
-				} else if (fmt == 1) {
-					const uint8_t* const q = &main[address & mask & ~1u];
-					c->sample = (int16_t) (q[0] | q[1] << 8);
-				} else {
-					adpcmStep(c, (main[address & mask] >> ((p & 1) * 4)) & 0xF);
-				}
-			}
-			counter &= 0xFFFF;
-		}
-		out[n] = c->sample;
+	if (fmt == 0) {
+		pcmBatch(nds, c, i, 0, count, out);
+	} else if (fmt == 1) {
+		pcmBatch(nds, c, i, 1, count, out);
+	} else {
+		pcmBatch(nds, c, i, 2, count, out);
 	}
-	c->counter = counter;
 }
 
 // Runs a channel's timer for `ticks` half-bus-clock ticks.
