@@ -360,52 +360,10 @@ static int32_t factor7(uint32_t v) {
 
 static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* left, const int64_t* right);
 
-// Fast mode makes its samples eight at a time.
-enum { FAST_SAMPLES = 8 };
-
-// One sample: the channels on by 1024 bus cycles, mixed, captured and output. The channels in
-// `batched` were run ahead, their sample here being made[i][n] (0 once stopped without Hold).
-static void mixSampleWith(struct NDS* nds, unsigned batched, int32_t (*made)[FAST_SAMPLES], int n) {
+// The captures' part of a sample: the mixer (clipped to 16.8) or channel 0/2 (left and right hold at
+// least channels 0-3), written on channel 1's or 3's timer.
+static void captureSample(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* left, const int64_t* right) {
 	struct Spu* s = nds->spu;
-	// Half the bus clock over 1024 bus cycles.
-	for (int i = 0; i < 16; ++i) {
-		if (s->ch[i].active && !(batched >> i & 1)) {
-			runChannel(nds, i, 512);
-		}
-	}
-	// Each channel through its volume, divider and panning, to 16.8 bits ("Channel/Mixer
-	// Bit-Widths"); a stopped channel without Hold gives nothing.
-	static const int shifts[4] = { 0, 1, 2, 4 };
-	int64_t left[16] = { 0 }, right[16] = { 0 };
-	unsigned heard = 0;
-	for (int i = 0; i < 16; ++i) {
-		struct Channel* c = &s->ch[i];
-		bool const ahead = batched >> i & 1;
-		if (!ahead && !c->active && !(c->control & 0x8000)) {
-			continue;
-		}
-		heard |= 1u << i;
-		// 16.4 after the divider, 16.11 after the volume, 16.18 after panning, 16.8 kept.
-		int64_t v = ((int64_t) (ahead ? made[i][n] : c->sample) << 4) >> shifts[(c->control >> 8) & 3];
-		v *= factor7(c->control);
-		int32_t const pan = factor7(c->control >> 16);
-		left[i] = (v * (128 - pan)) >> 10;
-		right[i] = (v * pan) >> 10;
-	}
-	// Channels 1 and 3 can be left out of the mixer.
-	if (s->soundcnt & 0x1000) {
-		heard &= ~2u;
-	}
-	if (s->soundcnt & 0x2000) {
-		heard &= ~8u;
-	}
-	int64_t mixL = 0, mixR = 0;
-	for (; heard; heard &= heard - 1) {
-		int const i = __builtin_ctz(heard);
-		mixL += left[i];
-		mixR += right[i];
-	}
-	// Capture: the mixer (clipped to 16.8) or channel 0/2.
 	for (int x = 0; x < 2; ++x) {
 		struct Capture* cp = &s->cap[x];
 		if (!(cp->control & 0x80)) {
@@ -455,6 +413,54 @@ static void mixSampleWith(struct NDS* nds, unsigned batched, int32_t (*made)[FAS
 		}
 		cp->counter = counter & 0xFFFF;
 	}
+}
+
+// Fast mode makes its samples eight at a time.
+enum { FAST_SAMPLES = 8 };
+
+// One sample: the channels on by 1024 bus cycles, mixed, captured and output. The channels in
+// `batched` were run ahead, their sample here being made[i][n] (0 once stopped without Hold).
+static void mixSampleWith(struct NDS* nds, unsigned batched, int32_t (*made)[FAST_SAMPLES], int n) {
+	struct Spu* s = nds->spu;
+	// Half the bus clock over 1024 bus cycles.
+	for (int i = 0; i < 16; ++i) {
+		if (s->ch[i].active && !(batched >> i & 1)) {
+			runChannel(nds, i, 512);
+		}
+	}
+	// Each channel through its volume, divider and panning, to 16.8 bits ("Channel/Mixer
+	// Bit-Widths"); a stopped channel without Hold gives nothing.
+	static const int shifts[4] = { 0, 1, 2, 4 };
+	int64_t left[16] = { 0 }, right[16] = { 0 };
+	unsigned heard = 0;
+	for (int i = 0; i < 16; ++i) {
+		struct Channel* c = &s->ch[i];
+		bool const ahead = batched >> i & 1;
+		if (!ahead && !c->active && !(c->control & 0x8000)) {
+			continue;
+		}
+		heard |= 1u << i;
+		// 16.4 after the divider, 16.11 after the volume, 16.18 after panning, 16.8 kept.
+		int64_t v = ((int64_t) (ahead ? made[i][n] : c->sample) << 4) >> shifts[(c->control >> 8) & 3];
+		v *= factor7(c->control);
+		int32_t const pan = factor7(c->control >> 16);
+		left[i] = (v * (128 - pan)) >> 10;
+		right[i] = (v * pan) >> 10;
+	}
+	// Channels 1 and 3 can be left out of the mixer.
+	if (s->soundcnt & 0x1000) {
+		heard &= ~2u;
+	}
+	if (s->soundcnt & 0x2000) {
+		heard &= ~8u;
+	}
+	int64_t mixL = 0, mixR = 0;
+	for (; heard; heard &= heard - 1) {
+		int const i = __builtin_ctz(heard);
+		mixL += left[i];
+		mixR += right[i];
+	}
+	captureSample(nds, mixL, mixR, left, right);
 	output(nds, mixL, mixR, left, right);
 }
 
@@ -501,8 +507,67 @@ static void mixBatchCapture(struct NDS* nds) {
 			batched |= 1u << i;
 		}
 	}
+	// A capture writing anywhere but main RAM could reach the sound registers between samples.
+	for (int x = 0; x < 2; ++x) {
+		if ((s->cap[x].control & 0x80) && (s->cap[x].dest >> 24) != 0x02) {
+			for (int n = 0; n < FAST_SAMPLES; ++n) {
+				mixSampleWith(nds, batched, made, n);
+			}
+			return;
+		}
+	}
+	// The channels run ahead go through mixSampleWith's arithmetic for all eight samples at once;
+	// the rest join them sample by sample.
+	static const int shifts[4] = { 0, 1, 2, 4 };
+	int64_t mixL[FAST_SAMPLES] = { 0 }, mixR[FAST_SAMPLES] = { 0 };
+	// Channels 0-3, which the captures and the output can take as they are.
+	int64_t left[FAST_SAMPLES][4] = { { 0 } }, right[FAST_SAMPLES][4] = { { 0 } };
+	for (unsigned rest = batched; rest; rest &= rest - 1) {
+		int const i = __builtin_ctz(rest);
+		struct Channel* c = &s->ch[i];
+		int const shift = shifts[(c->control >> 8) & 3];
+		int64_t const volume = factor7(c->control);
+		int32_t const pan = factor7(c->control >> 16);
+		bool const mixed = !(i == 1 && (s->soundcnt & 0x1000)) && !(i == 3 && (s->soundcnt & 0x2000));
+		for (int n = 0; n < FAST_SAMPLES; ++n) {
+			int64_t const v = (((int64_t) made[i][n] << 4) >> shift) * volume;
+			int64_t const l = (v * (128 - pan)) >> 10, r = (v * pan) >> 10;
+			if (mixed) {
+				mixL[n] += l;
+				mixR[n] += r;
+			}
+			if (i < 4) {
+				left[n][i] = l;
+				right[n][i] = r;
+			}
+		}
+	}
 	for (int n = 0; n < FAST_SAMPLES; ++n) {
-		mixSampleWith(nds, batched, made, n);
+		for (int i = 0; i < 16; ++i) {
+			struct Channel* c = &s->ch[i];
+			if (batched >> i & 1) {
+				continue;
+			}
+			if (c->active) {
+				runChannel(nds, i, 512);
+			}
+			if (!c->active && !(c->control & 0x8000)) {
+				continue;
+			}
+			int64_t const v = (((int64_t) c->sample << 4) >> shifts[(c->control >> 8) & 3]) * factor7(c->control);
+			int32_t const pan = factor7(c->control >> 16);
+			int64_t const l = (v * (128 - pan)) >> 10, r = (v * pan) >> 10;
+			if (!(i == 1 && (s->soundcnt & 0x1000)) && !(i == 3 && (s->soundcnt & 0x2000))) {
+				mixL[n] += l;
+				mixR[n] += r;
+			}
+			if (i < 4) {
+				left[n][i] = l;
+				right[n][i] = r;
+			}
+		}
+		captureSample(nds, mixL[n], mixR[n], left[n], right[n]);
+		output(nds, mixL[n], mixR[n], left[n], right[n]);
 	}
 }
 
