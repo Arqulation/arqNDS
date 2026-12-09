@@ -1321,12 +1321,28 @@ static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
-// SWP: the CPU's load and store with the CPU whole; w22 and w23, spilled, keep the address and the
-// loaded value across the calls.
+// SWP: a load and a store through the memory routines, as LDR and STR, with the address in w3 and
+// the loaded value in w4 (which the routines keep); with r15 as the address or the value, the CPU's
+// load and store with the CPU whole, w22 and w23, spilled, keeping the address and the loaded value.
 static void emitSwap(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	flush(c);
 	uint8_t* skip = condSkip(c, in->cond);
+	if (in->rn != 15 && in->rm != 15) {
+		aMov(e, 3, hostReg[in->rn]);
+		aMov(e, 0, 3);
+		aBl(e, c->jc->mem[in->size == 4 ? MEM_LOAD32 : MEM_LOAD8]);
+		aMov(e, 4, 0);
+		aMov(e, 0, 3);
+		aMov(e, 1, hostReg[in->rm]);
+		aBl(e, c->jc->mem[in->size == 4 ? MEM_STORE32 : MEM_STORE8]);
+		storeGuest(c, in->rd, 4);
+		storeExit(c, pcRead(in));
+		if (skip) {
+			patchHere(e, skip);
+		}
+		return;
+	}
 	aBl(e, c->jc->spill);
 	aLdr(e, 22, NDS_REG, regOffset(c->core, in->rn));
 	aMovX(e, 0, NDS_REG);

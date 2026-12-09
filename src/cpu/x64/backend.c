@@ -1370,12 +1370,30 @@ static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
 	}
 }
 
-// SWP: the CPU's load and store with the CPU whole; rbx and r12, spilled, keep the address and the
-// loaded value across the calls.
+// SWP: a load and a store through the memory routines, as LDR and STR, with the address and the
+// loaded value in [rsp] and [rsp + 4]; with r15 as the address or the value, the CPU's load and store
+// with the CPU whole, rbx and r12, spilled, keeping the address and the loaded value.
 static void emitSwap(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	flush(c);
 	uint8_t* skip = condSkip(c, in->cond);
+	if (in->rn != 15 && in->rm != 15) {
+		struct Opnd const slot = M(RSP, 0), loaded = M(RSP, 4);
+		loadGuest(c, RCX, in->rn, in);
+		xStore(e, 4, slot, RCX);
+		xCall(e, c->jc->mem[in->size == 4 ? MEM_LOAD32 : MEM_LOAD8]);
+		xStore(e, 4, loaded, RAX);
+		xLoad(e, 4, RCX, slot);
+		loadGuest(c, RDX, in->rm, in);
+		xCall(e, c->jc->mem[in->size == 4 ? MEM_STORE32 : MEM_STORE8]);
+		xLoad(e, 4, RAX, loaded);
+		storeGuest(c, in->rd, RAX);
+		storeExit(c, pcRead(in));
+		if (skip) {
+			patchHere(e, skip);
+		}
+		return;
+	}
 	xCall(e, c->jc->spill);
 	xLoad(e, 4, RBX, regSlot(c->core, in->rn));
 	xMovRR(e, 8, RDI, NDS_REG);
