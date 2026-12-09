@@ -2183,7 +2183,11 @@ static void readDebug3d(void) {
 	debug3d.noEdge = getenv("NDS_NO_EDGE") != NULL;
 }
 
-static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
+// renderPolygon's body, compiled once for each byW: every vertex with the same W, a power of two.
+// Then 1/W is exact and the same everywhere (its step along each edge and the span is 0), so each
+// quotient by it is exactly the product with W. Two copies, as the multiplying loop beside the
+// dividing one costs the other loops registers.
+static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom, bool byW) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint16_t const d3 = g->r.disp3dcnt;
 	uint32_t const attr = p->attr;
@@ -2383,7 +2387,24 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 			f64x2 const lb = { left.b, left.b }, sb2 = { right.b - left.b, right.b - left.b };
 			f64x2 const ls = { left.s, left.s }, ss2 = { right.s - left.s, right.s - left.s };
 			f64x2 const lt = { left.t, left.t }, st2 = { right.t - left.t, right.t - left.t };
-			for (int k = 0; k < drawn; k += 2) {
+			double const w = (double) (p->v[0].w ? p->v[0].w : 1);
+			f64x2 const wv = { w, w };
+			for (int k = 0; byW && k < drawn; k += 2) {
+				f64x2 const f = { fs[at[k]], fs[at[k + 1]] };
+				i32x2 const r = toInt2((lr + sr2 * f) * wv);
+				i32x2 const gg = sameG ? r : toInt2((lg + sg2 * f) * wv);
+				i32x2 const bb = sameB ? r : toInt2((lb + sb2 * f) * wv);
+				memcpy(&vrs[k], &r, sizeof(r));
+				memcpy(&vgs[k], &gg, sizeof(gg));
+				memcpy(&vbs[k], &bb, sizeof(bb));
+				if (textured) {
+					i32x2 const ts = __builtin_convertvector((ls + ss2 * f) * wv, i32x2) >> 4;
+					i32x2 const tt = __builtin_convertvector((lt + st2 * f) * wv, i32x2) >> 4;
+					memcpy(&tss[k], &ts, sizeof(ts));
+					memcpy(&tts[k], &tt, sizeof(tt));
+				}
+			}
+			for (int k = 0; !byW && k < drawn; k += 2) {
 				f64x2 const f = { fs[at[k]], fs[at[k + 1]] };
 				f64x2 iw = iwLeft + iwStep * f;
 				iw = pick2(iw == zero, tiny, iw);
@@ -2534,6 +2555,29 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 				g->flags[y][x] = (uint8_t) ((fog ? F_FOG : 0) | (edges[k] ? F_EDGE : 0));
 			}
 		}
+	}
+}
+
+static __attribute__((noinline)) void renderPolygonPlain(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
+	drawPolygon(nds, p, bandTop, bandBottom, false);
+}
+
+static __attribute__((noinline)) void renderPolygonByW(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
+	drawPolygon(nds, p, bandTop, bandBottom, true);
+}
+
+// Draws a polygon's lines from bandTop to bandBottom, with the products where every vertex has the
+// same W, a power of two (a 0 counting as 1, as edgeEnd takes it).
+static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
+	bool sameW = true;
+	for (int i = 1; i < p->count; ++i) {
+		sameW &= p->v[i].w == p->v[0].w;
+	}
+	int32_t const w = p->v[0].w ? p->v[0].w : 1;
+	if (sameW && w > 0 && !(w & (w - 1))) {
+		renderPolygonByW(nds, p, bandTop, bandBottom);
+	} else {
+		renderPolygonPlain(nds, p, bandTop, bandBottom);
 	}
 }
 
