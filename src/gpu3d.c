@@ -8,7 +8,7 @@
 
 #include "nds.h"
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_NEON))
 #include <arm_neon.h>
 #endif
 // 32-bit ARM with hardware floating point: the rasterizer also has a copy for VFPv4, with fused
@@ -2179,10 +2179,24 @@ typedef int64_t i64x2 __attribute__((vector_size(16)));
 typedef int32_t i32x2 __attribute__((vector_size(8)));
 typedef int32_t i32x4 __attribute__((vector_size(16)));
 
+// Four lanes from memory and back. On 32-bit ARM through NEON's loads and stores, which take any
+// word alignment, where a copy would go through the stack.
 static inline i32x4 load4i(const int32_t* p) {
+#if defined(__arm__) && defined(__ARM_NEON)
+	return (i32x4) vld1q_s32(p);
+#else
 	i32x4 v;
 	memcpy(&v, p, sizeof(v));
 	return v;
+#endif
+}
+
+static inline void store4i(int32_t* p, i32x4 v) {
+#if defined(__arm__) && defined(__ARM_NEON)
+	vst1q_s32(p, (int32x4_t) v);
+#else
+	memcpy(p, &v, sizeof(v));
+#endif
 }
 
 // Doubles below 2^31 in size to integers, rounding towards zero: on AArch64 through 64 bits,
@@ -2507,8 +2521,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			for (; x + 3 <= x1; x += 4) {
 				i32x4 const xs = { x, x + 1, x + 2, x + 3 };
 				i32x4 const d = load4i(&depthInts[x]);
-				i32x4 old;
-				memcpy(&old, &g->depthBuf[y][x], sizeof(old));
+				i32x4 const old = load4i((const int32_t*) &g->depthBuf[y][x]);
 				i32x4 const pass = depthEqual ? (i32x4) (d + 0x200 >= old) & (i32x4) (d <= old + 0x200) : (i32x4) (d < old);
 				i32x4 const edge = (i32x4) (xs <= lx) | (i32x4) (xs >= rx2);
 				// Every pixel is written and those that pass are kept, without branches.
@@ -2576,11 +2589,23 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 					tts[k] = (int32_t) ((lt + st * f) * w) >> 4;
 				}
 			}
+			// The next pixel's 1/W (and its reciprocal where fused) starts a pixel ahead, so an
+			// in-order core works on while the division runs.
+			double fNext = 0, iwNext = 1, yNext = 0;
+			if (!byW) {
+				fNext = fs[at[0]];
+				iwNext = iwLeft + iwStep * fNext;
+				iwNext = iwNext == 0 ? 1e-9 : iwNext;
+				yNext = fused ? 1 / iwNext : 0;
+			}
 			for (int k = 0; !byW && k < pairs; ++k) {
-				double const f = fs[at[k]];
-				double iw = iwLeft + iwStep * f;
-				iw = iw == 0 ? 1e-9 : iw;
-				double const y = fused ? 1 / iw : 0;
+				double const f = fNext, iw = iwNext, y = yNext;
+				if (k + 1 < pairs) {
+					fNext = fs[at[k + 1]];
+					iwNext = iwLeft + iwStep * fNext;
+					iwNext = iwNext == 0 ? 1e-9 : iwNext;
+					yNext = fused ? 1 / iwNext : 0;
+				}
 				// Colors are in 0-63.
 				int32_t const r = (int32_t) quotient1(lr + sr * f, iw, y, fused);
 				vrs[k] = r;
@@ -2652,10 +2677,10 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				i32x4 const index = (t4 << texShift) + s4;
 				u32x4 const v = { decoded[index[0]], decoded[index[1]], decoded[index[2]], decoded[index[3]] };
 				i32x4 const tr = (i32x4) (v & 63), tg = (i32x4) ((v >> 6) & 63), tb = (i32x4) ((v >> 12) & 63), ta = (i32x4) (v >> 24);
-				memcpy(&trs[k], &tr, sizeof(tr));
-				memcpy(&tgs[k], &tg, sizeof(tg));
-				memcpy(&tbs[k], &tb, sizeof(tb));
-				memcpy(&tas[k], &ta, sizeof(ta));
+				store4i(&trs[k], tr);
+				store4i(&tgs[k], tg);
+				store4i(&tbs[k], tb);
+				store4i(&tas[k], ta);
 			}
 		} else {
 			for (int k = 0; k < drawn; ++k) {
@@ -2726,10 +2751,10 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				}
 				break;
 			}
-			memcpy(&rs[k], &r, sizeof(r));
-			memcpy(&gs[k], &gr, sizeof(gr));
-			memcpy(&bs4[k], &b, sizeof(b));
-			memcpy(&as[k], &a, sizeof(a));
+			store4i(&rs[k], r);
+			store4i(&gs[k], gr);
+			store4i(&bs4[k], b);
+			store4i(&as[k], a);
 		}
 		for (int k = 0; k < drawn; ++k) {
 			int const x = at[k];
