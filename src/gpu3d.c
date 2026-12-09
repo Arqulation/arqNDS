@@ -637,6 +637,66 @@ static int clipPlane(const struct Vertex* in, int n, struct Vertex* out, int c, 
 
 static unsigned debugCommands, debugVertices, debugCulled, debugFar, debugClipped, debugSwaps;
 
+// Signed 128-bit sums and products for the facing test: __int128 where the compiler has it, else two
+// 64-bit halves (32-bit hosts), which give the same low 128 bits.
+#if defined(__SIZEOF_INT128__)
+typedef __int128 Wide;
+
+static inline Wide wideOf(int64_t v) {
+	return v;
+}
+
+static inline Wide wideAdd(Wide a, Wide b) {
+	return a + b;
+}
+
+static inline Wide wideSub(Wide a, Wide b) {
+	return a - b;
+}
+
+static inline Wide wideMul(Wide a, Wide b) {
+	return a * b;
+}
+
+static inline int wideSign(Wide a) {
+	return (a > 0) - (a < 0);
+}
+#else
+typedef struct {
+	uint64_t lo, hi;
+} Wide;
+
+static inline Wide wideOf(int64_t v) {
+	return (Wide) { (uint64_t) v, v < 0 ? ~(uint64_t) 0 : 0 };
+}
+
+static inline Wide wideAdd(Wide a, Wide b) {
+	Wide r = { a.lo + b.lo, a.hi + b.hi };
+	r.hi += r.lo < a.lo;
+	return r;
+}
+
+static inline Wide wideSub(Wide a, Wide b) {
+	Wide r = { a.lo - b.lo, a.hi - b.hi };
+	r.hi -= a.lo < b.lo;
+	return r;
+}
+
+// The low halves' whole product from 32-bit pieces, then the cross terms' low 64 bits on top.
+static inline Wide wideMul(Wide a, Wide b) {
+	uint64_t const a0 = (uint32_t) a.lo, a1 = a.lo >> 32, b0 = (uint32_t) b.lo, b1 = b.lo >> 32;
+	uint64_t const p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+	uint64_t const mid = (p00 >> 32) + (uint32_t) p01 + (uint32_t) p10;
+	Wide r = { mid << 32 | (uint32_t) p00, p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) };
+	r.hi += a.lo * b.hi + a.hi * b.lo;
+	return r;
+}
+
+static inline int wideSign(Wide a) {
+	return (int64_t) a.hi < 0 ? -1 : (a.hi | a.lo) != 0;
+}
+#endif
+
 static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	struct Gpu3D* g = nds->gpu3d;
 	int const buf = g->geometry;
@@ -644,13 +704,13 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	// Facing: anticlockwise on screen (Y up) is the front ("DS 3D Polygon Definitions by
 	// Vertices"). The determinant of the clip coordinates (x, y, w) has the sign of the screen area
 	// for w > 0, without dividing.
-	__int128 ax = (int64_t) in[1].x - in[0].x, ay = (int64_t) in[1].y - in[0].y, aw = (int64_t) in[1].w - in[0].w;
-	__int128 bx = (int64_t) in[2].x - in[0].x, by = (int64_t) in[2].y - in[0].y, bw = (int64_t) in[2].w - in[0].w;
-	__int128 cx = ay * bw - aw * by, cy = aw * bx - ax * bw, cw = ax * by - ay * bx;
-	__int128 dot = cx * in[0].x + cy * in[0].y + cw * in[0].w;
-	bool front = dot > 0;
+	Wide const ax = wideOf((int64_t) in[1].x - in[0].x), ay = wideOf((int64_t) in[1].y - in[0].y), aw = wideOf((int64_t) in[1].w - in[0].w);
+	Wide const bx = wideOf((int64_t) in[2].x - in[0].x), by = wideOf((int64_t) in[2].y - in[0].y), bw = wideOf((int64_t) in[2].w - in[0].w);
+	Wide const cx = wideSub(wideMul(ay, bw), wideMul(aw, by)), cy = wideSub(wideMul(aw, bx), wideMul(ax, bw)), cw = wideSub(wideMul(ax, by), wideMul(ay, bx));
+	int const sign = wideSign(wideAdd(wideAdd(wideMul(cx, wideOf(in[0].x)), wideMul(cy, wideOf(in[0].y))), wideMul(cw, wideOf(in[0].w))));
+	bool front = sign > 0;
 	// Line segments (a vertex twice) have no sides and always render.
-	if (dot != 0 && !(front ? (attr & 0x80) : (attr & 0x40))) {
+	if (sign != 0 && !(front ? (attr & 0x80) : (attr & 0x40))) {
 		debugCulled++;
 		return;
 	}

@@ -13,7 +13,7 @@ plainly.
 | Part | How it is done |
 |---|---|
 | ARM9 (ARM946E-S) and ARM7 (ARM7TDMI) | Arqulators' shared ARM processor (`cpu/arm`), built twice with each one's bus. The ARM9 has its CP15: the protection unit, both TCMs, and the caches' tags for their timing. In DSi mode the ARM9 can run at twice the clock |
-| Fast mode | A recompiler for both processors (`src/cpu/`), with backends for x86-64 and 64-bit ARM, run a few hundred cycles at a time |
+| Fast mode | A recompiler for both processors (`src/cpu/`), with backends for x86-64, 64-bit ARM and 32-bit ARM (ARMv7), run a few hundred cycles at a time |
 | 2D engines | Both engines: text, affine and bitmap backgrounds, OBJs, windows, blending, mosaic, master brightness, VRAM display and display capture. Lines can be drawn on threads of their own |
 | 3D | The geometry engine (matrices, lighting, clipping, the FIFO and its timing) and a rasterizer with textures, toon and highlight shading, fog, edge marking, alpha blending and shadow polygons. A frame can render on a thread of its own |
 | Sound | The 16 channels (PCM8, PCM16, IMA-ADPCM, PSG and noise), the mixer and both capture units, at 32,768 Hz |
@@ -45,12 +45,14 @@ changing.
 | Save states | 22 | A run continued from a state matches the unbroken run picture for picture and sample for sample: 6 DS games, 2 DSi cards and 3 DSiware titles, each in both modes |
 | libretro core | | The same pictures as `ndsrun`; its options pass Arqulators' `optcheck` |
 | 64-bit ARM | 11 games, 3000 frames each, on a handheld with a Snapdragon 865 | Fast mode gives the same pictures as on x86-64, frame for frame |
+| 32-bit ARM | 161 games, 3000 frames each, on a Raspberry Pi 5 running 32-bit code | Fast mode gives the same pictures and sound as the 64-bit ARM build, frame for frame |
 
 Speed on that handheld, in milliseconds a frame (a frame lasts 16.7), over the second half of those
 runs (`ndsrun --time-from 1500`): in Fast mode on the four big cores, 0.5 to 3.2 on average for
 every game; on the four little ones (Cortex-A55 at 1.8 GHz, as in the cheaper handhelds), 1.9 to
 10.5, and no game goes past 16.7 in as many as one frame in twenty. Exact mode on the big cores
-takes 1.7 to 22.6.
+takes 1.7 to 22.6. Built for 32-bit ARM, on another handheld's Cortex-A55 cores (1.8 GHz), five games
+timed take 7.8 to 15.8, 40 to 55% more than the 64-bit build there.
 
 ## Building
 

@@ -19,8 +19,9 @@ enum {
 	MAX_BLOCKS = 1 << 16,
 	MAX_POOL = 1 << 20,
 	// The code memory, the backend's shared routines first and blocks after them. A block takes at
-	// most BLOCK_ROOM; with less left, the code memory is emptied.
-	CODE_SIZE = 64 << 20,
+	// most BLOCK_ROOM; with less left, the code memory is emptied. 32 MiB on a 32-bit host, as far
+	// as a 32-bit ARM branch reaches.
+	CODE_SIZE = (UINTPTR_MAX > 0xFFFFFFFFu ? 64 : 32) << 20,
 	BLOCK_ROOM = 64 << 10,
 	MAX_LINKS = 4,
 };
