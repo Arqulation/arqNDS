@@ -54,6 +54,10 @@ struct Line {
 	bool bgOn[4];
 	// Bit n: an opaque OBJ pixel of priority n was drawn on the line (maybe covered later).
 	uint8_t objPriorities;
+	// The window states of the line being drawn, and (engine A) its 3D buffer: kept here, not in
+	// thread-locals of their own, as a 32-bit ARM host reaches each thread-local through a call.
+	bool winVertical[2];
+	int buffer3d;
 };
 
 // Each drawing thread has its own.
@@ -88,10 +92,6 @@ struct LineKey {
 };
 
 static struct LineKey lineKeys[2][192];
-
-// The window states of the line being drawn, and its 3D buffer.
-static _Thread_local bool drawWinVertical[2][2];
-static _Thread_local int draw3d;
 
 // Lines are drawn on a thread of their own, in the order they were queued.
 enum { QUEUE = 256, SPINS = 4000 };
@@ -505,8 +505,8 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 
 // 3D as engine A's BG0: 256 pixels then 256 transparent, scrolled by BG0HOFS ("DS 3D Final 2D
 // Output").
-static void bg3d(struct NDS* nds, struct Engine2D* e, int line, uint32_t* out) {
-	const uint32_t* src = gpu3dFrameLine(nds, line, draw3d);
+static void bg3d(struct NDS* nds, struct Engine2D* e, int line, uint32_t* out, int buffer) {
+	const uint32_t* src = gpu3dFrameLine(nds, line, buffer);
 	// Unscrolled, as it nearly always is: four pixels at a time.
 	if (!(e->bghofs[0] & 511)) {
 		for (int px = 0; px < 256; px += 4) {
@@ -766,7 +766,7 @@ static void layers(struct NDS* nds, bool b, struct Engine2D* e, int line, struct
 		}
 		uint32_t* buf = l->bg[bg];
 		if (bg == 0 && !b && (dispcnt & 8)) {
-			bg3d(nds, e, line, buf);
+			bg3d(nds, e, line, buf, l->buffer3d);
 			l->bgOn[0] = true;
 			continue;
 		}
@@ -820,7 +820,7 @@ static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, u
 		}
 	}
 	for (int w = 1; w >= 0; --w) {
-		if (!(dispcnt & (0x2000u << w)) || !drawWinVertical[b][w]) {
+		if (!(dispcnt & (0x2000u << w)) || !l->winVertical[w]) {
 			continue;
 		}
 		int x1 = e->winh[w] >> 8, x2 = e->winh[w] & 0xFF;
@@ -842,8 +842,9 @@ static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, u
 }
 
 // One engine's graphics line, before master brightness.
-static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out) {
-	struct Line* l = &lines[b];
+// l is the drawing thread's lines[b], given by the caller: worked out here, the compiler would
+// work out the thread-local's address again at each use, a call each time on 32-bit ARM.
+static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l) {
 	layers(nds, b, e, line, l);
 	uint32_t const dispcnt = e->dispcnt;
 	uint32_t const backdrop = PX_OPAQUE | paletteRgb(nds, b, false, 0);
@@ -970,7 +971,7 @@ static void masterBright(const struct Engine2D* e, uint32_t* line) {
 }
 
 // Display capture into a VRAM bank ("DS Video Capture and Main Memory Display Mode").
-static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graphics, const uint16_t* vramLine) {
+static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graphics, const uint16_t* vramLine, int buffer3d) {
 	static const int heights[4] = { 128, 64, 128, 192 };
 	static const int widths[4] = { 128, 256, 256, 256 };
 	int const size = (c >> 20) & 3;
@@ -983,7 +984,7 @@ static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graph
 	}
 	uint32_t const writeOffset = ((c >> 18) & 3) * 0x8000;
 	bool const a3d = c & (1u << 24);
-	const uint32_t* a3dLine = a3d ? gpu3dFrameLine(nds, line, draw3d) : NULL;
+	const uint32_t* a3dLine = a3d ? gpu3dFrameLine(nds, line, buffer3d) : NULL;
 	int const source = (c >> 29) & 3;
 	int eva = c & 0x1F, evb = (c >> 8) & 0x1F;
 	eva = eva > 16 ? 16 : eva;
@@ -1039,8 +1040,8 @@ static void wait(int* spins) {
 
 static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 	int const line = job->line;
-	memcpy(drawWinVertical[0], job->winVertical[0], sizeof(drawWinVertical[0]));
-	draw3d = job->buffer3d;
+	memcpy(lines[0].winVertical, job->winVertical[0], sizeof(lines[0].winVertical));
+	lines[0].buffer3d = job->buffer3d;
 	bool const swap = job->powcnt1 & 0x8000;
 	uint32_t* outA = (swap ? nds->screenTop : nds->screenBottom) + line * NDS_WIDTH;
 	uint32_t graphics[256];
@@ -1058,7 +1059,7 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		memcpy((uint8_t*) vramLine + first, bank, 512 - first);
 	}
 	if ((displayMode == 1 || job->capturing) && (job->powcnt1 & 2)) {
-		compose(nds, false, &e, line, graphics);
+		compose(nds, false, &e, line, graphics, &lines[0]);
 	} else {
 		fill4(graphics, 0x3FFFF);
 	}
@@ -1082,7 +1083,7 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		break;
 	}
 	if (job->capturing) {
-		capture(nds, job->dispcapcnt, line, graphics, vramLine);
+		capture(nds, job->dispcapcnt, line, graphics, vramLine, job->buffer3d);
 	}
 	masterBright(&e, a);
 	toRgb888(a, outA);
@@ -1090,13 +1091,13 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 
 static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 	int const line = job->line;
-	memcpy(drawWinVertical[1], job->winVertical[1], sizeof(drawWinVertical[1]));
+	memcpy(lines[1].winVertical, job->winVertical[1], sizeof(lines[1].winVertical));
 	bool const swap = job->powcnt1 & 0x8000;
 	uint32_t* outB = (swap ? nds->screenBottom : nds->screenTop) + line * NDS_WIDTH;
 	struct Engine2D e = job->b;
 	uint32_t bl[256];
 	if (((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200)) {
-		compose(nds, true, &e, line, bl);
+		compose(nds, true, &e, line, bl, &lines[1]);
 	} else {
 		fill4(bl, 0x3FFFF);
 	}

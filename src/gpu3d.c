@@ -2330,7 +2330,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 	int64_t area = 0;
 	for (int i = 0; i < n; ++i) {
 		const struct Vertex* a = &p->v[i];
-		const struct Vertex* b = &p->v[(i + 1) % n];
+		const struct Vertex* b = &p->v[i + 1 < n ? i + 1 : 0];
 		area += (int64_t) a->sx * b->sy - (int64_t) b->sx * a->sy;
 	}
 	bool const line = area == 0;
@@ -2364,8 +2364,10 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		int found = 0;
 		int coverMin = INT32_MAX, coverMax = INT32_MIN;
 		for (int i = 0; i < n; ++i) {
+			// The next vertex without dividing (a 32-bit ARM host calls a function to).
+			int const next = i + 1 < n ? i + 1 : 0;
 			const struct Vertex* a = &p->v[i];
-			const struct Vertex* b = &p->v[(i + 1) % n];
+			const struct Vertex* b = &p->v[next];
 			int y0 = a->sy < b->sy ? a->sy : b->sy;
 			int y1 = a->sy < b->sy ? b->sy : a->sy;
 			if (y < y0 || y > y1) {
@@ -2383,7 +2385,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				coverMax = cmax > coverMax ? cmax : coverMax;
 			}
 			const struct EdgeEnd* ea = &ends[i];
-			const struct EdgeEnd* eb = &ends[(i + 1) % n];
+			const struct EdgeEnd* eb = &ends[next];
 			if (y0 == y1) {
 				edgeAt(a, a, ea, ea, y, &spans[found++]);
 				edgeAt(b, b, eb, eb, y, &spans[found++]);
