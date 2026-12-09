@@ -245,6 +245,47 @@ static void nextSample(struct NDS* nds, int i) {
 	}
 }
 
+// channelBatch for PSG and noise (nextSample's format 3), which never stop by themselves.
+static void psgBatch(struct Channel* c, int i, int count, int32_t* out) {
+	uint32_t const timer = c->timer;
+	uint32_t counter = c->counter;
+	int32_t position = c->position, sample = c->sample;
+	uint32_t noise = c->noise;
+	int const duty = (int) ((c->control >> 24) & 7);
+	for (int n = 0; n < count; ++n) {
+		if (c->active) {
+			counter += 512;
+			while (counter >= 0x10000) {
+				counter = counter - 0x10000 + timer;
+				position++;
+				if (position < 0) {
+					continue;
+				}
+				if (i >= 8 && i <= 13) {
+					sample = (duty != 7 && (position & 7) >= 7 - duty) ? 0x7FFF : -0x7FFF;
+				} else if (i >= 14) {
+					bool const carry = noise & 1;
+					noise >>= 1;
+					if (carry) {
+						noise ^= 0x6000;
+						sample = -0x7FFF;
+					} else {
+						sample = 0x7FFF;
+					}
+				} else {
+					sample = 0;
+				}
+			}
+			counter &= 0xFFFF;
+		}
+		out[n] = sample;
+	}
+	c->counter = counter;
+	c->position = position;
+	c->sample = sample;
+	c->noise = noise;
+}
+
 // A channel's next `count` samples, each after 512 more timer ticks, into out: runChannel's and
 // nextSample's work with what stays the same through the batch worked out once. PCM and ADPCM
 // samples read from main RAM, away from the delayed start, the end and ADPCM's loop point, are made
@@ -252,13 +293,14 @@ static void nextSample(struct NDS* nds, int i) {
 static void channelBatch(struct NDS* nds, int i, int count, int32_t* out) {
 	struct Channel* c = &nds->spu->ch[i];
 	int const fmt = format(c);
-	if (fmt == 3 || c->timer == 0) {
+	if (c->timer == 0) {
 		for (int n = 0; n < count; ++n) {
-			if (c->active) {
-				runChannel(nds, i, 512);
-			}
 			out[n] = c->sample;
 		}
+		return;
+	}
+	if (fmt == 3) {
+		psgBatch(c, i, count, out);
 		return;
 	}
 	int32_t const total = totalSamples(c);
