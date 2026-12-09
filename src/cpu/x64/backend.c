@@ -366,7 +366,7 @@ bool backendInit(struct Jit* jit) {
 
 // Compiling a block.
 
-enum { MAX_STUBS = 4 * MAX_INSTS + 8 };
+enum { MAX_STUBS = 4 * MAX_INSTS + 8, NO_R15 = 1 };
 
 struct Compiler {
 	struct Emitter e;
@@ -1135,6 +1135,100 @@ static void emitMsrFlags(struct Compiler* c, const struct Inst* in) {
 // isn't in User mode, the new I and F (and the flags, when written) go straight into the CPSR, and
 // unmasking IRQs with one waiting leaves for the run loop, as the interpreter's path does (its
 // jitMustStop); otherwise the interpreter runs it.
+// After the CPSR changed: leaves for the run loop, which takes the IRQ, when IRQs are on and one is
+// waiting (r15 as the exit stores it, or NO_R15 when it is stored already). Changes rdx.
+static void irqExit(struct Compiler* c, uint32_t r15) {
+	struct Emitter* e = &c->e;
+	xTestI(e, 4, cpsrSlot(c->core), PSR_I);
+	uint8_t* masked = xJcc(e, CC_NE, NULL);
+	size_t const at = c->core ? offsetof(struct NDS, io7) : offsetof(struct NDS, io9);
+	xTestI(e, 4, ndsField(at + offsetof(struct CpuIo, ime)), 1);
+	uint8_t* off = xJcc(e, CC_E, NULL);
+	xLoad(e, 4, RDX, ndsField(at + offsetof(struct CpuIo, ie)));
+	xAluRM(e, X_AND, 4, RDX, ndsField(at + offsetof(struct CpuIo, irqFlags)));
+	addStub(c, xJcc(e, CC_NE, NULL), r15, c->jc->exit);
+	if (c->core) {
+		xLoad(e, 4, RDX, ndsField(offsetof(struct NDS, ie2)));
+		xAluRM(e, X_AND, 4, RDX, ndsField(offsetof(struct NDS, irqFlags2)));
+		addStub(c, xJcc(e, CC_NE, NULL), r15, c->jc->exit);
+	}
+	patchHere(e, masked);
+	patchHere(e, off);
+}
+
+// Writes the CPSR in esi with the CPU whole (spilled): the CPU's own write switches the register
+// bank.
+static void setCpsrEsi(struct Compiler* c) {
+	xMovRR(&c->e, 8, RDI, NDS_REG);
+	callAbs(&c->e, (const void*) c->jc->ops.setCpsr);
+}
+
+// MSR to the SPSR: the fields merged as ARM(cpuMsr) does.
+static void emitMsrSpsr(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t const mask = msrSpsrMask(c->core, in);
+	uint8_t* skip = condSkip(c, in->cond);
+	if (in->op2.isImm) {
+		xMovI(e, RCX, in->op2.imm & mask);
+	} else {
+		loadGuest(c, RCX, in->op2.rm, in);
+		xAluI(e, X_AND, 4, R(RCX), (int32_t) mask);
+	}
+	struct Opnd const spsr = M(NDS_REG, cpuField(c->core, offsetof(struct ArmCpu, spsr)));
+	xLoad(e, 4, RAX, spsr);
+	xAluI(e, X_AND, 4, R(RAX), (int32_t) ~mask);
+	xAluRR(e, X_OR, 4, R(RAX), RCX);
+	xAluI(e, X_OR, 4, R(RAX), 0x10);
+	xStore(e, 4, spsr, RAX);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// SUBS pc, Rn, #imm and MOVS pc, Rm: the SPSR to the CPSR (with the bank), then the jump, by the run
+// loop when an IRQ is waiting. User and System mode, without an SPSR, go to the interpreter.
+static void emitReturn(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t const pc = pcRead(in);
+	flush(c);
+	uint8_t* skip = condSkip(c, in->cond);
+	xLoad(e, 4, RAX, cpsrSlot(c->core));
+	xAluI(e, X_AND, 4, R(RAX), 0x1F);
+	xAluI(e, X_CMP, 4, R(RAX), 0x10);
+	uint8_t* user = xJcc(e, CC_E, NULL);
+	xAluI(e, X_CMP, 4, R(RAX), 0x1F);
+	uint8_t* system = xJcc(e, CC_E, NULL);
+	xCall(e, c->jc->spill);
+	if (in->op == ALU_SUB) {
+		loadGuest(c, RAX, in->rn, in);
+		xAluI(e, X_SUB, 4, R(RAX), (int32_t) in->op2.imm);
+	} else {
+		loadGuest(c, RAX, in->op2.rm, in);
+	}
+	xStore(e, 4, regSlot(c->core, 15), RAX);
+	xLoad(e, 4, RSI, M(NDS_REG, cpuField(c->core, offsetof(struct ArmCpu, spsr))));
+	setCpsrEsi(c);
+	xCall(e, c->jc->reload);
+	// r15 as ARM(stepReload) leaves it, in the instruction set the SPSR gave.
+	xLoad(e, 4, RAX, regSlot(c->core, 15));
+	xAluI(e, X_AND, 4, R(RAX), ~1);
+	xLoad(e, 4, RCX, cpsrSlot(c->core));
+	xAluI(e, X_AND, 4, R(RCX), PSR_T);
+	xShiftI(e, X_SHR, 4, R(RCX), 4);
+	xAluI(e, X_ADD, 4, R(RAX), 4);
+	xAluRR(e, X_SUB, 4, R(RAX), RCX);
+	xStore(e, 4, regSlot(c->core, 15), RAX);
+	irqExit(c, NO_R15);
+	xJmp(e, c->jc->dispatch);
+	patchHere(e, user);
+	patchHere(e, system);
+	xStoreI(e, 4, regSlot(c->core, 15), pc);
+	interpretCall(c, in, pc);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
 static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint32_t const pc = pcRead(in);
@@ -1178,10 +1272,35 @@ static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
 		addStub(c, xJcc(e, CC_NE, NULL), pc, c->jc->exit);
 	}
 	uint8_t* done = xJmp(e, NULL);
+	// A change of mode (not of T, and not from User mode): the CPU's own write with the CPU whole.
 	patchHere(e, changes);
+	xTestI(e, 4, R(RDX), PSR_T);
+	uint8_t* state = xJcc(e, CC_NE, NULL);
+	xMovRR(e, 4, RDX, RAX);
+	xAluI(e, X_AND, 4, R(RDX), 0x1F);
+	xAluI(e, X_CMP, 4, R(RDX), 0x10);
+	uint8_t* fromUser = xJcc(e, CC_E, NULL);
+	xCall(e, c->jc->spill);
+	uint32_t const modeMask = mask | 0x0F;
+	if (in->op2.isImm) {
+		xMovI(e, RSI, in->op2.imm & modeMask);
+	} else {
+		loadGuest(c, RSI, in->op2.rm, in);
+		xAluI(e, X_AND, 4, R(RSI), (int32_t) modeMask);
+	}
+	xLoad(e, 4, RAX, cpsrSlot(c->core));
+	xAluI(e, X_AND, 4, R(RAX), (int32_t) ~modeMask);
+	xAluRR(e, X_OR, 4, R(RSI), RAX);
+	setCpsrEsi(c);
+	xCall(e, c->jc->reload);
+	irqExit(c, pc);
+	uint8_t* switched = xJmp(e, NULL);
+	patchHere(e, state);
+	patchHere(e, fromUser);
 	patchHere(e, user);
 	xStoreI(e, 4, regSlot(c->core, 15), pc);
 	interpretCall(c, in, pc);
+	patchHere(e, switched);
 	patchHere(e, done);
 	patchHere(e, masked);
 	patchHere(e, off);
@@ -1382,6 +1501,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 		case I_ALU:
 			if (aluCompiles(in)) {
 				emitAlu(c, in);
+			} else if (returnCompiles(in)) {
+				emitReturn(c, in);
 			} else {
 				emitInterpret(c, in);
 			}
@@ -1449,6 +1570,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 			uint32_t value;
 			if (cp15ReadCompiles(core, in, &value) != CP15_NONE) {
 				emitCp15Read(c, in);
+			} else if (cp15CacheOp(core, in)) {
+				// Nothing to do in Fast mode.
 			} else {
 				emitInterpret(c, in);
 			}
@@ -1459,6 +1582,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 				emitMsrFlags(c, in);
 			} else if (msrControlCompiles(in)) {
 				emitMsrControl(c, in);
+			} else if (msrSpsrCompiles(in)) {
+				emitMsrSpsr(c, in);
 			} else {
 				emitInterpret(c, in);
 			}
@@ -1513,7 +1638,9 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 			s->site = c->stubs[j].site;
 		} else {
 			s->site = e->p;
-			xStoreI(e, 4, regSlot(core, 15), s->r15);
+			if (s->r15 != NO_R15) {
+				xStoreI(e, 4, regSlot(core, 15), s->r15);
+			}
 			xJmp(e, s->to);
 		}
 		if (e->p <= e->end) {

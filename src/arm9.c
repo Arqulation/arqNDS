@@ -781,6 +781,10 @@ static uint32_t fastFetch(struct NDS* nds, uint32_t address, bool thumb) {
 #include "arm-step.inc"
 #pragma GCC diagnostic pop
 
+static void jitSetCpsr(struct NDS* nds, uint32_t cpsr) {
+	arm9_cpuWriteCpsr(nds, cpsr);
+}
+
 static void jitExecute(struct NDS* nds, const struct Inst* in) {
 	arm9f_stepExecute(nds, in);
 	if (jitMustStop(nds, 0)) {
@@ -850,6 +854,7 @@ void arm9JitCpu(struct JitCpu* j) {
 	j->decodeThumb = arm9_decodeThumb;
 	j->execute = jitExecute;
 	j->takeIrq = arm9f_stepTakeIrq;
+	j->setCpsr = jitSetCpsr;
 	j->irqLine = ndsIrqLine9;
 	j->endsBlock = arm9_instEndsBlock;
 	j->code = jitCode;

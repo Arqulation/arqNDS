@@ -1103,6 +1103,102 @@ static void emitMsrFlags(struct Compiler* c, const struct Inst* in) {
 // isn't in User mode, the new I and F (and the flags, when written) go straight into the CPSR, and
 // unmasking IRQs with one waiting leaves for the run loop, as the interpreter's path does (its
 // jitMustStop); otherwise the interpreter runs it.
+// After the CPSR changed: leaves for the run loop, which takes the IRQ, when IRQs are on and one is
+// waiting (r15 as the exit stores it, or NO_R15 when it is stored already). Changes w3, w16, w17.
+static void irqExit(struct Compiler* c, uint32_t r15) {
+	struct Emitter* e = &c->e;
+	aLdr(e, 16, NDS_REG, cpsrOffset(c->core));
+	uint8_t* masked = aTbnz(e, 16, 7, NULL);
+	size_t const at = c->core ? offsetof(struct NDS, io7) : offsetof(struct NDS, io9);
+	aLdr(e, 16, NDS_REG, (unsigned) (at + offsetof(struct CpuIo, ime)));
+	uint8_t* off = aTbz(e, 16, 0, NULL);
+	aLdr(e, 16, NDS_REG, (unsigned) (at + offsetof(struct CpuIo, ie)));
+	aLdr(e, 17, NDS_REG, (unsigned) (at + offsetof(struct CpuIo, irqFlags)));
+	aDp(e, A_AND, 16, 16, 17, S_LSL, 0);
+	if (c->core) {
+		aAddImmX(e, 3, NDS_REG, (uint32_t) offsetof(struct NDS, ie2));
+		aLdr(e, 17, 3, 0);
+		aLdr(e, 3, 3, (unsigned) (offsetof(struct NDS, irqFlags2) - offsetof(struct NDS, ie2)));
+		aDp(e, A_AND, 17, 17, 3, S_LSL, 0);
+		aDp(e, A_ORR, 16, 16, 17, S_LSL, 0);
+	}
+	addStub(c, aCbnz(e, 16, NULL), r15, c->jc->exit);
+	patchHere(e, masked);
+	patchHere(e, off);
+}
+
+// Writes the CPSR in w1 with the CPU whole: the CPU's own write switches the register bank.
+static void setCpsrW1(struct Compiler* c) {
+	struct Emitter* e = &c->e;
+	aMovX(e, 0, NDS_REG);
+	aMovImm64(e, 16, (uint64_t) (uintptr_t) c->jc->ops.setCpsr);
+	aBlr(e, 16);
+}
+
+// MSR to the SPSR: the fields merged as ARM(cpuMsr) does.
+static void emitMsrSpsr(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t const mask = msrSpsrMask(c->core, in);
+	uint8_t* skip = condSkip(c, in->cond);
+	if (in->op2.isImm) {
+		aMovImm(e, 1, in->op2.imm & mask);
+	} else {
+		andImm(e, 1, hostReg[in->op2.rm], mask, 16);
+	}
+	uint32_t const spsr = cpuField(c->core, offsetof(struct ArmCpu, spsr));
+	aLdr(e, 0, NDS_REG, spsr);
+	andImm(e, 0, 0, ~mask, 16);
+	aDp(e, A_ORR, 0, 0, 1, S_LSL, 0);
+	aLogicImm(e, A_ORR_IMM, 0, 0, 0x10);
+	aStr(e, 0, NDS_REG, spsr);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
+// SUBS pc, Rn, #imm and MOVS pc, Rm: the SPSR to the CPSR (with the bank), then the jump, by the run
+// loop when an IRQ is waiting. User and System mode, without an SPSR, go to the interpreter.
+static void emitReturn(struct Compiler* c, const struct Inst* in) {
+	struct Emitter* e = &c->e;
+	uint32_t const pc = pcRead(in);
+	flush(c);
+	uint8_t* skip = condSkip(c, in->cond);
+	aLdr(e, 0, NDS_REG, cpsrOffset(c->core));
+	aLogicImm(e, A_AND_IMM, 0, 0, 0x1F);
+	aDpImm(e, A_SUBS_IMM, ZR, 0, 0x10);
+	uint8_t* user = aBcond(e, C_EQ, NULL);
+	aDpImm(e, A_SUBS_IMM, ZR, 0, 0x1F);
+	uint8_t* system = aBcond(e, C_EQ, NULL);
+	aBl(e, c->jc->spill);
+	if (in->op == ALU_SUB) {
+		aAddImm(e, 0, hostReg[in->rn], -(int32_t) in->op2.imm, 16);
+	} else {
+		aMov(e, 0, hostReg[in->op2.rm]);
+	}
+	aStr(e, 0, NDS_REG, regOffset(c->core, 15));
+	aLdr(e, 1, NDS_REG, cpuField(c->core, offsetof(struct ArmCpu, spsr)));
+	setCpsrW1(c);
+	aBl(e, c->jc->reload);
+	// r15 as ARM(stepReload) leaves it, in the instruction set the SPSR gave.
+	aLdr(e, 0, NDS_REG, regOffset(c->core, 15));
+	aLogicImm(e, A_AND_IMM, 0, 0, ~1u);
+	aLdr(e, 16, NDS_REG, cpsrOffset(c->core));
+	aUbfx(e, 16, 16, 5, 1);
+	aDpImm(e, A_ADD_IMM, 0, 0, 4);
+	aDp(e, A_SUB, 0, 0, 16, S_LSL, 1);
+	aStr(e, 0, NDS_REG, regOffset(c->core, 15));
+	irqExit(c, NO_R15);
+	aB(e, c->jc->dispatch);
+	patchHere(e, user);
+	patchHere(e, system);
+	aMovImm(e, 16, pc);
+	aStr(e, 16, NDS_REG, regOffset(c->core, 15));
+	interpretCall(c, in, pc);
+	if (skip) {
+		patchHere(e, skip);
+	}
+}
+
 static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
 	uint32_t const pc = pcRead(in);
@@ -1146,11 +1242,33 @@ static void emitMsrControl(struct Compiler* c, const struct Inst* in) {
 	}
 	addStub(c, aCbnz(e, 16, NULL), pc, c->jc->exit);
 	uint8_t* done = aB(e, NULL);
+	// A change of mode (not of T, and not from User mode): the CPU's own write with the CPU whole.
 	patchHere(e, changes);
+	uint8_t* state = aTbnz(e, 2, 5, NULL);
+	aLogicImm(e, A_AND_IMM, 2, 0, 0x1F);
+	aDpImm(e, A_SUBS_IMM, ZR, 2, 0x10);
+	uint8_t* fromUser = aBcond(e, C_EQ, NULL);
+	aBl(e, c->jc->spill);
+	uint32_t const modeMask = mask | 0x0F;
+	if (in->op2.isImm) {
+		aMovImm(e, 1, in->op2.imm & modeMask);
+	} else {
+		andImm(e, 1, hostReg[in->op2.rm], modeMask, 16);
+	}
+	aLdr(e, 0, NDS_REG, cpsrOffset(c->core));
+	andImm(e, 0, 0, ~modeMask, 16);
+	aDp(e, A_ORR, 1, 1, 0, S_LSL, 0);
+	setCpsrW1(c);
+	aBl(e, c->jc->reload);
+	irqExit(c, pc);
+	uint8_t* switched = aB(e, NULL);
+	patchHere(e, state);
+	patchHere(e, fromUser);
 	patchHere(e, user);
 	aMovImm(e, 16, pc);
 	aStr(e, 16, NDS_REG, regOffset(c->core, 15));
 	interpretCall(c, in, pc);
+	patchHere(e, switched);
 	patchHere(e, done);
 	patchHere(e, masked);
 	patchHere(e, off);
@@ -1350,6 +1468,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 		case I_ALU:
 			if (aluCompiles(in)) {
 				emitAlu(c, in);
+			} else if (returnCompiles(in)) {
+				emitReturn(c, in);
 			} else {
 				emitInterpret(c, in);
 			}
@@ -1417,6 +1537,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 			uint32_t value;
 			if (cp15ReadCompiles(core, in, &value) != CP15_NONE) {
 				emitCp15Read(c, in);
+			} else if (cp15CacheOp(core, in)) {
+				// Nothing to do in Fast mode.
 			} else {
 				emitInterpret(c, in);
 			}
@@ -1427,6 +1549,8 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 				emitMsrFlags(c, in);
 			} else if (msrControlCompiles(in)) {
 				emitMsrControl(c, in);
+			} else if (msrSpsrCompiles(in)) {
+				emitMsrSpsr(c, in);
 			} else {
 				emitInterpret(c, in);
 			}

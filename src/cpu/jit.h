@@ -41,6 +41,8 @@ struct JitCpu {
 	void (*execute)(struct NDS*, const struct Inst*);
 	void (*takeIrq)(struct NDS*);
 	bool (*irqLine)(const struct NDS*);
+	// Writes the whole CPSR, switching the register bank with the mode (ARM(cpuWriteCpsr)).
+	void (*setCpsr)(struct NDS*, uint32_t cpsr);
 	bool (*endsBlock)(const struct Inst*);
 	// The code at an address, its fetch cost, and its page (or CODE_FIXED, CODE_NONE).
 	uint32_t (*code)(struct NDS*, uint32_t address, bool thumb);

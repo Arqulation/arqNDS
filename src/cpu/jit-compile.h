@@ -232,6 +232,40 @@ static inline int cp15ReadCompiles(int core, const struct Inst* in, uint32_t* va
 	return CP15_FIELD;
 }
 
+// An MCR to the ARM9's p15 c7 but for the two halts: cache operations, which change only the cache
+// contents that Exact mode's timing keeps (Fast keeps none), so the code does nothing for them.
+static inline bool cp15CacheOp(int core, const struct Inst* in) {
+	uint32_t const op = in->opcode;
+	if (core != 0 || in->kind != I_COPROC || in->load || ((op >> 8) & 15) != 15 || ((op >> 16) & 15) != 7) {
+		return false;
+	}
+	unsigned const crm = op & 15, op2 = (op >> 5) & 7;
+	return !((crm == 0 && op2 == 4) || (crm == 8 && op2 == 2));
+}
+
+// MSR to the SPSR, which the code merges itself (ARM(cpuMsr)).
+static inline bool msrSpsrCompiles(const struct Inst* in) {
+	return in->kind == I_MSR && in->spsr && (in->op2.isImm || in->op2.rm != 15);
+}
+
+// The SPSR's bits an MSR's fields write (ARM(cpuMsr)).
+static inline uint32_t msrSpsrMask(int core, const struct Inst* in) {
+	return (in->fieldMask & 0xFF0000FFu) & ((core ? 0xF0000000u : 0xF8000000u) | 0xCFu | 0x20u);
+}
+
+// A return from an exception: SUBS pc, Rn, #imm and MOVS pc, Rm, which copy the SPSR to the CPSR
+// (outside User and System mode, which the code checks as it runs) and jump.
+static inline bool returnCompiles(const struct Inst* in) {
+	if (in->kind != I_ALU || in->thumb || in->rd != 15 || !in->setFlags) {
+		return false;
+	}
+	const struct Operand* op = &in->op2;
+	if (in->op == ALU_SUB) {
+		return op->isImm && in->rn != 15;
+	}
+	return in->op == ALU_MOV && !op->isImm && !op->byReg && op->type == SHIFT_LSL && !op->amount && op->rm != 15;
+}
+
 // The carry a shifter leaves, where an instruction's flags take it from the shifter.
 static inline int shifterCarry(const struct Inst* in) {
 	const struct Operand* op = &in->op2;
@@ -302,10 +336,10 @@ static inline int flagsRead(int core, const struct Inst* in) {
 	case I_NOP:
 		return 0;
 	case I_MSR:
-		return msrCompiles(core, in) ? 0 : F_ALL;
+		return msrCompiles(core, in) || msrSpsrCompiles(in) ? 0 : F_ALL;
 	case I_COPROC: {
 		uint32_t value;
-		return cp15ReadCompiles(core, in, &value) != CP15_NONE ? 0 : F_ALL;
+		return cp15ReadCompiles(core, in, &value) != CP15_NONE || cp15CacheOp(core, in) ? 0 : F_ALL;
 	}
 	default:
 		return F_ALL;
