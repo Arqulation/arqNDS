@@ -792,18 +792,19 @@ static void jitExecute(struct NDS* nds, const struct Inst* in) {
 	}
 }
 
-// An aligned access to the maths unit's registers (280h-2BFh) where neither TCM covers it, which the
-// recompiled code's loads and stores take straight to them.
-static inline bool mathsAccess(const struct NDS* nds, uint32_t address, int size, bool write) {
+// An aligned I/O access that no TCM covers (and no write being watched), which the recompiled code's
+// loads and stores take straight to the I/O registers, the maths unit's (280h-2BFh) at once: some
+// games save and restore those on every thread switch.
+static inline bool ioAccess(const struct NDS* nds, uint32_t address, int size, bool write) {
 	const struct Cp15* c = &nds->cp15;
-	return (address & ~0x3Fu) == 0x04000280 && !(address & (uint32_t) (size - 1)) && !((write ? c->itcmOn : c->itcmReadable) && address < c->itcmEnd) && !((write ? c->dtcmOn : c->dtcmReadable) && (address & c->dtcmMask) == c->dtcmBase);
+	return (address >> 24) == 0x04 && !(address & (uint32_t) (size - 1)) && !((write ? c->itcmOn : c->itcmReadable) && address < c->itcmEnd) && !((write ? c->dtcmOn : c->dtcmReadable) && (address & c->dtcmMask) == c->dtcmBase) && !(write && ndsWatch);
 }
 
 static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signExtend) {
 	uint32_t value;
-	if (mathsAccess(nds, address, size, false)) {
+	if (ioAccess(nds, address, size, false)) {
 		nds->arm9.time += fastCost(nds, address);
-		value = io9MathsRead(nds, address, size);
+		value = (address & ~0x3Fu) == 0x04000280 ? io9MathsRead(nds, address, size) : io9Read(nds, address, size);
 	} else {
 		value = fastRead(nds, address, size, false);
 	}
@@ -814,9 +815,13 @@ static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signEx
 }
 
 static void jitStore(struct NDS* nds, uint32_t address, uint32_t value, int size) {
-	if (mathsAccess(nds, address, size, true)) {
+	if (ioAccess(nds, address, size, true)) {
 		nds->arm9.time += fastCost(nds, address);
-		io9MathsWrite(nds, address, value, size);
+		if ((address & ~0x3Fu) == 0x04000280) {
+			io9MathsWrite(nds, address, value, size);
+		} else {
+			io9Write(nds, address, value, size);
+		}
 		if (nds->arm9.time >= nds->jitUntil || jitMustStop(nds, 0)) {
 			nds->jitExit = true;
 		}
