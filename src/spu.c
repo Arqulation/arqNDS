@@ -318,12 +318,16 @@ static int32_t factor7(uint32_t v) {
 
 static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* left, const int64_t* right);
 
-// One sample: the channels on by 1024 bus cycles, mixed, captured and output.
-static void mixSample(struct NDS* nds) {
+// Fast mode makes its samples eight at a time.
+enum { FAST_SAMPLES = 8 };
+
+// One sample: the channels on by 1024 bus cycles, mixed, captured and output. The channels in
+// `batched` were run ahead, their sample here being made[i][n] (0 once stopped without Hold).
+static void mixSampleWith(struct NDS* nds, unsigned batched, int32_t (*made)[FAST_SAMPLES], int n) {
 	struct Spu* s = nds->spu;
 	// Half the bus clock over 1024 bus cycles.
 	for (int i = 0; i < 16; ++i) {
-		if (s->ch[i].active) {
+		if (s->ch[i].active && !(batched >> i & 1)) {
 			runChannel(nds, i, 512);
 		}
 	}
@@ -334,12 +338,13 @@ static void mixSample(struct NDS* nds) {
 	unsigned heard = 0;
 	for (int i = 0; i < 16; ++i) {
 		struct Channel* c = &s->ch[i];
-		if (!c->active && !(c->control & 0x8000)) {
+		bool const ahead = batched >> i & 1;
+		if (!ahead && !c->active && !(c->control & 0x8000)) {
 			continue;
 		}
 		heard |= 1u << i;
 		// 16.4 after the divider, 16.11 after the volume, 16.18 after panning, 16.8 kept.
-		int64_t v = ((int64_t) c->sample << 4) >> shifts[(c->control >> 8) & 3];
+		int64_t v = ((int64_t) (ahead ? made[i][n] : c->sample) << 4) >> shifts[(c->control >> 8) & 3];
 		v *= factor7(c->control);
 		int32_t const pan = factor7(c->control >> 16);
 		left[i] = (v * (128 - pan)) >> 10;
@@ -411,6 +416,54 @@ static void mixSample(struct NDS* nds) {
 	output(nds, mixL, mixR, left, right);
 }
 
+static void mixSample(struct NDS* nds) {
+	mixSampleWith(nds, 0, NULL, 0);
+}
+
+// Whether a channel may read what a running capture writes: its data and a capture's buffer in main
+// RAM overlap (anywhere else counts as overlapping).
+static bool readsCapture(const struct NDS* nds, const struct Channel* c) {
+	const struct Spu* s = nds->spu;
+	if (format(c) == 3) {
+		return false;
+	}
+	uint32_t const mask = nds->mainMask;
+	uint32_t const from = c->source & mask, bytes = 4 * ((uint32_t) c->loopStart + c->length);
+	for (int x = 0; x < 2; ++x) {
+		const struct Capture* cp = &s->cap[x];
+		if (!(cp->control & 0x80)) {
+			continue;
+		}
+		if ((c->source >> 24) != 0x02 || (cp->dest >> 24) != 0x02 || bytes > mask) {
+			return true;
+		}
+		uint32_t const to = cp->dest & mask, length = 4 * (uint32_t) (cp->length ? cp->length : 1);
+		// Both ranges, wrapping in main RAM, against each other.
+		if (((to - from) & mask) < bytes || ((from - to) & mask) < length) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Fast mode's eight samples while a capture runs: the channels that can't read its buffer are run
+// ahead (channelBatch), the rest sample by sample between the captures' writes.
+static void mixBatchCapture(struct NDS* nds) {
+	struct Spu* s = nds->spu;
+	int32_t made[16][FAST_SAMPLES];
+	unsigned batched = 0;
+	for (int i = 0; i < 16; ++i) {
+		struct Channel* c = &s->ch[i];
+		if ((c->active || (c->control & 0x8000)) && !readsCapture(nds, c)) {
+			channelBatch(nds, i, FAST_SAMPLES, made[i]);
+			batched |= 1u << i;
+		}
+	}
+	for (int n = 0; n < FAST_SAMPLES; ++n) {
+		mixSampleWith(nds, batched, made, n);
+	}
+}
+
 // Output selection (the mixer, or channels 1 and 3 as they are), master volume, bias and clipping
 // to 10 bits, as a sample of the frontend's audio.
 static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* left, const int64_t* right) {
@@ -459,9 +512,6 @@ static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* l
 	}
 }
 
-// Fast mode makes its samples eight at a time.
-enum { FAST_SAMPLES = 8 };
-
 // The eight samples while no capture runs: nothing writes memory as they are made, so each channel's
 // eight come in turn, and then the mixes, with mixSample's arithmetic.
 static void mixBatch(struct NDS* nds) {
@@ -505,8 +555,12 @@ void spuEvent(struct NDS* nds, int64_t when) {
 	struct Spu* s = nds->spu;
 	int const samples = nds->fast ? FAST_SAMPLES : 1;
 	ndsSchedule(nds, EV_SPU, when + (int64_t) samples * SAMPLE_PERIOD);
-	if (nds->fast && !((s->cap[0].control | s->cap[1].control) & 0x80)) {
-		mixBatch(nds);
+	if (nds->fast) {
+		if ((s->cap[0].control | s->cap[1].control) & 0x80) {
+			mixBatchCapture(nds);
+		} else {
+			mixBatch(nds);
+		}
 		return;
 	}
 	for (int i = 0; i < samples; ++i) {
