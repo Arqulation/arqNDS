@@ -792,8 +792,21 @@ static void jitExecute(struct NDS* nds, const struct Inst* in) {
 	}
 }
 
+// An aligned access to the maths unit's registers (280h-2BFh) where neither TCM covers it, which the
+// recompiled code's loads and stores take straight to them.
+static inline bool mathsAccess(const struct NDS* nds, uint32_t address, int size, bool write) {
+	const struct Cp15* c = &nds->cp15;
+	return (address & ~0x3Fu) == 0x04000280 && !(address & (uint32_t) (size - 1)) && !((write ? c->itcmOn : c->itcmReadable) && address < c->itcmEnd) && !((write ? c->dtcmOn : c->dtcmReadable) && (address & c->dtcmMask) == c->dtcmBase);
+}
+
 static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signExtend) {
-	uint32_t value = fastRead(nds, address, size, false);
+	uint32_t value;
+	if (mathsAccess(nds, address, size, false)) {
+		nds->arm9.time += fastCost(nds, address);
+		value = io9MathsRead(nds, address, size);
+	} else {
+		value = fastRead(nds, address, size, false);
+	}
 	if (signExtend) {
 		value = size == 1 ? (uint32_t) (int8_t) value : (uint32_t) (int16_t) value;
 	}
@@ -801,6 +814,14 @@ static uint32_t jitLoad(struct NDS* nds, uint32_t address, int size, bool signEx
 }
 
 static void jitStore(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	if (mathsAccess(nds, address, size, true)) {
+		nds->arm9.time += fastCost(nds, address);
+		io9MathsWrite(nds, address, value, size);
+		if (nds->arm9.time >= nds->jitUntil || jitMustStop(nds, 0)) {
+			nds->jitExit = true;
+		}
+		return;
+	}
 	fastWrite(nds, address, value, size, false);
 }
 

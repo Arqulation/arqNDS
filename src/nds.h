@@ -583,6 +583,8 @@ void ndsWrite7(struct NDS*, uint32_t address, uint32_t value, int size);
 
 uint32_t io9Read(struct NDS*, uint32_t address, int size);
 void io9Write(struct NDS*, uint32_t address, uint32_t value, int size);
+uint32_t io9MathsRead(struct NDS*, uint32_t address, int size);
+void io9MathsWrite(struct NDS*, uint32_t address, uint32_t value, int size);
 uint32_t io7Read(struct NDS*, uint32_t address, int size);
 void io7Write(struct NDS*, uint32_t address, uint32_t value, int size);
 

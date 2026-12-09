@@ -566,6 +566,30 @@ void io9Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	}
 }
 
+// The maths unit's registers as io9Read and io9Write have them, for the ARM9's recompiled loads and
+// stores, which come here straight away (some games save and restore them on every thread switch).
+uint32_t io9MathsRead(struct NDS* nds, uint32_t address, int size) {
+	uint32_t const a = address & 0xFFFF;
+	if (size == 4) {
+		return mathsRead(nds, a) | (uint32_t) mathsRead(nds, a + 2) << 16;
+	}
+	uint16_t half = mathsRead(nds, a & ~1u);
+	return size == 2 ? half : (a & 1) ? half >> 8 : half & 0xFF;
+}
+
+void io9MathsWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	uint32_t const a = address & 0xFFFF;
+	if (size == 4) {
+		mathsWriteHalf(nds, a, (uint16_t) value, 0xFFFF);
+		mathsWriteHalf(nds, a + 2, (uint16_t) (value >> 16), 0xFFFF);
+	} else if (size == 2) {
+		mathsWriteHalf(nds, a, (uint16_t) value, 0xFFFF);
+	} else {
+		int shift = (a & 1) * 8;
+		mathsWriteHalf(nds, a & ~1u, (uint16_t) (value << shift), (uint16_t) (0xFF << shift));
+	}
+}
+
 uint32_t io7Read(struct NDS* nds, uint32_t address, int size) {
 	if (address >= 0x04800000 && address < 0x04810000) {
 		return (nds->powcnt2 & 2) ? wifiRead(nds, address, size) : 0;
