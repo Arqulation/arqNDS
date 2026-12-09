@@ -11,6 +11,12 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+// 32-bit ARM with hardware floating point: the rasterizer also has a copy for VFPv4, with fused
+// multiply-adds (FUSED_COPY), taken where the CPU has them.
+#if defined(__arm__) && defined(__ARM_FP) && __ARM_ARCH >= 7
+#define FUSED_COPY 1
+#include <sys/auxv.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 #include <stdalign.h>
@@ -2244,6 +2250,23 @@ static inline f64x2 quotient2(f64x2 a, f64x2 b, f64x2 y) {
 #endif
 }
 
+#if defined(__arm__)
+// One quotient a/b on 32-bit ARM, y being 1/b where fused: Markstein's correction in the copy for
+// VFPv4, the plain division elsewhere.
+static inline __attribute__((always_inline)) double quotient1(double a, double b, double y, bool fused) {
+#if defined(FUSED_COPY)
+	if (fused) {
+		double const q0 = a * y;
+		double const r = __builtin_fma(-q0, b, a);
+		return __builtin_fma(r, y, q0);
+	}
+#endif
+	(void) y;
+	(void) fused;
+	return a / b;
+}
+#endif
+
 // A vertex's 1/W, and its color and texture coordinates times it: what the edges interpolate.
 struct EdgeEnd {
 	double iw, r, g, b, s, t;
@@ -2309,7 +2332,7 @@ static void readDebug3d(void) {
 // Then 1/W is exact and the same everywhere (its step along each edge and the span is 0), so each
 // quotient by it is exactly the product with W. Two copies, as the multiplying loop beside the
 // dividing one costs the other loops registers.
-static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom, bool byW) {
+static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom, bool byW, bool fused) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint16_t const d3 = g->r.disp3dcnt;
 	uint32_t const attr = p->attr;
@@ -2422,10 +2445,36 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		// drawn).
 		double fs[258];
 		int32_t depthInts[260];
-		f64x2 const zero = { 0, 0 }, one = { 1, 1 }, tiny = { 1e-9, 1e-9 };
+#if !defined(__arm__)
+		f64x2 const zero = { 0, 0 }, tiny = { 1e-9, 1e-9 };
 		f64x2 const iwLeft = { left.iw, left.iw }, iwStep = { right.iw - left.iw, right.iw - left.iw };
+#endif
+#if defined(__arm__)
+		// 32-bit ARM's NEON has no doubles: the same operations a lane at a time, where the vectors
+		// would go through memory.
 		{
-			f64x2 const w2 = { width, width }, two = { 2, 2 };
+			double const dLeft = left.depth, dStep = right.depth - left.depth;
+			int const along = x0 - left.x;
+			double next0 = width > 0 ? (double) along / width : 0, next1 = width > 0 ? (double) (along + 1) / width : 0;
+			for (int x = x0; x <= x1; x += 2) {
+				double f0 = next0, f1 = next1;
+				if (width > 0) {
+					next0 = (double) (x + 2 - left.x) / width;
+					next1 = (double) (x + 3 - left.x) / width;
+				}
+				f0 = f0 < 0 ? 0 : f0;
+				f1 = f1 < 0 ? 0 : f1;
+				f0 = f0 > 1 ? 1 : f0;
+				f1 = f1 > 1 ? 1 : f1;
+				fs[x] = f0;
+				fs[x + 1] = f1;
+				depthInts[x] = (int32_t) (dLeft + dStep * f0);
+				depthInts[x + 1] = (int32_t) (dLeft + dStep * f1);
+			}
+		}
+#else
+		{
+			f64x2 const w2 = { width, width }, two = { 2, 2 }, one = { 1, 1 };
 			f64x2 const dLeft = { left.depth, left.depth }, dStep = { right.depth - left.depth, right.depth - left.depth };
 			// Each pair's division starts a pair ahead, so an in-order core works on while it runs.
 			f64x2 along = { (double) (x0 - left.x), (double) (x0 + 1 - left.x) };
@@ -2445,6 +2494,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				memcpy(&depthInts[x], &di, sizeof(di));
 			}
 		}
+#endif
 		// The pixels that pass the depth and stencil tests, then their colors and texture
 		// coordinates two at a time, their texels, their blending four at a time, and the writes.
 		int at[258], drawn = 0;
@@ -2505,6 +2555,45 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		}
 		at[drawn] = at[drawn - 1];
 		int32_t vrs[260], vgs[260], vbs[260], tss[260], tts[260];
+#if defined(__arm__)
+		// A lane at a time on 32-bit ARM, as the span above: the same operations, the same elements
+		// written (pairs, the last pixel twice where the count is odd).
+		{
+			double const lr = left.r, sr = right.r - left.r, lg = left.g, sg = right.g - left.g;
+			double const lb = left.b, sb = right.b - left.b, ls = left.s, ss = right.s - left.s;
+			double const lt = left.t, st = right.t - left.t;
+			double const iwLeft = left.iw, iwStep = right.iw - left.iw;
+			double const w = (double) (p->v[0].w ? p->v[0].w : 1);
+			int const pairs = (drawn + 1) & ~1;
+			for (int k = 0; byW && k < pairs; ++k) {
+				double const f = fs[at[k]];
+				int32_t const r = (int32_t) ((lr + sr * f) * w);
+				vrs[k] = r;
+				vgs[k] = sameG ? r : (int32_t) ((lg + sg * f) * w);
+				vbs[k] = sameB ? r : (int32_t) ((lb + sb * f) * w);
+				if (textured) {
+					tss[k] = (int32_t) ((ls + ss * f) * w) >> 4;
+					tts[k] = (int32_t) ((lt + st * f) * w) >> 4;
+				}
+			}
+			for (int k = 0; !byW && k < pairs; ++k) {
+				double const f = fs[at[k]];
+				double iw = iwLeft + iwStep * f;
+				iw = iw == 0 ? 1e-9 : iw;
+				double const y = fused ? 1 / iw : 0;
+				// Colors are in 0-63.
+				int32_t const r = (int32_t) quotient1(lr + sr * f, iw, y, fused);
+				vrs[k] = r;
+				vgs[k] = sameG ? r : (int32_t) quotient1(lg + sg * f, iw, y, fused);
+				vbs[k] = sameB ? r : (int32_t) quotient1(lb + sb * f, iw, y, fused);
+				if (textured) {
+					tss[k] = (int32_t) quotient1(ls + ss * f, iw, y, fused) >> 4;
+					tts[k] = (int32_t) quotient1(lt + st * f, iw, y, fused) >> 4;
+				}
+			}
+		}
+#else
+		(void) fused;
 		{
 			f64x2 const lr = { left.r, left.r }, sr2 = { right.r - left.r, right.r - left.r };
 			f64x2 const lg = { left.g, left.g }, sg2 = { right.g - left.g, right.g - left.g };
@@ -2548,6 +2637,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				}
 			}
 		}
+#endif
 		int32_t trs[260], tgs[260], tbs[260], tas[260], srs[260], sgs[260], sbs[260];
 		if (decoded) {
 			// Texels four at a time; lanes past the last pixel read texel 0.
@@ -2684,12 +2774,24 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 }
 
 static __attribute__((noinline)) void renderPolygonPlain(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
-	drawPolygon(nds, p, bandTop, bandBottom, false);
+	drawPolygon(nds, p, bandTop, bandBottom, false, false);
 }
 
 static __attribute__((noinline)) void renderPolygonByW(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
-	drawPolygon(nds, p, bandTop, bandBottom, true);
+	drawPolygon(nds, p, bandTop, bandBottom, true, false);
 }
+
+#if defined(FUSED_COPY)
+static __attribute__((noinline, target("fpu=neon-vfpv4"))) void renderPolygonFused(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
+	drawPolygon(nds, p, bandTop, bandBottom, false, true);
+}
+
+// The copy takes VFPv4 and NEON (Linux's HWCAP_VFPv4 and HWCAP_NEON).
+static bool fusedOk(void) {
+	unsigned long const hwcap = getauxval(AT_HWCAP);
+	return (hwcap & (1ul << 16)) && (hwcap & (1ul << 12));
+}
+#endif
 
 // Draws a polygon's lines from bandTop to bandBottom, with the products where every vertex has the
 // same W, a power of two (a 0 counting as 1, as edgeEnd takes it).
@@ -2701,9 +2803,15 @@ static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop,
 	int32_t const w = p->v[0].w ? p->v[0].w : 1;
 	if (sameW && w > 0 && !(w & (w - 1))) {
 		renderPolygonByW(nds, p, bandTop, bandBottom);
-	} else {
-		renderPolygonPlain(nds, p, bandTop, bandBottom);
+		return;
 	}
+#if defined(FUSED_COPY)
+	if (fusedOk()) {
+		renderPolygonFused(nds, p, bandTop, bandBottom);
+		return;
+	}
+#endif
+	renderPolygonPlain(nds, p, bandTop, bandBottom);
 }
 
 // Auto-sorted translucent polygons draw from the top of the screen down.
