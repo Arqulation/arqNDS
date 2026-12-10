@@ -16,6 +16,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#if defined(__arm__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the drawing code copies little-endian VRAM halfwords as they are"
 #endif
@@ -198,27 +202,73 @@ static uint32_t paletteColor(struct NDS* nds, bool b, unsigned index, unsigned p
 
 typedef uint32_t u32x4 __attribute__((vector_size(16)));
 
+// On 32-bit ARM the helpers are NEON's own instructions: there GCC builds each comparison's mask
+// with a select between two constants, and copies four lanes to or from memory through the stack.
+#if defined(__arm__) && defined(__ARM_NEON)
+#define NEON32 1
+#endif
+
 static inline u32x4 pick(u32x4 mask, u32x4 a, u32x4 b) {
+#ifdef NEON32
+	return (u32x4) vbslq_u32((uint32x4_t) mask, (uint32x4_t) a, (uint32x4_t) b);
+#else
 	return (a & mask) | (b & ~mask);
+#endif
 }
 
 // Comparisons give all-ones lanes where they hold.
 static inline u32x4 nonzero(u32x4 v) {
+#ifdef NEON32
+	return (u32x4) vtstq_u32((uint32x4_t) v, (uint32x4_t) v);
+#else
 	return (u32x4) (v != 0);
+#endif
+}
+
+// The lanes with any of the bits of m.
+static inline u32x4 anySet(u32x4 v, uint32_t m) {
+#ifdef NEON32
+	return (u32x4) vtstq_u32((uint32x4_t) v, vdupq_n_u32(m));
+#else
+	return nonzero(v & m);
+#endif
 }
 
 static inline u32x4 equal(u32x4 v, uint32_t n) {
+#ifdef NEON32
+	return (u32x4) vceqq_u32((uint32x4_t) v, vdupq_n_u32(n));
+#else
 	return (u32x4) (v == n);
+#endif
 }
 
 static inline u32x4 load4(const uint32_t* p) {
+#ifdef NEON32
+	return (u32x4) vld1q_u32(p);
+#else
 	u32x4 v;
 	memcpy(&v, p, sizeof(v));
 	return v;
+#endif
 }
 
+#ifdef NEON32
+static inline void store4(uint32_t* p, u32x4 v) {
+	vst1q_u32(p, (uint32x4_t) v);
+}
+#else
+// A macro, so the copy is from the caller's own vector as before.
+#define store4(p, v) memcpy((p), &(v), sizeof(v))
+#endif
+
 static inline u32x4 widen4(const uint8_t* p) {
+#ifdef NEON32
+	uint32_t w;
+	memcpy(&w, p, sizeof(w));
+	return (u32x4) vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(w)))));
+#else
 	return (u32x4) { p[0], p[1], p[2], p[3] };
+#endif
 }
 
 typedef uint16_t u16x8 __attribute__((vector_size(16)));
@@ -234,7 +284,12 @@ static inline u32x4 blend4(u32x4 a, u32x4 b, u32x4 fa, u32x4 fb) {
 	u32x4 out = { 0, 0, 0, 0 };
 	for (int s = 0; s < 18; s += 6) {
 		u32x4 c = (mul16((a >> s) & 63, fa) + mul16((b >> s) & 63, fb)) >> 4;
+#ifdef NEON32
+		// c is below 2^31, so as unsigned the least of it and 63.
+		out |= (u32x4) vminq_u32((uint32x4_t) c, vdupq_n_u32(63)) << s;
+#else
 		out |= pick((u32x4) ((i32x4) c > 63), (u32x4) { 63, 63, 63, 63 }, c) << s;
+#endif
 	}
 	return out;
 }
@@ -253,13 +308,19 @@ static inline u32x4 brighten4(u32x4 a, uint32_t evy, bool up) {
 static inline void fill4(uint32_t* line, uint32_t value) {
 	u32x4 const v = { value, value, value, value };
 	for (int x = 0; x < 256; x += 4) {
-		memcpy(line + x, &v, sizeof(v));
+		store4(line + x, v);
 	}
 }
 
 // Whether every lane is set.
 static inline bool all4(u32x4 v) {
+#ifdef NEON32
+	uint32x2_t m = vpmin_u32(vget_low_u32((uint32x4_t) v), vget_high_u32((uint32x4_t) v));
+	m = vpmin_u32(m, m);
+	return vget_lane_u32(m, 0) == ~0u;
+#else
 	return (v[0] & v[1] & v[2] & v[3]) == ~0u;
+#endif
 }
 
 static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line, uint32_t* out) {
@@ -410,9 +471,9 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 		for (int px = 0; px < 256; px += 4) {
 			u32x4 const v = load4(c + px);
 			u32x4 const rgb = (v & 31) << 1 | ((v >> 5) & 31) << 7 | ((v >> 10) & 31) << 13;
-			u32x4 const shown = nonzero(v & 0x8000);
+			u32x4 const shown = anySet(v, 0x8000);
 			u32x4 const result = (rgb | (uint32_t) PX_OPAQUE) & shown;
-			memcpy(out + px, &result, sizeof(result));
+			store4(out + px, result);
 		}
 		return;
 	}
@@ -513,7 +574,7 @@ static void bg3d(struct NDS* nds, struct Engine2D* e, int line, uint32_t* out, i
 			u32x4 const p = load4(src + px);
 			u32x4 const alpha = (p >> 24) & 0x1F;
 			u32x4 const v = ((uint32_t) (PX_OPAQUE | PX_3D) | alpha << (uint32_t) PX_ALPHA_SHIFT | (p & (uint32_t) PX_RGB)) & nonzero(alpha);
-			memcpy(out + px, &v, sizeof(v));
+			store4(out + px, v);
 		}
 		return;
 	}
@@ -897,7 +958,7 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		u32x4 found0 = zero, found1 = zero;
 		u32x4 const obj = load4(l->obj + x);
 		u32x4 const objPriority = widen4(l->objPriority + x);
-		u32x4 const objShown = objOn ? nonzero(w & 0x10) & nonzero(obj & (uint32_t) PX_OPAQUE) : zero;
+		u32x4 const objShown = objOn ? anySet(w, 0x10) & anySet(obj, (uint32_t) PX_OPAQUE) : zero;
 		// The layers below the second don't show: once all four pixels have both, the rest are
 		// left out.
 		for (int k = 0; k < candidates; ++k) {
@@ -908,7 +969,7 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 				there = objShown & equal(objPriority, priorityOf[k]);
 			} else {
 				candidate = load4(l->bg[layer] + x);
-				there = nonzero(w & (1u << layer)) & nonzero(candidate & (uint32_t) PX_OPAQUE);
+				there = anySet(w, 1u << layer) & anySet(candidate, (uint32_t) PX_OPAQUE);
 			}
 			u32x4 const asTop = there & ~found0;
 			u32x4 const asSecond = there & found0 & ~found1;
@@ -923,14 +984,14 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 				break;
 			}
 		}
-		u32x4 const effects = nonzero(w & 0x20);
+		u32x4 const effects = anySet(w, 0x20);
 		// Semi-transparent and bitmap OBJs blend whatever the effect selected.
-		u32x4 const objBlend = effects & equal(topLayer, 4) & nonzero(top & (uint32_t) (PX_SEMI | PX_BITMAP)) & secondTarget;
+		u32x4 const objBlend = effects & equal(topLayer, 4) & anySet(top, (uint32_t) (PX_SEMI | PX_BITMAP)) & secondTarget;
 		// 3D over a 2nd target blends by its own alpha, EVA=A/2 and EVB=16-A/2 (GBATEK "DS 3D Final
 		// 2D Output", which gives this as probable).
-		u32x4 const blend3d = effects & ~objBlend & nonzero(top & (uint32_t) PX_3D) & secondTarget;
+		u32x4 const blend3d = effects & ~objBlend & anySet(top, (uint32_t) PX_3D) & secondTarget;
 		u32x4 const special = effects & ~objBlend & ~blend3d & topTarget;
-		u32x4 const bitmap = objBlend & nonzero(top & (uint32_t) PX_BITMAP);
+		u32x4 const bitmap = objBlend & anySet(top, (uint32_t) PX_BITMAP);
 		u32x4 fa = zero + eva, fb = zero + evb;
 		fa = pick(bitmap, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0xF) + 1, fa);
 		fa = pick(blend3d, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0x1F) >> 1, fa);
@@ -941,7 +1002,7 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		if (effect >= 2) {
 			color = pick(special, brighten4(top, evy, effect == 2), color);
 		}
-		memcpy(out + x, &color, sizeof(color));
+		store4(out + x, color);
 	}
 }
 
@@ -951,7 +1012,7 @@ static void toRgb888(const uint32_t* line, uint32_t* out) {
 		u32x4 const c = load4(line + x);
 		u32x4 const r = c & 63, g = (c >> 6) & 63, b = (c >> 12) & 63;
 		u32x4 const v = 0xFF000000u | (r << 2 | r >> 4) << 16 | (g << 2 | g >> 4) << 8 | (b << 2 | b >> 4);
-		memcpy(out + x, &v, sizeof(v));
+		store4(out + x, v);
 	}
 }
 
@@ -966,7 +1027,7 @@ static void masterBright(const struct Engine2D* e, uint32_t* line) {
 	}
 	for (int x = 0; x < 256; x += 4) {
 		u32x4 const v = brighten4(load4(line + x), factor, mode == 1);
-		memcpy(line + x, &v, sizeof(v));
+		store4(line + x, v);
 	}
 }
 
@@ -1075,7 +1136,7 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		for (int x = 0; x < 256; x += 4) {
 			u32x4 const c = { vramLine[x], vramLine[x + 1], vramLine[x + 2], vramLine[x + 3] };
 			u32x4 const v = (c & 31) << 1 | ((c >> 5) & 31) << 7 | ((c >> 10) & 31) << 13;
-			memcpy(a + x, &v, sizeof(v));
+			store4(a + x, v);
 		}
 		break;
 	default:
