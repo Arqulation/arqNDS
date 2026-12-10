@@ -52,7 +52,7 @@ runs (`ndsrun --time-from 1500`): in Fast mode on the four big cores, 0.5 to 3.2
 every game; on the four little ones (Cortex-A55 at 1.8 GHz, as in the cheaper handhelds), 1.9 to
 10.5, and no game goes past 16.7 in as many as one frame in twenty. Exact mode on the big cores
 takes 1.7 to 22.6. Built for 32-bit ARM, on another handheld's Cortex-A55 cores (1.8 GHz), five games
-timed take 7.1 to 12.9, 16 to 27% more than the 64-bit build there.
+timed take 6.2 to 12.6, 12 to 18% more than the 64-bit build there.
 
 ## Building
 
