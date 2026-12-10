@@ -36,6 +36,7 @@
 //   --time-from F          the same, counting only frames from F on (past a game's start)
 //                          Both also give the processor time per frame: this thread's (the CPUs and
 //                          what runs with them) and the whole program's (with the drawing threads).
+//   --frame-skip N         draws one frame in N + 1: --hash and --ppm-every give only frames drawn
 
 static double clockMilliseconds(clockid_t clock) {
 	struct timespec t;
@@ -200,6 +201,7 @@ int main(int argc, char** argv) {
 	const char* blow = NULL;
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
 	long timeFrom = 0;
+	int frameSkip = 0;
 	int language = NDS_LANGUAGE_AUTO;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
@@ -253,6 +255,8 @@ int main(int argc, char** argv) {
 			status = true;
 		} else if (!strcmp(argv[i], "--fast")) {
 			fast = true;
+		} else if (!strcmp(argv[i], "--frame-skip") && i + 1 < argc) {
+			frameSkip = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
@@ -415,6 +419,11 @@ int main(int argc, char** argv) {
 			threadStart = clockMilliseconds(CLOCK_THREAD_CPUTIME_ID);
 			processStart = clockMilliseconds(CLOCK_PROCESS_CPUTIME_ID);
 		}
+		// With frame skipping, frames from the first on are drawn every frameSkip + 1.
+		bool const drawn = frameSkip <= 0 || (f - first) % (frameSkip + 1) == 0;
+		if (frameSkip > 0) {
+			ndsSkipFrame(nds, !drawn, (f + 1 - first) % (frameSkip + 1) != 0);
+		}
 		double const start = times ? milliseconds() : 0;
 		ndsRunFrame(nds);
 		if (times && f >= timeFrom) {
@@ -424,10 +433,10 @@ int main(int argc, char** argv) {
 			fwrite(nds->audio, 4, (size_t) nds->audioCount, wav);
 			wavBytes += (uint32_t) nds->audioCount * 4;
 		}
-		if (hash) {
+		if (hash && drawn) {
 			printf("%ld %016llx\n", f, (unsigned long long) hashScreens(nds));
 		}
-		if (every && prefix && (f + 1) % every == 0) {
+		if (every && prefix && (f + 1) % every == 0 && drawn) {
 			writePpm(nds, prefix, (unsigned) (f + 1));
 		}
 	}

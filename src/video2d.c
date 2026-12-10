@@ -72,6 +72,8 @@ static _Thread_local struct Line lines[2];
 // in turn with them (video2dWrite).
 struct LineJob {
 	int line;
+	// Frame skipping: the line isn't drawn, but the writes before it are made as for any other.
+	bool skip;
 	// The 3D engine's frame count and buffer, and where each engine's log of writes was, when it was
 	// queued.
 	uint32_t frame3d;
@@ -1296,7 +1298,7 @@ static void* drawThread(void* argument) {
 		if (shares == 1) {
 			applyWrites(queue.nds, engine, job->writes[engine]);
 		}
-		if (job->line % shares == share && !skipLine(queue.nds, engine, job)) {
+		if (!job->skip && job->line % shares == share && !skipLine(queue.nds, engine, job)) {
 			if (engine) {
 				drawEngineB(queue.nds, job);
 			} else {
@@ -1451,6 +1453,13 @@ void video2dFrameStart(struct NDS* nds) {
 	nds->capturing = nds->dispcapcnt & 0x80000000u;
 }
 
+// Frame skipping: this frame's lines are left undrawn, but for a capture's (LineJob.skip).
+static bool skipping;
+
+void video2dSkip(bool skip) {
+	skipping = skip;
+}
+
 void video2dRenderLine(struct NDS* nds, int line) {
 	struct LineJob job;
 	job.line = line;
@@ -1476,9 +1485,17 @@ void video2dRenderLine(struct NDS* nds, int line) {
 			en->bgyNow[i] += en->bgpd[i];
 		}
 	}
+	// A line left undrawn leaves its screen line, and the key it was drawn with, as they were. It is
+	// still queued, so that the engine's thread makes the writes logged before it as it would.
+	job.skip = skipping && !job.capturing;
+	if (!job.skip) {
+		gpu3dNeed(nds);
+	}
 	if (!queue.enabled) {
 		video2dSync(nds);
-		drawLine(nds, &job);
+		if (!job.skip) {
+			drawLine(nds, &job);
+		}
 		return;
 	}
 	if (!queue.started) {
@@ -1495,7 +1512,9 @@ void video2dRenderLine(struct NDS* nds, int line) {
 			}
 			atomic_store(&queue.quit, false);
 			queue.enabled = false;
-			drawLine(nds, &job);
+			if (!job.skip) {
+				drawLine(nds, &job);
+			}
 			return;
 		}
 		queue.started = true;

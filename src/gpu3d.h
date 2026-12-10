@@ -21,6 +21,12 @@ void gpu3dWrite(struct NDS*, uint32_t address, uint32_t value, int size);
 void gpu3dFifoDma(struct NDS*, uint32_t source, int32_t step, uint32_t count);
 void gpu3dVBlank(struct NDS*);
 void gpu3dRender(struct NDS*);
+// Frame skipping: whether the next frame's lines will be left undrawn. A 3D frame gpu3dRender sets up
+// for it is then drawn only if something needs it: gpu3dNeed, before a line is drawn and when a
+// capture (which draws its frame) is asked for, or anything that syncs with the render (gpu3dSync).
+// It comes out as it would have at line 214, as nothing it reads changes until then without a sync.
+void gpu3dSkipNext(struct NDS*, bool skip);
+void gpu3dNeed(struct NDS*);
 // Waits for a frame still rendering: before anything it reads changes, and before its output is used.
 void gpu3dSync(struct NDS*);
 // Waits for the geometry engine's thread to run the commands sent so far: before the CPU reads what

@@ -38,6 +38,7 @@ static bool dsiTitle;
 
 static struct retro_core_option_v2_category optionCategories[] = {
 	{ "system", "System", "The console: how it is emulated." },
+	{ "system_performance", "System: Performance", "Leaving frames undrawn to keep up." },
 	{ "video", "Video", "Where the two screens go." },
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
 	{ NULL, NULL, NULL },
@@ -61,6 +62,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What is in the GBA slot for DS games. A Rumble Pak shakes the controller when a game that knows it "
 		"switches its motor. Applies on Restart.",
 		NULL, "system", { { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { NULL, NULL } }, "empty" },
+	{ "arq_nds_frame_skip", "Frame Skip", NULL,
+		"Leaves frames undrawn to keep up: Auto when the sound is about to run short, or this many after each "
+		"frame drawn. The game itself runs exactly the same, so netplay and replays are unaffected.",
+		NULL, "system_performance", { { "Off", NULL }, { "Auto", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { NULL, NULL } },
+		"Off" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them.",
 		NULL, "video",
@@ -94,6 +100,40 @@ static int language(void) {
 		{ "spanish", NDS_LANGUAGE_SPANISH }, { "chinese", NDS_LANGUAGE_CHINESE },
 	};
 	return optionChoice(environ_cb, "arq_nds_language", choices, sizeof(choices) / sizeof(choices[0]), NDS_LANGUAGE_AUTO);
+}
+
+// Frame skipping: the option (0 off, -1 Auto, else frames left undrawn after each drawn), what the
+// frontend says of its sound buffer (for Auto), and the frames left undrawn in a row.
+static int frameSkip, skipRun;
+static bool soundActive, soundShort, canDupe;
+static unsigned soundFull;
+
+static void soundBufferStatus(bool active, unsigned occupancy, bool underrunLikely) {
+	soundActive = active;
+	soundFull = occupancy;
+	soundShort = underrunLikely;
+}
+
+static void readFrameSkip(void) {
+	const char* value = optionValue(environ_cb, "arq_nds_frame_skip");
+	int n = !value || !strcmp(value, "Off") ? 0 : !strcmp(value, "Auto") ? -1 : atoi(value);
+	if (n != frameSkip) {
+		struct retro_audio_buffer_status_callback status = { n < 0 ? soundBufferStatus : NULL };
+		if (!environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, &status) && n < 0) {
+			n = 0;
+		}
+		soundActive = false;
+		skipRun = 0;
+	}
+	frameSkip = n;
+}
+
+// Whether to leave a frame undrawn after `run` in a row were, for frameSkip.
+static bool skipAfter(int run) {
+	if (frameSkip < 0) {
+		return soundActive && (soundShort || soundFull <= 33) && run < 3;
+	}
+	return run < frameSkip;
 }
 
 static bool rumblePak(void) {
@@ -569,6 +609,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
 		return false;
 	}
+	bool dupe = false;
+	canDupe = environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &dupe) && dupe;
 	size_t n9 = 0, n7 = 0, nf = 0, nr = 0;
 	uint8_t* bios9 = systemFile("bios9.bin", &n9);
 	uint8_t* bios7 = systemFile("bios7.bin", &n7);
@@ -690,6 +732,11 @@ void retro_unload_game(void) {
 	}
 	rumbling = false;
 	micClose();
+	if (frameSkip < 0) {
+		struct retro_audio_buffer_status_callback status = { NULL };
+		environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, &status);
+	}
+	frameSkip = skipRun = 0;
 	ndsDestroy(nds);
 	nds = NULL;
 }
@@ -755,10 +802,19 @@ void retro_run(void) {
 	ndsSetTouch(nds, touching, tx, ty);
 	micOpen();
 	feedMicrophone(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) != 0);
+	readFrameSkip();
+	bool const skip = frameSkip && skipAfter(skipRun);
+	skipRun = skip ? skipRun + 1 : 0;
+	// The next frame is guessed from what this one does: right or wrong, the game runs the same.
+	ndsSkipFrame(nds, skip, frameSkip && skipAfter(skipRun));
 	ndsRunFrame(nds);
 	updateRumble();
-	compose();
-	video_cb(out, outW, outH, outW * sizeof(uint32_t));
+	if (skip && canDupe && outW == oldW && outH == oldH) {
+		video_cb(NULL, outW, outH, outW * sizeof(uint32_t));
+	} else {
+		compose();
+		video_cb(out, outW, outH, outW * sizeof(uint32_t));
+	}
 	if (nds->audioCount) {
 		audio_batch_cb(nds->audio, (size_t) nds->audioCount);
 	}

@@ -190,6 +190,12 @@ void videoWriteRegister(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) 
 	case 0x066:
 		if (!b) {
 			merge32(&nds->dispcapcnt, (uint32_t) v << ((r & 2) * 8), (uint32_t) (mask & (r == 0x64 ? 0x1F1F : 0xEF3F)) << ((r & 2) * 8));
+			// A capture draws its frame, the next: a 3D frame left waiting for that frame, as it was
+			// to be skipped, starts now. That's the one waiting from line 214 on (gpu3dRender); before
+			// it, the one waiting is this frame's.
+			if ((nds->dispcapcnt & 0x80000000u) && nds->vcount >= 214) {
+				gpu3dNeed(nds);
+			}
 		}
 		return;
 	case 0x068:

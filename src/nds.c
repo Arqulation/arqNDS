@@ -604,6 +604,11 @@ int64_t ndsBusyNanos(void) {
 	return busyNanos + (nanosNow() - runStart);
 }
 
+void ndsSkipFrame(struct NDS* nds, bool skip, bool skipNext) {
+	video2dSkip(skip);
+	gpu3dSkipNext(nds, skipNext);
+}
+
 void ndsRunFrame(struct NDS* nds) {
 	runStart = nanosNow();
 	nds->frameDone = false;

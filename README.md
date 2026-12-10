@@ -102,9 +102,12 @@ game is closed.
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's
-language and what is in the GBA slot (nothing, or a Rumble Pak) under System, the screens' layout and
-the gap between them under Video, the stick's cursor and the microphone under Input. With the language
-on Auto, a DSi title made only for other regions gets its region's language.
+language and what is in the GBA slot (nothing, or a Rumble Pak) under System, frame skipping under
+System: Performance, the screens' layout and the gap between them under Video, the stick's cursor and
+the microphone under Input. With the language on Auto, a DSi title made only for other regions gets its
+region's language. Frame skipping leaves frames undrawn (Auto when the sound is about to run short, or
+one to three after each frame drawn) and nothing else: the game runs exactly as it would, and the frames
+drawn are the same.
 
 ## Sources
 

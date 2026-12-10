@@ -438,6 +438,11 @@ bool ndsLoadGame(struct NDS*, const uint8_t* rom, size_t size);
 // Starts the game as the firmware would have left it (direct boot).
 void ndsReset(struct NDS*);
 void ndsRunFrame(struct NDS*);
+// Frame skipping, set before each ndsRunFrame: whether this frame's screens are left as they were
+// (a display capture's lines are drawn anyway), and whether the next one is likely to be too, so that
+// the 3D frame drawn for it at line 214 waits until a line needs it. The machine runs the same
+// either way; a guess that turns out wrong only costs time.
+void ndsSkipFrame(struct NDS*, bool skip, bool skipNext);
 void ndsSetKeys(struct NDS*, uint16_t keys, uint16_t extKeys);
 void ndsSetTouch(struct NDS*, bool touching, int x, int y);
 // What the microphone hears during the next frame: mono signed 16-bit samples at NDS_MIC_RATE, given
@@ -649,6 +654,7 @@ int ndsIdleYields(void);
 void video2dForget(struct NDS*);
 void video2dReset(struct NDS*);
 void video2dFrameStart(struct NDS*);
+void video2dSkip(bool skip);
 void video2dWindowLine(struct NDS*, int line);
 
 void spiWrite(struct NDS*, uint8_t value);

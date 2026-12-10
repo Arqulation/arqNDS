@@ -108,6 +108,11 @@ struct RenderThread {
 	bool started;
 	bool pending;
 	bool quit;
+	// Frame skipping (gpu3dSkipNext): the next frame is left undrawn, and a frame gpu3dRender set up
+	// for it waits, deferred, until a line is drawn or anything else needs it. Only the CPUs' thread
+	// uses these.
+	bool deferNext;
+	bool deferred;
 	// Set while a frame renders, for the 2D engines' thread, which waits for it (gpu3dFrameLine).
 	atomic_bool busy;
 	// The buffer it draws into.
@@ -3407,8 +3412,19 @@ static void* renderThread(void* argument) {
 	return NULL;
 }
 
+static void startRender(struct NDS* nds);
+// Whether the frame gpu3dRender sets up waits (frame skipping): when the next frame is to be skipped,
+// but not if it captures, as a capture draws its lines. DISPCAPCNT's enable set at line 214 is for the
+// next frame, as a capture clears it at line 191.
+static bool deferring(struct NDS* nds) {
+	return nds->gpu3d->thread->deferNext && !(nds->dispcapcnt & 0x80000000u);
+}
+
 void gpu3dSync(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
+	if (g->thread->deferred) {
+		startRender(nds);
+	}
 	if (!g->inFlight) {
 		return;
 	}
@@ -3468,6 +3484,8 @@ void gpu3dRender(struct NDS* nds) {
 	g->cpuMatricesRead = false;
 	readDebug3d();
 	if (!(nds->powcnt1 & 4)) {
+		// A deferred frame would be cleared here, as it is.
+		t->deferred = false;
 		gpu3dSync(nds);
 		video2dSync(nds);
 		memset(g->target ? g->frame2 : g->frame, 0, sizeof(g->frame));
@@ -3495,8 +3513,14 @@ void gpu3dRender(struct NDS* nds) {
 	int const buffer = g->geometry ^ 1;
 	int const count = g->polyCount[buffer];
 	if (g->lastValid && !debug3d.dump && count == g->lastCount && g->manualSort[buffer] == g->lastSort && nds->vramMaps == g->lastMaps && !memcmp(&r, &g->lastR, sizeof(r)) && !memcmp(g->polys[buffer], g->lastPolys, (size_t) count * sizeof(struct Polygon))) {
+		// A deferred frame like this one, for a frame that will be drawn, starts now as it would have.
+		if (t->deferred && !deferring(nds)) {
+			startRender(nds);
+		}
 		return;
 	}
+	// A deferred frame no line drew is replaced by this one.
+	t->deferred = false;
 	gpu3dSync(nds);
 	g->r = r;
 	g->lastR = g->r;
@@ -3512,6 +3536,18 @@ void gpu3dRender(struct NDS* nds) {
 	g->out = g->target ? g->frame2 : g->frame;
 	g->r.buffer = buffer;
 	g->r.frame = nds->frame;
+	if (deferring(nds)) {
+		t->deferred = true;
+		return;
+	}
+	startRender(nds);
+}
+
+// Draws the frame gpu3dRender set up: on the render thread, or here without one.
+static void startRender(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	struct RenderThread* t = g->thread;
+	t->deferred = false;
 	if (!t->enabled) {
 		renderFrame(nds);
 		return;
@@ -3536,6 +3572,16 @@ void gpu3dRender(struct NDS* nds) {
 	pthread_cond_broadcast(&t->cond);
 	pthread_mutex_unlock(&t->mutex);
 	g->inFlight = true;
+}
+
+void gpu3dSkipNext(struct NDS* nds, bool skip) {
+	nds->gpu3d->thread->deferNext = skip;
+}
+
+void gpu3dNeed(struct NDS* nds) {
+	if (nds->gpu3d->thread->deferred) {
+		startRender(nds);
+	}
 }
 
 const uint32_t* gpu3dFrameLine(struct NDS* nds, int line, int buffer) {
