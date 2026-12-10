@@ -1,0 +1,576 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
+#include "gpu.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "finish.frag.h"
+#include "full.vert.h"
+#include "rear.frag.h"
+#include "opaque.frag.h"
+#include "scene.frag.h"
+#include "scene.vert.h"
+
+enum {
+	WIDTH = 256,
+	HEIGHT = 192,
+	// The textures' atlas, and how many it holds at most (half its table's slots).
+	ATLAS = 2048,
+	SLOTS = 4096,
+	SHELVES = ATLAS / 8,
+	// The most texels a texture has (1024 by 1024).
+	TEXELS = 1024 * 1024,
+	// The polygons, their corners and their lines go to scene.vert as a texture of two-word texels, 1024
+	// four-word words a row: room for every polygon (2048) with ten corners and all 192 lines.
+	DATA_ROW = 1024 * 16,
+	DATA_ROWS = 160,
+};
+
+// A polygon as scene.vert and scene.frag read it: its attributes, texture parameters and texture's place in the
+// atlas (x | y << 16); its count of corners, its flags (S_*) and where its corners start (in units of
+// four words, from bit 8); its first and last line; and the least of its corners' depths.
+struct Shape {
+	uint32_t attr, texParam, origin, info;
+	int32_t minY, maxY;
+	uint32_t depthBase, unused;
+};
+
+enum { S_TEXTURED = 1 << 4, S_SMALL = 1 << 5, S_LINE = 1 << 6 };
+
+// A polygon's corner as scene.vert reads it: its position (x in the low 16 bits, y in the high), its
+// depth above its polygon's least, its 1/W, and its color and texture coordinates times 1/W.
+struct Point {
+	uint32_t position;
+	float depth, iw, r, g, b, s, t;
+};
+
+// Push constants, as the shaders have them.
+struct SceneConstants {
+	uint32_t toon[16];
+	uint32_t disp3dcnt;
+	uint32_t alphaRef;
+	int32_t scale;
+	// Where the list of lines starts, in units of four words.
+	uint32_t lines;
+};
+
+struct RearConstants {
+	uint32_t clearColor;
+	uint32_t rearDepth;
+	uint32_t clearOffset;
+	uint32_t disp3dcnt;
+	int32_t scale;
+};
+
+struct FinishConstants {
+	uint32_t edge[4];
+	uint32_t disp3dcnt;
+	uint32_t clearColor;
+	uint32_t rearDepth;
+	uint32_t fogColor;
+	int32_t scale;
+};
+
+// A texture in the atlas: by its parameters but the repeat and flip bits, and its palette, with the
+// stamp of what it was decoded from (gpu3dTextureStamp).
+struct Slot {
+	bool used;
+	uint32_t key;
+	uint32_t palette;
+	uint64_t stamp;
+	uint16_t x, y;
+};
+
+// The atlas is filled a row of shelves at a time, each as tall as its textures.
+struct Shelf {
+	int y, height, x;
+};
+
+struct Gpu {
+	GfxDevice* device;
+	int scale;
+	GfxProgram* scene;
+	GfxProgram* opaque;
+	GfxProgram* rear;
+	GfxProgram* finish;
+	struct GfxState sceneState, opaqueState, rearState;
+	// The render's pixels (ds.glsl's two words), at scale; the frame at 1x, and where it's read back.
+	GfxTexture* state;
+	// The render's depth, for the polygons drawn without reading the state (opaque.frag).
+	GfxTexture* depth;
+	GfxTexture* out;
+	GfxReadback* readback;
+	GfxTexture* atlas;
+	GfxTexture* fog;
+	GfxTexture* bitmap;
+	struct Slot slots[SLOTS];
+	int slotCount;
+	struct Shelf shelves[SHELVES];
+	int shelfCount, shelfTop;
+	uint8_t* texels;
+	uint8_t fogSent[0x8000];
+	bool fogValid;
+	uint32_t* bitmapWords;
+	uint16_t* bitmapColors;
+	uint16_t* bitmapDepths;
+	// The frame's polygons, their corners and the lines they cover (struct Shape, then struct Point,
+	// then a word for each line: the polygon from bit 8 and the line), and the texture they go in.
+	GfxTexture* data;
+	void* shapes;
+	size_t shapeCapacity;
+	// The polygons' lines in runs, each drawn with opaque.frag or with scene.frag (fetch).
+	struct Run* runs;
+	int runCount, runCapacity;
+	// Whether a frame drawn has yet to be read back (finish).
+	bool drawn;
+	// NDS_GPU_PROFILE: time in draw and waiting in finish, in nanoseconds, frames, and the polygons and
+	// lines drawn.
+	bool profile;
+	uint64_t drawTime, waitTime, frames, lineCount, polygonCount;
+	// NDS_GPU_DUMP: the frame whose pixels go into gpu-state.bin, or -1.
+	int64_t dumpFrame;
+};
+
+static uint64_t nanoseconds(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t) t.tv_sec * 1000000000u + (uint64_t) t.tv_nsec;
+}
+
+// A run of polygons' lines (from first, count of them) drawn alike: opaque, or reading the target.
+struct Run {
+	int first, count;
+	bool fetch;
+};
+
+// ---- Textures
+
+static void atlasClear(struct Gpu* G) {
+	memset(G->slots, 0, sizeof(G->slots));
+	G->slotCount = 0;
+	G->shelfCount = 0;
+	G->shelfTop = 0;
+}
+
+// Room for a texture in the atlas, or false when it's full.
+static bool place(struct Gpu* G, int width, int height, int* x, int* y) {
+	for (int i = 0; i < G->shelfCount; ++i) {
+		struct Shelf* s = &G->shelves[i];
+		if (s->height == height && s->x + width <= ATLAS) {
+			*x = s->x;
+			*y = s->y;
+			s->x += width;
+			return true;
+		}
+	}
+	if (G->shelfTop + height > ATLAS || G->shelfCount == SHELVES) {
+		return false;
+	}
+	G->shelves[G->shelfCount++] = (struct Shelf) { G->shelfTop, height, width };
+	*x = 0;
+	*y = G->shelfTop;
+	G->shelfTop += height;
+	return true;
+}
+
+static void upload(struct Gpu* G, struct NDS* nds, const struct Slot* s, uint32_t param) {
+	int const width = 8 << ((param >> 20) & 7), height = 8 << ((param >> 23) & 7);
+	gpu3dTexels(nds, param, s->palette, G->texels);
+	gfxUploadTexture(G->device, G->atlas, s->x, s->y, width, height, G->texels, 0);
+}
+
+// Where a polygon's texture is in the atlas (x | y << 16), decoded and sent if it isn't there as it is
+// now. False when the atlas has no room.
+static bool textureAt(struct Gpu* G, struct NDS* nds, uint32_t param, uint32_t palette, uint32_t* origin) {
+	uint32_t const key = param & 0x3FF0FFFFu;
+	uint64_t const stamp = gpu3dTextureStamp(nds, param, palette);
+	uint32_t const hash = (key * 0x9E3779B1u) ^ (palette * 0x85EBCA6Bu);
+	for (uint32_t i = 0; i < SLOTS; ++i) {
+		struct Slot* s = &G->slots[(hash + i) & (SLOTS - 1)];
+		if (s->used && (s->key != key || s->palette != palette)) {
+			continue;
+		}
+		if (!s->used) {
+			int x, y;
+			int const width = 8 << ((param >> 20) & 7), height = 8 << ((param >> 23) & 7);
+			if (G->slotCount >= SLOTS / 2 || !place(G, width, height, &x, &y)) {
+				return false;
+			}
+			*s = (struct Slot) { true, key, palette, stamp, (uint16_t) x, (uint16_t) y };
+			G->slotCount++;
+			upload(G, nds, s, param);
+		} else if (s->stamp != stamp) {
+			s->stamp = stamp;
+			upload(G, nds, s, param);
+		}
+		*origin = (uint32_t) s->x | (uint32_t) s->y << 16;
+		return true;
+	}
+	return false;
+}
+
+// ---- Polygons
+
+// Room for size bytes at *buffer.
+static bool room(void** buffer, size_t* capacity, size_t size) {
+	if (size <= *capacity) {
+		return true;
+	}
+	size_t const more = size + size / 2;
+	void* b = realloc(*buffer, more);
+	if (!b) {
+		return false;
+	}
+	*buffer = b;
+	*capacity = more;
+	return true;
+}
+
+// The polygon's 1x lines on the screen, from the first to the last that gpu3d.c's drawPolygon draws
+// (the bottom one left out for "small" polygons), or none.
+static int linesOf(const struct Polygon* p, bool small, int* top) {
+	int const bottom = small && p->maxY <= HEIGHT - 1 && p->maxY > p->minY ? p->maxY - 1 : p->maxY < HEIGHT - 1 ? p->maxY : HEIGHT - 1;
+	*top = p->minY < 0 ? 0 : p->minY;
+	return bottom >= *top ? bottom - *top + 1 : 0;
+}
+
+// gpu3d.c's drawPolygon's "line" (no area) and "small" (leaves out its right pixels and bottom line).
+static void kind(const struct Polygon* p, uint16_t d3, bool* line, bool* small) {
+	int64_t area = 0;
+	for (int k = 0; k < p->count; ++k) {
+		const struct Vertex* a = &p->v[k];
+		const struct Vertex* b = &p->v[k + 1 < p->count ? k + 1 : 0];
+		area += (int64_t) a->sx * b->sy - (int64_t) b->sx * a->sy;
+	}
+	bool const wire = ((p->attr >> 16) & 0x1F) == 0;
+	*line = area == 0;
+	*small = !*line && ((!p->translucent && !wire && !(d3 & 0x30)) || (p->translucent && !(d3 & 8)));
+}
+
+// The scene's polygons for scene.vert and scene.frag, with their textures in the atlas, and the list
+// of lines they cover. Returns the number of lines, -1 when the atlas has no room for the frame's
+// textures, or -2 when the data texture has none; *bytes is the size of it all in whole rows of the
+// data texture, and *linesAt where the lines start (in units of 16 bytes).
+static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* scene, size_t* bytes, uint32_t* linesAt) {
+	uint16_t const d3 = scene->regs->disp3dcnt;
+	size_t points = 0, lines = 0;
+	for (int i = 0; i < scene->count; ++i) {
+		const struct Polygon* p = scene->order[i];
+		bool line, small;
+		int top;
+		kind(p, d3, &line, &small);
+		points += (size_t) p->count;
+		lines += (size_t) linesOf(p, small, &top);
+	}
+	size_t const head = (size_t) scene->count * sizeof(struct Shape) + points * sizeof(struct Point);
+	*linesAt = (uint32_t) (head / 16);
+	*bytes = (head + lines * 4 + DATA_ROW - 1) / DATA_ROW * DATA_ROW;
+	if (*bytes > (size_t) DATA_ROW * DATA_ROWS) {
+		return -2;
+	}
+	void* runs = G->runs;
+	size_t runBytes = (size_t) G->runCapacity * sizeof(struct Run);
+	if (!room(&G->shapes, &G->shapeCapacity, *bytes ? *bytes : 1) ||
+	    !room(&runs, &runBytes, (size_t) (scene->count ? scene->count : 1) * sizeof(struct Run))) {
+		return -1;
+	}
+	G->runs = runs;
+	G->runCapacity = (int) (runBytes / sizeof(struct Run));
+	G->runCount = 0;
+	struct Shape* shapes = G->shapes;
+	struct Point* point = (struct Point*) (shapes + scene->count);
+	uint32_t* const first = (uint32_t*) ((uint8_t*) G->shapes + head);
+	uint32_t* out = first;
+	uint32_t at = (uint32_t) scene->count * 2;
+	uint32_t lastParam = 0, lastPalette = 0, lastOrigin = 0;
+	bool have = false;
+	for (int i = 0; i < scene->count; ++i) {
+		const struct Polygon* p = scene->order[i];
+		int const n = p->count;
+		uint32_t info = (uint32_t) n | at << 8, origin = 0;
+		if ((d3 & 1) && ((p->texParam >> 26) & 7)) {
+			if (!have || p->texParam != lastParam || p->palette != lastPalette) {
+				if (!textureAt(G, nds, p->texParam, p->palette, &lastOrigin)) {
+					return -1;
+				}
+				lastParam = p->texParam;
+				lastPalette = p->palette;
+				have = true;
+			}
+			origin = lastOrigin;
+			info |= S_TEXTURED;
+		}
+		bool line, small;
+		kind(p, d3, &line, &small);
+		info |= (line ? S_LINE : 0) | (small ? S_SMALL : 0);
+		uint32_t base = UINT32_MAX;
+		int minX = INT32_MAX, maxX = INT32_MIN;
+		for (int k = 0; k < n; ++k) {
+			const struct Vertex* v = &p->v[k];
+			base = v->depth < base ? v->depth : base;
+			minX = v->sx < minX ? v->sx : minX;
+			maxX = v->sx > maxX ? v->sx : maxX;
+		}
+		for (int k = 0; k < n; ++k) {
+			const struct Vertex* v = &p->v[k];
+			double const iw = 1.0 / (v->w ? (double) v->w : 1.0);
+			*point++ = (struct Point) { ((uint32_t) v->sx & 0xFFFF) | (uint32_t) v->sy << 16, (float) (v->depth - base), (float) iw,
+				                        (float) (v->r * iw), (float) (v->g * iw), (float) (v->b * iw), (float) (v->s * iw), (float) (v->t * iw) };
+		}
+		shapes[i] = (struct Shape) { p->attr, p->texParam, origin, info, p->minY, p->maxY, base, 0 };
+		at += (uint32_t) n * 2;
+		// Its lines, but none where it's off the screen's sides.
+		int top;
+		int const count = linesOf(p, small, &top);
+		if (n && maxX >= 0 && minX < WIDTH && count) {
+			// Translucent and shadow polygons, and opaque ones with the depth test for equal, read the target.
+			bool const fetch = p->translucent || ((p->attr >> 4) & 3) == 3 || (p->attr & (1u << 14));
+			struct Run* run = G->runCount ? &G->runs[G->runCount - 1] : NULL;
+			if (!run || run->fetch != fetch) {
+				run = &G->runs[G->runCount++];
+				*run = (struct Run) { (int) (out - first), 0, fetch };
+			}
+			run->count += count;
+			for (int y = top; y < top + count; ++y) {
+				*out++ = (uint32_t) i << 8 | (uint32_t) y;
+			}
+		}
+	}
+	return (int) (out - first);
+}
+
+// ---- Drawing
+
+static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* scene);
+
+static bool draw(void* user, struct NDS* nds, const struct Gpu3dScene* scene) {
+	struct Gpu* G = user;
+	uint64_t const start = G->profile ? nanoseconds() : 0;
+	bool const drew = drawScene(G, nds, scene);
+	if (G->profile) {
+		G->drawTime += nanoseconds() - start;
+		G->frames++;
+	}
+	return drew;
+}
+
+static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* scene) {
+	GfxDevice* D = G->device;
+	const struct RenderRegs* r = scene->regs;
+	uint16_t const d3 = r->disp3dcnt;
+	size_t shapeBytes = 0;
+	uint32_t linesAt = 0;
+	int count = polygons(G, nds, scene, &shapeBytes, &linesAt);
+	if (count == -1) {
+		// Room for this frame's textures alone.
+		atlasClear(G);
+		count = polygons(G, nds, scene, &shapeBytes, &linesAt);
+	}
+	if (count < 0) {
+		return false;
+	}
+	if (count) {
+		gfxUploadTexture(D, G->data, 0, 0, 2048, (int) (shapeBytes / DATA_ROW), G->shapes, 0);
+	}
+	if ((d3 & 0x80) && scene->fogDensity && (!G->fogValid || memcmp(G->fogSent, scene->fogDensity, sizeof(G->fogSent)))) {
+		memcpy(G->fogSent, scene->fogDensity, sizeof(G->fogSent));
+		G->fogValid = true;
+		gfxUploadTexture(D, G->fog, 0, 0, 256, 128, G->fogSent, 0);
+	}
+	if (d3 & 0x4000) {
+		gpu3dRearBitmap(nds, G->bitmapColors, G->bitmapDepths);
+		for (int i = 0; i < 256 * 256; ++i) {
+			G->bitmapWords[i] = G->bitmapColors[i] | (uint32_t) G->bitmapDepths[i] << 16;
+		}
+		gfxUploadTexture(D, G->bitmap, 0, 0, 256, 256, G->bitmapWords, 0);
+	}
+	uint32_t const cd = r->clearDepth & 0x7FFF;
+	uint32_t const rearDepth = cd * 0x200 + ((cd + 1) / 0x8000) * 0x1FF;
+	// The rear plane and the opaque runs in passes that don't read the target, as a tiler draws them in
+	// its tiles; the other runs in passes that do, which on some GPUs wait on each primitive's overlaps.
+	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->state, GFX_DISCARD, false, { 0, 0, 0, 0 } } },
+	                                    .depth = { G->depth, GFX_DISCARD, false, { 0, 0, 0, 0 } } });
+	gfxUse(D, G->rear, &G->rearState);
+	struct RearConstants const rk = { r->clearColor, rearDepth, r->clearOffset, d3, G->scale };
+	gfxConstants(D, &rk, sizeof(rk));
+	gfxBindTexture(D, 1, G->bitmap, (struct GfxSampler) { 0 });
+	gfxDraw(D, 3, 0);
+	bool fetching = false;
+	struct SceneConstants sk = { .disp3dcnt = d3, .alphaRef = r->alphaRef, .scale = G->scale, .lines = linesAt };
+	G->lineCount += (uint64_t) count;
+	G->polygonCount += (uint64_t) scene->count;
+	memcpy(sk.toon, r->toonTable, sizeof(sk.toon));
+	for (int i = 0; i < (count ? G->runCount : 0); ++i) {
+		const struct Run* run = &G->runs[i];
+		if (run->fetch != fetching) {
+			gfxEndPass(D);
+			gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->state, GFX_LOAD, false, { 0, 0, 0, 0 } } },
+			                                    .depth = { G->depth, GFX_LOAD, false, { 0, 0, 0, 0 } }, .fetch = run->fetch });
+			fetching = run->fetch;
+		}
+		gfxUse(D, run->fetch ? G->scene : G->opaque, run->fetch ? &G->sceneState : &G->opaqueState);
+		gfxConstants(D, &sk, sizeof(sk));
+		gfxBindTexture(D, 1, G->atlas, (struct GfxSampler) { 0 });
+		gfxBindTexture(D, 2, G->data, (struct GfxSampler) { 0 });
+		// Six corners a line, for each of the scale's lines in a 1x line.
+		gfxDraw(D, run->count * 6 * G->scale, run->first * 6 * G->scale);
+	}
+	gfxEndPass(D);
+	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->out, GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
+	gfxUse(D, G->finish, &(struct GfxState) { 0 });
+	struct FinishConstants fk = { .disp3dcnt = d3, .clearColor = r->clearColor, .rearDepth = rearDepth, .fogColor = r->fogColor, .scale = G->scale };
+	memcpy(fk.edge, r->edgeColor, sizeof(fk.edge));
+	gfxConstants(D, &fk, sizeof(fk));
+	gfxBindTexture(D, 0, G->state, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
+	gfxDraw(D, 3, 0);
+	gfxEndPass(D);
+	// NDS_GPU_DUMP=frame: that frame's pixels (ds.glsl's two words each, at scale) into gpu-state.bin.
+	if (G->dumpFrame == (int64_t) r->frame) {
+		size_t const bytes = (size_t) WIDTH * HEIGHT * G->scale * G->scale * 8;
+		GfxReadback* rb = gfxCreateReadback(D, bytes);
+		gfxReadTexture(D, rb, G->state, 0, 0, WIDTH * G->scale, HEIGHT * G->scale);
+		const void* words = gfxReadbackWait(D, rb);
+		FILE* f = fopen("gpu-state.bin", "wb");
+		if (f && words) {
+			fwrite(words, 1, bytes, f);
+		}
+		if (f) {
+			fclose(f);
+		}
+		gfxDestroyReadback(D, rb);
+	}
+	gfxReadTexture(D, G->readback, G->out, 0, 0, WIDTH, HEIGHT);
+	gfxFlush(D);
+	G->drawn = true;
+	return true;
+}
+
+static void finish(void* user, struct NDS* nds, uint32_t (*out)[256]) {
+	struct Gpu* G = user;
+	(void) nds;
+	if (!G->drawn) {
+		return;
+	}
+	G->drawn = false;
+	uint64_t const start = G->profile ? nanoseconds() : 0;
+	const void* pixels = gfxReadbackWait(G->device, G->readback);
+	if (G->profile) {
+		G->waitTime += nanoseconds() - start;
+	}
+	if (pixels) {
+		memcpy(out, pixels, WIDTH * HEIGHT * sizeof(uint32_t));
+	} else {
+		memset(out, 0, WIDTH * HEIGHT * sizeof(uint32_t));
+	}
+}
+
+struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
+	return (struct Gpu3dRenderer) { draw, finish, gpu };
+}
+
+// ---- Setup
+
+static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage) {
+	return gfxCreateTexture(G->device, &(struct GfxTextureInfo) { width, height, format, usage, 1 });
+}
+
+struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSize) {
+	if (!device) {
+		snprintf(error, errorSize, "no device");
+		return NULL;
+	}
+	if (!gfxCaps(device)->framebufferFetch) {
+		snprintf(error, errorSize, "%s can't read the pixels it draws over (framebuffer fetch)", gfxCaps(device)->renderer);
+		return NULL;
+	}
+	struct Gpu* G = calloc(1, sizeof(*G));
+	if (!G) {
+		snprintf(error, errorSize, "out of memory");
+		return NULL;
+	}
+	G->device = device;
+	G->scale = scale < 1 ? 1 : scale > 8 ? 8 : scale;
+	G->profile = getenv("NDS_GPU_PROFILE") != NULL;
+	G->dumpFrame = getenv("NDS_GPU_DUMP") ? atoll(getenv("NDS_GPU_DUMP")) : -1;
+	G->scene = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(scene_vert), .fragment = GFX_CODE(scene_frag),
+	                                                            .bindings = { GFX_BIND_TARGET, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                            .constantBytes = sizeof(struct SceneConstants), .name = "arqNDS polygons" });
+	G->opaque = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(scene_vert), .fragment = GFX_CODE(opaque_frag),
+	                                                             .bindings = { GFX_BIND_NONE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                             .constantBytes = sizeof(struct SceneConstants), .name = "arqNDS opaque polygons" });
+	G->rear = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(rear_frag),
+	                                                           .bindings = { GFX_BIND_NONE, GFX_BIND_TEXTURE },
+	                                                           .constantBytes = sizeof(struct RearConstants), .name = "arqNDS rear plane" });
+	G->finish = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(finish_frag),
+	                                                             .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                             .constantBytes = sizeof(struct FinishConstants), .name = "arqNDS edges and fog" });
+	G->state = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RG32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | GFX_TEXTURE_FETCHED);
+	G->depth = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
+	G->data = texture(G, 2048, DATA_ROWS, GFX_FORMAT_RG32UI, GFX_TEXTURE_SAMPLED);
+	G->out = texture(G, WIDTH, HEIGHT, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET);
+	G->atlas = texture(G, ATLAS, ATLAS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
+	G->fog = texture(G, 256, 128, GFX_FORMAT_R8, GFX_TEXTURE_SAMPLED);
+	G->bitmap = texture(G, 256, 256, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+	G->readback = gfxCreateReadback(device, WIDTH * HEIGHT * sizeof(uint32_t));
+	G->texels = malloc(TEXELS * 4);
+	G->bitmapWords = malloc(256 * 256 * sizeof(uint32_t));
+	G->bitmapColors = malloc(256 * 256 * sizeof(uint16_t));
+	G->bitmapDepths = malloc(256 * 256 * sizeof(uint16_t));
+	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
+	    !G->bitmapWords || !G->bitmapColors || !G->bitmapDepths) {
+		snprintf(error, errorSize, "%s", gfxError(device) ? gfxError(device) : "out of memory");
+		gpuDestroy(G);
+		return NULL;
+	}
+	// The rear plane and the polygons that read the target write the depth target as it is; the opaque
+	// polygons test against it.
+	G->rearState = (struct GfxState) { .depthTest = true, .depthWrite = true, .depthCompare = GFX_ALWAYS };
+	G->sceneState = G->rearState;
+	G->sceneState.topology = GFX_TRIANGLES;
+	G->opaqueState = (struct GfxState) { .topology = GFX_TRIANGLES, .depthTest = true, .depthWrite = true, .depthCompare = GFX_LESS };
+	return G;
+}
+
+void gpuDestroy(struct Gpu* G) {
+	if (!G) {
+		return;
+	}
+	GfxDevice* D = G->device;
+	if (G->drawn) {
+		gfxReadbackWait(D, G->readback);
+	}
+	if (G->profile && G->frames) {
+		fprintf(stderr, "gpu: %llu frames, drawing %.3f ms and waiting %.3f ms a frame, %.0f polygons and %.0f lines\n", (unsigned long long) G->frames,
+		        (double) G->drawTime / 1e6 / (double) G->frames, (double) G->waitTime / 1e6 / (double) G->frames,
+		        (double) G->polygonCount / (double) G->frames, (double) G->lineCount / (double) G->frames);
+	}
+	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap };
+	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
+		if (textures[i]) {
+			gfxDestroyTexture(D, textures[i]);
+		}
+	}
+	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish };
+	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
+		if (programs[i]) {
+			gfxDestroyProgram(D, programs[i]);
+		}
+	}
+	if (G->readback) {
+		gfxDestroyReadback(D, G->readback);
+	}
+	free(G->texels);
+	free(G->bitmapWords);
+	free(G->bitmapColors);
+	free(G->bitmapDepths);
+	free(G->shapes);
+	free(G->runs);
+	free(G);
+}

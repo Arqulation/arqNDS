@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "gpu3d.h"
+#include "gpu3d-scene.h"
 
 #include "dsi.h"
 
@@ -36,28 +37,6 @@ enum {
 	FIFO_SIZE = 260,
 	MAX_POLYGONS = 2048,
 	MAX_VERTICES = 6144,
-};
-
-struct Vertex {
-	// Clip coordinates (20.12), then screen position and depth once a polygon is clipped.
-	int32_t x, y, z, w;
-	int32_t sx, sy;
-	uint32_t depth;
-	// 6-bit color and 12.4 texture coordinates.
-	int32_t r, g, b;
-	int32_t s, t;
-};
-
-struct Polygon {
-	int count;
-	struct Vertex v[10];
-	uint32_t attr;
-	uint32_t texParam;
-	uint32_t palette;
-	bool front;
-	bool translucent;
-	bool wBuffer;
-	int minY, maxY;
 };
 
 enum { MAX_BANDS = 8, SPINS = 4000 };
@@ -113,6 +92,10 @@ struct RenderThread {
 	// uses these.
 	bool deferNext;
 	bool deferred;
+	// A renderer drawing in place of the software one (gpu3dSetRenderer), and whether it has a frame
+	// drawing that it hasn't finished (written out). Only the CPUs' thread uses these.
+	struct Gpu3dRenderer renderer;
+	bool rendererDrawing;
 	// Set while a frame renders, for the 2D engines' thread, which waits for it (gpu3dFrameLine).
 	atomic_bool busy;
 	// The buffer it draws into.
@@ -277,22 +260,7 @@ struct Gpu3D {
 	uint16_t oneDotDepth;
 
 	// The registers and texture mapping as they were when the frame's rendering began.
-	struct RenderRegs {
-		uint16_t edgeColor[8];
-		uint8_t alphaRef;
-		uint32_t clearColor;
-		uint16_t clearDepth;
-		uint16_t clearOffset;
-		uint32_t fogColor;
-		uint16_t fogOffset;
-		uint8_t fogTable[32];
-		uint16_t toonTable[32];
-		uint16_t disp3dcnt;
-		const uint8_t* texture[32];
-		const uint8_t* texPalette[8];
-		int buffer;
-		uint32_t frame;
-	} r;
+	struct RenderRegs r;
 	// Fog density per depth (Z >> 9), and the registers it was worked out from.
 	uint8_t fogDensity[0x8000];
 	uint16_t fogKey[3];
@@ -3309,6 +3277,34 @@ static void fogTableFor(struct Gpu3D* g, uint16_t d3) {
 	}
 }
 
+// The order a frame's polygons are drawn in (g->order): the opaque ones as they were sent, then the
+// translucent ones and shadows. And the fog's density for each depth, with fog on.
+static void orderFrame(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	uint16_t const d3 = g->r.disp3dcnt;
+	int const count = g->lastCount;
+	const struct Polygon* polys = g->lastPolys;
+	static const struct Polygon* translucent[MAX_POLYGONS];
+	int nt = 0;
+	g->orderCount = 0;
+	for (int i = 0; i < count; ++i) {
+		if (polys[i].translucent || ((polys[i].attr >> 4) & 3) == 3) {
+			translucent[nt++] = &polys[i];
+		} else {
+			g->order[g->orderCount++] = &polys[i];
+		}
+	}
+	if (!g->lastSort) {
+		qsort(translucent, (size_t) nt, sizeof(translucent[0]), compareTranslucent);
+	}
+	for (int i = 0; i < nt; ++i) {
+		g->order[g->orderCount++] = translucent[i];
+	}
+	if (d3 & 0x80) {
+		fogTableFor(g, d3);
+	}
+}
+
 static void renderFrame(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	uint16_t const d3 = g->r.disp3dcnt;
@@ -3348,26 +3344,7 @@ static void renderFrame(struct NDS* nds) {
 		}
 		g->polyTex[i] = lastTex;
 	}
-	// Opaque polygons in order, then the translucent ones.
-	static const struct Polygon* translucent[MAX_POLYGONS];
-	int nt = 0;
-	g->orderCount = 0;
-	for (int i = 0; i < count; ++i) {
-		if (polys[i].translucent || ((polys[i].attr >> 4) & 3) == 3) {
-			translucent[nt++] = &polys[i];
-		} else {
-			g->order[g->orderCount++] = &polys[i];
-		}
-	}
-	if (!g->lastSort) {
-		qsort(translucent, (size_t) nt, sizeof(translucent[0]), compareTranslucent);
-	}
-	for (int i = 0; i < nt; ++i) {
-		g->order[g->orderCount++] = translucent[i];
-	}
-	if (d3 & 0x80) {
-		fogTableFor(g, d3);
-	}
+	orderFrame(nds);
 	chunksReset(g->thread);
 	if (!(debug3d.dump && debug3d.dumpFrame == g->r.frame)) {
 		renderChunks(nds);
@@ -3420,10 +3397,20 @@ static bool deferring(struct NDS* nds) {
 	return nds->gpu3d->thread->deferNext && !(nds->dispcapcnt & 0x80000000u);
 }
 
+// The frame the renderer drew, written out where the software renderer would have drawn it.
+static void rendererFinish(struct NDS* nds) {
+	struct RenderThread* t = nds->gpu3d->thread;
+	t->rendererDrawing = false;
+	t->renderer.finish(t->renderer.user, nds, nds->gpu3d->out);
+}
+
 void gpu3dSync(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	if (g->thread->deferred) {
 		startRender(nds);
+	}
+	if (g->thread->rendererDrawing) {
+		rendererFinish(nds);
 	}
 	if (!g->inFlight) {
 		return;
@@ -3548,6 +3535,14 @@ static void startRender(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
 	struct RenderThread* t = g->thread;
 	t->deferred = false;
+	if (t->renderer.draw) {
+		orderFrame(nds);
+		struct Gpu3dScene const scene = { g->order, g->orderCount, &g->r, g->fogDensity };
+		if (t->renderer.draw(t->renderer.user, nds, &scene)) {
+			t->rendererDrawing = true;
+			return;
+		}
+	}
 	if (!t->enabled) {
 		renderFrame(nds);
 		return;
@@ -3579,8 +3574,56 @@ void gpu3dSkipNext(struct NDS* nds, bool skip) {
 }
 
 void gpu3dNeed(struct NDS* nds) {
-	if (nds->gpu3d->thread->deferred) {
+	struct RenderThread* t = nds->gpu3d->thread;
+	if (t->deferred) {
 		startRender(nds);
+	}
+	if (t->rendererDrawing) {
+		rendererFinish(nds);
+	}
+}
+
+void gpu3dSetRenderer(struct NDS* nds, const struct Gpu3dRenderer* renderer) {
+	gpu3dSync(nds);
+	struct RenderThread* t = nds->gpu3d->thread;
+	t->renderer = renderer ? *renderer : (struct Gpu3dRenderer) { 0 };
+}
+
+void gpu3dTexels(struct NDS* nds, uint32_t param, uint32_t palette, uint8_t* texels) {
+	int const width = 8 << ((param >> 20) & 7);
+	int const height = 8 << ((param >> 23) & 7);
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			int r, gr, b, a;
+			texel(nds, param, palette, x, y, &r, &gr, &b, &a);
+			uint8_t* out = texels + ((size_t) y * (size_t) width + (size_t) x) * 4;
+			out[0] = (uint8_t) r;
+			out[1] = (uint8_t) gr;
+			out[2] = (uint8_t) b;
+			out[3] = (uint8_t) a;
+		}
+	}
+}
+
+uint64_t gpu3dTextureStamp(struct NDS* nds, uint32_t param, uint32_t palette) {
+	struct TexPage pages[TEX_PAGES];
+	int const count = texPages(nds, param, pages);
+	// FNV-1a over the pages' memory and counts of changes, with the parameters and the palette.
+	uint64_t h = 0xCBF29CE484222325ull;
+	uint64_t const words[2] = { param & 0x3FF0FFFFu, palette };
+	for (int i = 0; i < 2 + 2 * count; ++i) {
+		uint64_t const v = i < 2 ? words[i] : (i & 1) ? pages[(i - 2) / 2].gen : pages[(i - 2) / 2].memory;
+		for (int b = 0; b < 64; b += 8) {
+			h = (h ^ ((v >> b) & 0xFF)) * 0x100000001B3ull;
+		}
+	}
+	return h;
+}
+
+void gpu3dRearBitmap(struct NDS* nds, uint16_t* colors, uint16_t* depths) {
+	for (uint32_t i = 0; i < 256 * 256; ++i) {
+		colors[i] = texWord16(nds, 0x40000 + i * 2);
+		depths[i] = texWord16(nds, 0x60000 + i * 2);
 	}
 }
 

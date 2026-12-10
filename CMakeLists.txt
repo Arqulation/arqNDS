@@ -74,8 +74,31 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 	target_compile_options(arq_nds PRIVATE -ffp-contract=off)
 endif()
 
+# The GPU renderer (src/gpu), on Arqulators' gfx: Vulkan, or GL and GLES 3.0. Its shaders are compiled to
+# SPIR-V, and to GLSL for GL, as it builds. gfx needs C++ for AMD's Vulkan Memory Allocator, so what links
+# it links as C++.
+option(ARQ_NDS_GPU "Build the GPU renderer" OFF)
+set(ARQ_NDS_LINKER_LANGUAGE C)
+if(ARQ_NDS_GPU)
+	enable_language(CXX)
+	arqulators_gfx()
+	add_library(arq_nds_gpu STATIC src/gpu/gpu.c)
+	target_link_libraries(arq_nds_gpu PUBLIC arq_nds arqulators-gfx)
+	# (gfx-vulkan.h reads libretro.h, the one the core has)
+	target_include_directories(arq_nds_gpu PUBLIC src arqulators/libretro)
+	target_compile_options(arq_nds_gpu PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+	target_compile_definitions(arq_nds_gpu PUBLIC ARQ_NDS_GPU)
+	arqulators_spirv(arq_nds_gpu src/gpu/shaders/scene.vert src/gpu/shaders/scene.frag src/gpu/shaders/opaque.frag src/gpu/shaders/full.vert
+		src/gpu/shaders/rear.frag src/gpu/shaders/finish.frag)
+	set(ARQ_NDS_LINKER_LANGUAGE CXX)
+endif()
+
 add_executable(ndsrun tools/ndsrun.c)
 target_link_libraries(ndsrun arq_nds)
+if(ARQ_NDS_GPU)
+	target_link_libraries(ndsrun arq_nds_gpu)
+endif()
+set_target_properties(ndsrun PROPERTIES LINKER_LANGUAGE ${ARQ_NDS_LINKER_LANGUAGE})
 
 # The libretro core, with Arqulators' libretro pieces and its archive reading (games in a .zip or .7z).
 add_library(arq_nds_libretro SHARED libretro/libretro.c)

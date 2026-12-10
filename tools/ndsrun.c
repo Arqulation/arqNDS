@@ -7,6 +7,13 @@
 #include "dsi.h"
 
 #include "cart.h"
+#include "gpu3d-scene.h"
+
+#if defined(ARQ_NDS_GPU)
+#include "gfx-egl.h"
+#include "gfx-vulkan.h"
+#include "gpu/gpu.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +44,8 @@
 //                          Both also give the processor time per frame: this thread's (the CPUs and
 //                          what runs with them) and the whole program's (with the drawing threads).
 //   --frame-skip N         draws one frame in N + 1: --hash and --ppm-every give only frames drawn
+//   --gpu vulkan|gl        draws the 3D frames on the GPU (src/gpu), with Vulkan or GL (a GLES 3.0
+//                          context of EGL's own, with no window), at --scale N times the resolution
 
 static double clockMilliseconds(clockid_t clock) {
 	struct timespec t;
@@ -202,6 +211,8 @@ int main(int argc, char** argv) {
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
 	long timeFrom = 0;
 	int frameSkip = 0;
+	const char* gpuName = NULL;
+	int scale = 1;
 	int language = NDS_LANGUAGE_AUTO;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
@@ -257,6 +268,10 @@ int main(int argc, char** argv) {
 			fast = true;
 		} else if (!strcmp(argv[i], "--frame-skip") && i + 1 < argc) {
 			frameSkip = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
+			gpuName = argv[++i];
+		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
+			scale = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
@@ -281,6 +296,35 @@ int main(int argc, char** argv) {
 	if (!nds || !ndsLoadSystem(nds, bios9, bios7, firmware, nf) || !ndsLoadGame(nds, rom, nr)) {
 		fprintf(stderr, "can't load\n");
 		return 1;
+	}
+#if defined(ARQ_NDS_GPU)
+	GfxDevice* device = NULL;
+	struct GfxEgl* egl = NULL;
+	struct Gpu* gpu = NULL;
+#endif
+	if (gpuName) {
+#if defined(ARQ_NDS_GPU)
+		char error[256] = "";
+		if (!strcmp(gpuName, "vulkan")) {
+			device = gfxVkCreate(&(struct GfxVkOptions) { .application = "ndsrun" }, error, sizeof(error));
+		} else if (!strcmp(gpuName, "gl")) {
+			egl = gfxEglCreate(false, error, sizeof(error));
+			device = egl ? gfxEglDevice(egl, &(struct GfxGlOptions) { 0 }, error, sizeof(error)) : NULL;
+		} else {
+			snprintf(error, sizeof(error), "--gpu takes vulkan or gl");
+		}
+		gpu = device ? gpuCreate(device, scale, error, sizeof(error)) : NULL;
+		if (!gpu) {
+			fprintf(stderr, "GPU renderer: %s\n", error);
+			return 1;
+		}
+		fprintf(stderr, "GPU renderer on %s, at %dx\n", gfxCaps(device)->renderer, scale);
+		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);
+		gpu3dSetRenderer(nds, &renderer);
+#else
+		fprintf(stderr, "built without the GPU renderer (ARQ_NDS_GPU)\n");
+		return 1;
+#endif
 	}
 	// The emulator keeps its own copy of the game.
 	free(rom);
@@ -508,6 +552,14 @@ int main(int argc, char** argv) {
 			fclose(f);
 		}
 	}
+#if defined(ARQ_NDS_GPU)
+	if (gpu) {
+		gpu3dSetRenderer(nds, NULL);
+		gpuDestroy(gpu);
+		gfxDestroy(device);
+		gfxEglDestroy(egl);
+	}
+#endif
 	ndsDestroy(nds);
 	return 0;
 }

@@ -1,0 +1,64 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The render's pixels at the console's resolution, as gpu3d.c's renderBand finishes them: edge marking
+// (an opaque polygon's edge next to a pixel of another ID further away, or at the screen's edges the
+// rear plane's), then fog by depth. Each pixel is the render's at the middle of its block, and comes out
+// as gpu3d.c's frame has it: RGB666 with alpha in bits 24-28.
+
+#include "ds.glsl"
+
+layout(set = 0, binding = 0) uniform usampler2D state;
+// The fog's density (0 to 128, as bytes) for each depth >> 9, 256 to a row.
+layout(set = 0, binding = 1) uniform sampler2D fog;
+layout(push_constant) uniform Constants {
+	// EDGE_COLOR's eight colors, two a word
+	uvec4 edge;
+	uint disp3dcnt;
+	uint clearColor;
+	uint rearDepth;
+	uint fogColor;
+	int scale;
+} k;
+
+layout(location = 0) out uvec4 o;
+
+uvec2 at(ivec2 p) {
+	return texelFetch(state, p * k.scale + k.scale / 2, 0).xy;
+}
+
+void main() {
+	ivec2 p = ivec2(gl_FragCoord.xy);
+	uvec2 px = at(p);
+	uvec3 c = uvec3(px.x & 63u, (px.x >> 6) & 63u, (px.x >> 12) & 63u);
+	uint a = (px.x >> 18) & 31u;
+	uint d3 = k.disp3dcnt;
+	uint id = (px.y >> 24) & 63u, depth = px.y & 0xFFFFFFu;
+	if ((d3 & 0x20u) != 0u && (px.x & F_EDGE) != 0u) {
+		const ivec2 steps[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+		bool mark = false;
+		for (int i = 0; i < 4 && !mark; ++i) {
+			ivec2 q = p + steps[i];
+			uint nid = (k.clearColor >> 24) & 63u, nd = k.rearDepth;
+			if (q.x >= 0 && q.x < 256 && q.y >= 0 && q.y < 192) {
+				uint w = at(q).y;
+				nid = (w >> 24) & 63u;
+				nd = w & 0xFFFFFFu;
+			}
+			mark = nid != id && depth < nd;
+		}
+		if (mark) {
+			uint e = (k.edge[(id >> 4) & 3u] >> (((id >> 3) & 1u) * 16u)) & 0xFFFFu;
+			c = expandColor(e);
+		}
+	}
+	if ((d3 & 0x80u) != 0u && (px.x & F_FOG) != 0u) {
+		uint z = depth >> 9;
+		uint d = uint(round(texelFetch(fog, ivec2(int(z & 255u), int(z >> 8)), 0).r * 255.0));
+		uint inv = 128u - d;
+		if ((d3 & 0x40u) == 0u) {
+			c = (expandColor(k.fogColor) * d + c * inv) >> 7;
+		}
+		a = (((k.fogColor >> 16) & 31u) * d + a * inv) >> 7;
+	}
+	o = uvec4(c.r | c.g << 6 | c.b << 12 | a << 24, 0u, 0u, 0u);
+}
