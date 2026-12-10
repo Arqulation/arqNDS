@@ -295,8 +295,11 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 		memcpy((uint8_t*) nds->dsi + offsetof(struct Dsi, scfgRom), dsiAt, dsiBytes());
 		loadSectors(nds->dsi, dsiAt + dsiBytes(), h.sectors);
 	}
-	// What is worked out from the registers, worked out again; what was kept from running code before,
-	// dropped.
+	// The CPUs' flags and banked registers put right, should the state be a crafted one (a state saved
+	// here is left as it was); then what is worked out from the registers, worked out again, and what
+	// was kept from running code before, dropped.
+	arm9Loaded(nds);
+	arm7Loaded(nds);
 	vramRemap(nds);
 	cp15Refresh(nds);
 	video2dForget(nds);

@@ -573,6 +573,10 @@ void arm7Reset(struct NDS*, uint32_t entry);
 // mode, which doesn't keep them).
 void arm9Refetch(struct NDS*);
 void arm7Refetch(struct NDS*);
+// After a state is loaded: the CPU's flags made 0 or 1 and its banked registers the CPSR mode's, which
+// a state it saved already has (Arqulators' ARM(Loaded)).
+void arm9Loaded(struct NDS*);
+void arm7Loaded(struct NDS*);
 void arm9Run(struct NDS*, int64_t until);
 void arm7Run(struct NDS*, int64_t until);
 void cp15Reset(struct NDS*);

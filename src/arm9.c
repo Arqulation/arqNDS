@@ -680,6 +680,10 @@ void arm9Refetch(struct NDS* nds) {
 	arm9_stepRefetch(nds);
 }
 
+void arm9Loaded(struct NDS* nds) {
+	arm9_Loaded(nds);
+}
+
 void arm9Reset(struct NDS* nds, uint32_t entry) {
 	struct ArmCpu* cpu = &nds->arm9;
 	memset(cpu, 0, sizeof(*cpu));

@@ -319,6 +319,10 @@ void arm7Refetch(struct NDS* nds) {
 	arm7_stepRefetch(nds);
 }
 
+void arm7Loaded(struct NDS* nds) {
+	arm7_Loaded(nds);
+}
+
 void arm7Reset(struct NDS* nds, uint32_t entry) {
 	struct ArmCpu* cpu = &nds->arm7;
 	memset(cpu, 0, sizeof(*cpu));
