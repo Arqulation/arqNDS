@@ -435,6 +435,23 @@ static void identity(int32_t* m) {
 // out = a * b, 20.12 fixed point.
 static void multiply(int32_t* out, const int32_t* a, const int32_t* b) {
 	int32_t r[16];
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_NEON))
+	// A row at a time: b's rows, two lanes each half, times a's entries, into 64-bit sums.
+	int32x2_t const b0 = vld1_s32(b), b1 = vld1_s32(b + 2), b2 = vld1_s32(b + 4), b3 = vld1_s32(b + 6);
+	int32x2_t const b4 = vld1_s32(b + 8), b5 = vld1_s32(b + 10), b6 = vld1_s32(b + 12), b7 = vld1_s32(b + 14);
+	for (int i = 0; i < 4; ++i) {
+		int32x4_t const row = vld1q_s32(a + i * 4);
+		int32x2_t const a01 = vget_low_s32(row), a23 = vget_high_s32(row);
+		int64x2_t lo = vmull_lane_s32(b0, a01, 0), hi = vmull_lane_s32(b1, a01, 0);
+		lo = vmlal_lane_s32(lo, b2, a01, 1);
+		hi = vmlal_lane_s32(hi, b3, a01, 1);
+		lo = vmlal_lane_s32(lo, b4, a23, 0);
+		hi = vmlal_lane_s32(hi, b5, a23, 0);
+		lo = vmlal_lane_s32(lo, b6, a23, 1);
+		hi = vmlal_lane_s32(hi, b7, a23, 1);
+		vst1q_s32(r + i * 4, vcombine_s32(vshrn_n_s64(lo, 12), vshrn_n_s64(hi, 12)));
+	}
+#else
 	for (int i = 0; i < 4; ++i) {
 		for (int j = 0; j < 4; ++j) {
 			int64_t sum = 0;
@@ -444,6 +461,7 @@ static void multiply(int32_t* out, const int32_t* a, const int32_t* b) {
 			r[i * 4 + j] = (int32_t) (sum >> 12);
 		}
 	}
+#endif
 	memcpy(out, r, sizeof(r));
 }
 
@@ -551,10 +569,25 @@ static void vertex(struct NDS* nds, int32_t x, int32_t y, int32_t z) {
 	// ( x y z 1.0 ) times the clip matrix.
 	const int32_t* m = clipMatrix(&g->m);
 	struct Vertex v;
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_NEON))
+	int64x2_t xy = vshll_n_s32(vld1_s32(m + 12), 12), zw = vshll_n_s32(vld1_s32(m + 14), 12);
+	xy = vmlal_n_s32(xy, vld1_s32(m), x);
+	zw = vmlal_n_s32(zw, vld1_s32(m + 2), x);
+	xy = vmlal_n_s32(xy, vld1_s32(m + 4), y);
+	zw = vmlal_n_s32(zw, vld1_s32(m + 6), y);
+	xy = vmlal_n_s32(xy, vld1_s32(m + 8), z);
+	zw = vmlal_n_s32(zw, vld1_s32(m + 10), z);
+	int32x4_t const clip = vcombine_s32(vshrn_n_s64(xy, 12), vshrn_n_s64(zw, 12));
+	v.x = vgetq_lane_s32(clip, 0);
+	v.y = vgetq_lane_s32(clip, 1);
+	v.z = vgetq_lane_s32(clip, 2);
+	v.w = vgetq_lane_s32(clip, 3);
+#else
 	v.x = (int32_t) (((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8] + ((int64_t) m[12] << 12)) >> 12);
 	v.y = (int32_t) (((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9] + ((int64_t) m[13] << 12)) >> 12);
 	v.z = (int32_t) (((int64_t) x * m[2] + (int64_t) y * m[6] + (int64_t) z * m[10] + ((int64_t) m[14] << 12)) >> 12);
 	v.w = (int32_t) (((int64_t) x * m[3] + (int64_t) y * m[7] + (int64_t) z * m[11] + ((int64_t) m[15] << 12)) >> 12);
+#endif
 	v.r = g->colorR;
 	v.g = g->colorG;
 	v.b = g->colorB;
@@ -739,19 +772,45 @@ static inline Wide wideMul(Wide a, Wide b) {
 static inline int wideSign(Wide a) {
 	return (int64_t) a.hi < 0 ? -1 : (a.hi | a.lo) != 0;
 }
+
+// The nearest double, from the halves (a 32-bit host converts 64-bit integers in a library call).
+static inline double roundedDouble(int64_t v) {
+	return (double) (int32_t) (v >> 32) * 4294967296.0 + (double) (uint32_t) v;
+}
 #endif
+
+// The sign of the determinant of the first three vertices' clip coordinates (x, y, w): that of the
+// screen area for w > 0, without dividing.
+static int facing(const struct Vertex* in) {
+#if !defined(__SIZEOF_INT128__)
+	// Without 128-bit integers, doubles settle it unless it is near 0. The cofactors of the first
+	// row are exact in 64 bits; each rounds once to a double, and each product and sum once more,
+	// which puts the sum under 5 * 2^-53 of the sum of the terms' sizes from the exact one.
+	int64_t const m0 = (int64_t) in[1].y * in[2].w - (int64_t) in[1].w * in[2].y;
+	int64_t const m1 = (int64_t) in[1].w * in[2].x - (int64_t) in[1].x * in[2].w;
+	int64_t const m2 = (int64_t) in[1].x * in[2].y - (int64_t) in[1].y * in[2].x;
+	double const q0 = in[0].x * roundedDouble(m0), q1 = in[0].y * roundedDouble(m1), q2 = in[0].w * roundedDouble(m2);
+	double const sum = q0 + q1 + q2, size = (q0 < 0 ? -q0 : q0) + (q1 < 0 ? -q1 : q1) + (q2 < 0 ? -q2 : q2);
+	if (sum > size * 0x1p-50) {
+		return 1;
+	}
+	if (sum < -size * 0x1p-50) {
+		return -1;
+	}
+#endif
+	Wide const ax = wideOf((int64_t) in[1].x - in[0].x), ay = wideOf((int64_t) in[1].y - in[0].y), aw = wideOf((int64_t) in[1].w - in[0].w);
+	Wide const bx = wideOf((int64_t) in[2].x - in[0].x), by = wideOf((int64_t) in[2].y - in[0].y), bw = wideOf((int64_t) in[2].w - in[0].w);
+	Wide const cx = wideSub(wideMul(ay, bw), wideMul(aw, by)), cy = wideSub(wideMul(aw, bx), wideMul(ax, bw)), cw = wideSub(wideMul(ax, by), wideMul(ay, bx));
+	return wideSign(wideAdd(wideAdd(wideMul(cx, wideOf(in[0].x)), wideMul(cy, wideOf(in[0].y))), wideMul(cw, wideOf(in[0].w))));
+}
 
 static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	struct Gpu3D* g = nds->gpu3d;
 	int const buf = g->geometry;
 	uint32_t const attr = g->polyAttr;
 	// Facing: anticlockwise on screen (Y up) is the front ("DS 3D Polygon Definitions by
-	// Vertices"). The determinant of the clip coordinates (x, y, w) has the sign of the screen area
-	// for w > 0, without dividing.
-	Wide const ax = wideOf((int64_t) in[1].x - in[0].x), ay = wideOf((int64_t) in[1].y - in[0].y), aw = wideOf((int64_t) in[1].w - in[0].w);
-	Wide const bx = wideOf((int64_t) in[2].x - in[0].x), by = wideOf((int64_t) in[2].y - in[0].y), bw = wideOf((int64_t) in[2].w - in[0].w);
-	Wide const cx = wideSub(wideMul(ay, bw), wideMul(aw, by)), cy = wideSub(wideMul(aw, bx), wideMul(ax, bw)), cw = wideSub(wideMul(ax, by), wideMul(ay, bx));
-	int const sign = wideSign(wideAdd(wideAdd(wideMul(cx, wideOf(in[0].x)), wideMul(cy, wideOf(in[0].y))), wideMul(cw, wideOf(in[0].w))));
+	// Vertices").
+	int const sign = facing(in);
 	bool front = sign > 0;
 	// Line segments (a vertex twice) have no sides and always render.
 	if (sign != 0 && !(front ? (attr & 0x80) : (attr & 0x40))) {
@@ -770,7 +829,13 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count) {
 	struct Vertex a[10], b[10];
 	memcpy(a, in, (size_t) count * sizeof(struct Vertex));
 	int n = count;
-	for (int c = 0; c < 3 && n; ++c) {
+	// Clipping leaves a polygon inside the view volume as it is: most are.
+	bool inside = true;
+	for (int i = 0; i < count; ++i) {
+		int64_t const w = in[i].w;
+		inside &= -w <= in[i].x && in[i].x <= w && -w <= in[i].y && in[i].y <= w && -w <= in[i].z && in[i].z <= w;
+	}
+	for (int c = 0; c < 3 && n && !inside; ++c) {
 		n = clipPlane(a, n, b, c, 1);
 		n = clipPlane(b, n, a, c, -1);
 	}
@@ -1389,11 +1454,64 @@ void gpu3dSyncGeometry(struct NDS* nds) {
 	t->safeVertices = (unsigned) (polys < vertices ? polys : vertices);
 }
 
-void gpu3dSyncOverflow(struct NDS* nds) {
-	struct GeometryThread* t = nds->gpu3d->geo;
-	if (!t->started || t->vertices >= t->safeVertices) {
-		gpu3dSyncGeometry(nds);
+// The vertex commands and the swaps in the ring from one place to another (the CPU's side wrote
+// them and the thread only reads them).
+static void ringCount(const struct GeometryThread* t, unsigned from, unsigned to, unsigned* vertices, unsigned* swaps) {
+	while (from != to) {
+		uint32_t const header = t->ring[from % GEO_RING];
+		*vertices += (uint8_t) (header - 0x23) < 6;
+		*swaps += (header & GEO_SWAP) != 0;
+		from += 1 + ((header >> 8) & 0xFF);
 	}
+}
+
+void gpu3dSyncOverflow(struct NDS* nds) {
+	struct Gpu3D* g = nds->gpu3d;
+	struct GeometryThread* t = g->geo;
+	if (t->started && t->vertices < t->safeVertices) {
+		return;
+	}
+	if (!t->started) {
+		gpu3dSyncGeometry(nds);
+		return;
+	}
+	// The thread need only get far enough that the commands left can't fill polygon or vertex RAM:
+	// then the overflow bit is what it will be. Its counts only grow until a swap, so the ones read
+	// after the place it has reached are at least those there; each vertex command left adds at most
+	// one polygon of ten vertices.
+	geoPublish(t);
+	unsigned const put = t->put;
+	unsigned at = atomic_load_explicit(&t->consumed, memory_order_acquire);
+	unsigned vertices = 0, swaps = 0;
+	ringCount(t, at, put, &vertices, &swaps);
+	int spins = 0;
+	while (at != put) {
+		if (!swaps) {
+			if (__atomic_load_n(&g->ramOverflow, __ATOMIC_RELAXED)) {
+				break;
+			}
+			int const buf = g->geometry;
+			int const polys = MAX_POLYGONS - __atomic_load_n(&g->polyCount[buf], __ATOMIC_RELAXED) - (int) vertices;
+			int const room = (MAX_VERTICES - __atomic_load_n(&g->vertexCount[buf], __ATOMIC_RELAXED)) / 10 - (int) vertices;
+			if (polys >= 0 && room >= 0) {
+				t->vertices = 0;
+				t->safeVertices = (unsigned) (polys < room ? polys : room);
+				return;
+			}
+		}
+		if (++spins < 4000) {
+			geoRelax();
+		} else {
+			sched_yield();
+		}
+		unsigned const now = atomic_load_explicit(&t->consumed, memory_order_acquire);
+		unsigned doneVertices = 0, doneSwaps = 0;
+		ringCount(t, at, now, &doneVertices, &doneSwaps);
+		vertices -= doneVertices;
+		swaps -= doneSwaps;
+		at = now;
+	}
+	gpu3dSyncGeometry(nds);
 }
 
 static bool matrixCommandOrTest(uint8_t cmd) {
@@ -2470,11 +2588,14 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			double const dLeft = left.depth, dStep = right.depth - left.depth;
 			int const along = x0 - left.x;
 			double next0 = width > 0 ? (double) along / width : 0, next1 = width > 0 ? (double) (along + 1) / width : 0;
+			// The positions and the width are integers of 9 bits and a sign, where the corrected
+			// quotient is the division's (checked for every pair).
+			double const per = fused && width > 0 ? 1 / width : 0;
 			for (int x = x0; x <= x1; x += 2) {
 				double f0 = next0, f1 = next1;
 				if (width > 0) {
-					next0 = (double) (x + 2 - left.x) / width;
-					next1 = (double) (x + 3 - left.x) / width;
+					next0 = quotient1((double) (x + 2 - left.x), width, per, fused);
+					next1 = quotient1((double) (x + 3 - left.x), width, per, fused);
 				}
 				f0 = f0 < 0 ? 0 : f0;
 				f1 = f1 < 0 ? 0 : f1;
@@ -2493,11 +2614,14 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			// Each pair's division starts a pair ahead, so an in-order core works on while it runs.
 			f64x2 along = { (double) (x0 - left.x), (double) (x0 + 1 - left.x) };
 			f64x2 next = width > 0 ? along / w2 : zero;
+			// The positions and the width are integers of 9 bits and a sign, where the corrected
+			// quotient is the division's (checked for every pair).
+			f64x2 const per = width > 0 ? recip2(w2) : zero;
 			for (int x = x0; x <= x1; x += 2) {
 				f64x2 f = next;
 				along += two;
 				if (width > 0) {
-					next = along / w2;
+					next = quotient2(along, w2, per);
 				}
 				f = pick2(f < zero, zero, f);
 				f = pick2(f > one, one, f);
