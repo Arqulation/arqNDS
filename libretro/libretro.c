@@ -42,6 +42,7 @@ static struct retro_core_option_v2_category optionCategories[] = {
 	{ "system_performance", "System: Performance", "Leaving frames undrawn to keep up." },
 	{ "video", "Video", "Where the two screens go." },
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
+	{ "link", "Link", "Several players sharing one console." },
 	{ NULL, NULL, NULL },
 };
 
@@ -101,6 +102,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What the console's microphone hears. Holding L3 blows into it, for games that ask for a breath. Host "
 		"Microphone also passes on the frontend's microphone, for games that listen for words or sounds.",
 		NULL, "input", { { "button", "L3 Only" }, { "host", "Host Microphone" }, { NULL, NULL } }, "button" },
+	{ "arq_nds_shared_controls", "Shared Controls", NULL,
+		"How several players share the one console, as in netplay: Everyone's buttons, sticks and touches all "
+		"count, or Off plays player 1's alone.",
+		NULL, "link", { { "off", "Off" }, { "everyone", "Everyone" }, { NULL, NULL } }, "off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { optionCategories, optionDefinitions };
@@ -322,6 +327,21 @@ static void geometry(struct retro_game_geometry* g) {
 	g->aspect_ratio = (float) outW / (float) outH;
 }
 
+// ---- Players: with Shared Controls Everyone, every player's buttons, sticks and touches play the one
+// console, as netplay's players share it; Off plays player 1's alone.
+
+enum { PLAYERS_MOST = 4 };
+static unsigned players = 1;
+
+static bool held(unsigned id) {
+	for (unsigned port = 0; port < players; ++port) {
+		if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // ---- Touching: a mouse or touchscreen through the frontend's pointer, or the stick's cursor. The
 // cursor goes on from frame to frame, so states hold it too (retro_serialize).
 
@@ -341,9 +361,13 @@ static int stickStep(int value) {
 
 static void touch(bool* touching, int* x, int* y) {
 	*touching = false;
-	if (input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) && bottomAt.shown) {
-		int const px = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
-		int const py = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
+	// The first player whose pointer is on the bottom screen.
+	for (unsigned port = 0; port < players; ++port) {
+		if (!input_state_cb(port, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) || !bottomAt.shown) {
+			continue;
+		}
+		int const px = input_state_cb(port, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
+		int const py = input_state_cb(port, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
 		int const ox = (int) (((long) px + 0x7FFF) * (long) outW / 0xFFFF);
 		int const oy = (int) (((long) py + 0x7FFF) * (long) outH / 0xFFFF);
 		int const tx = ox - bottomAt.x, ty = oy - bottomAt.y;
@@ -359,9 +383,13 @@ static void touch(bool* touching, int* x, int* y) {
 		cursorShown = 0;
 		return;
 	}
-	int const dx = stickStep(input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X));
-	int const dy = stickStep(input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y));
-	bool const pressed = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2) || input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3);
+	// One cursor, which every player's right stick moves.
+	int dx = 0, dy = 0;
+	for (unsigned port = 0; port < players; ++port) {
+		dx += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X));
+		dy += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y));
+	}
+	bool const pressed = held(RETRO_DEVICE_ID_JOYPAD_R2) || held(RETRO_DEVICE_ID_JOYPAD_R3);
 	if (dx || dy || pressed) {
 		// Shown for three seconds after it last moved or touched.
 		cursorShown = 180;
@@ -600,18 +628,33 @@ static uint8_t* readGame(const char* path, size_t* size) {
 	return arqReadFile(path, size);
 }
 
+// Each player's controls, the same: players after the first play with Shared Controls. A RetroPad
+// with Analog is the same pad, for RetroArch's netplay, which carries the sticks only for that.
 static void describeInput(void) {
-#define D(id, text) { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, text }
-	static const struct retro_input_descriptor pads[] = {
-		D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
-		D(L, "L"), D(R, "R"), D(START, "Start"), D(SELECT, "Select"), D(L2, "Swap Screens"), D(R2, "Touch at the Cursor"),
-		D(R3, "Touch at the Cursor"), D(L3, "Blow into the Microphone"),
-		{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
-		{ 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
-		{ 0, 0, 0, 0, NULL },
-	};
+#define D(id, text) { port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, text }
+	enum { EACH = 18 };
+	static struct retro_input_descriptor pads[PLAYERS_MOST * EACH + 1];
+	for (unsigned port = 0; port < PLAYERS_MOST; ++port) {
+		struct retro_input_descriptor const each[EACH] = {
+			D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
+			D(L, "L"), D(R, "R"), D(START, "Start"), D(SELECT, "Select"), D(L2, "Swap Screens"), D(R2, "Touch at the Cursor"),
+			D(R3, "Touch at the Cursor"), D(L3, "Blow into the Microphone"),
+			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
+			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
+		};
+		memcpy(pads + port * EACH, each, sizeof(each));
+	}
 #undef D
+	memset(&pads[PLAYERS_MOST * EACH], 0, sizeof(pads[0]));
 	environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) pads);
+	static const struct retro_controller_description types[] = {
+		{ "RetroPad", RETRO_DEVICE_JOYPAD },
+		{ "RetroPad with Analog", RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 0) },
+	};
+	static const struct retro_controller_info ports[PLAYERS_MOST + 1] = {
+		{ types, 2 }, { types, 2 }, { types, 2 }, { types, 2 }, { NULL, 0 },
+	};
+	environ_cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*) ports);
 }
 
 static void describeMemory(void) {
@@ -817,7 +860,8 @@ void retro_run(void) {
 	input_poll_cb();
 	unsigned const oldW = outW, oldH = outH;
 	readLayout();
-	bool const swap = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2);
+	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
+	bool const swap = held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {
 		swapped = !swapped;
 	}
@@ -834,14 +878,14 @@ void retro_run(void) {
 		RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_R, RETRO_DEVICE_ID_JOYPAD_L };
 	uint16_t keys = 0x3FF, ext = 0x3;
 	for (int i = 0; i < 10; ++i) {
-		if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, keyIds[i])) {
+		if (held(keyIds[i])) {
 			keys &= (uint16_t) ~(1u << i);
 		}
 	}
-	if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X)) {
+	if (held(RETRO_DEVICE_ID_JOYPAD_X)) {
 		ext &= ~1u;
 	}
-	if (input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y)) {
+	if (held(RETRO_DEVICE_ID_JOYPAD_Y)) {
 		ext &= ~2u;
 	}
 	bool touching;
@@ -850,7 +894,7 @@ void retro_run(void) {
 	ndsSetKeys(nds, keys, ext);
 	ndsSetTouch(nds, touching, tx, ty);
 	micOpen();
-	feedMicrophone(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) != 0);
+	feedMicrophone(held(RETRO_DEVICE_ID_JOYPAD_L3));
 	// Frames the frontend shows no one (bit 0 of GET_AUDIO_VIDEO_ENABLE off: run-ahead's, netplay's
 	// replays) are left undrawn like Frame Skip's. Their sound goes only where the frontend wants it.
 	int shown = 3;

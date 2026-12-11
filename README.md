@@ -48,8 +48,11 @@ changing.
 | 64-bit ARM | 11 games, 3000 frames each, on a handheld with a Snapdragon 865 | Fast mode gives the same pictures as on x86-64, frame for frame |
 | 32-bit ARM | 161 games, 3000 frames each, on a Raspberry Pi 5 running 32-bit code | Fast mode gives the same pictures and sound as the 64-bit ARM build, frame for frame |
 
-Netplay passes on what RetroArch's netplay carries: the buttons, and the right stick's cursor where it
-carries the sticks too. A mouse's or touchscreen's touches don't reach the other player.
+Netplay passes on what the frontend's netplay carries. The app's carries the buttons, both sticks and
+touches. RetroArch's carries the buttons, and the sticks for a port set to RetroPad with Analog (or every
+pad, where its build syncs the sticks), but not a mouse's or touchscreen's touches: there the right
+stick's cursor touches. Several players share the one console with Link > Shared Controls on Everyone,
+which the app sets itself when it hosts.
 
 Speed on that handheld, in milliseconds a frame (a frame lasts 16.7), over the second half of those
 runs (`ndsrun --time-from 1500`): in Fast mode on the four big cores, 0.5 to 3.2 on average for
@@ -108,12 +111,13 @@ game is closed.
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
 and what is in the GBA slot (nothing, or a Rumble Pak) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the screens'
-layout and the gap between them under Video, the stick's cursor and the microphone under Input. With
-the language on Auto, a DSi title made only for other regions gets its region's language. The owner's
-details stay the firmware's until set; the nickname can be the frontend's username (RetroArch's User:
-Username, or the app's netplay nickname), and a DSi title gets them in its system settings too. Frame
-skipping leaves frames undrawn (Auto when the sound is about to run short, or one to three after each
-frame drawn) and nothing else: the game runs exactly as it would, and the frames drawn are the same.
+layout and the gap between them under Video, the stick's cursor and the microphone under Input, Shared
+Controls under Link. With the language on Auto, a DSi title made only for other regions gets its
+region's language. The owner's details stay the firmware's until set; the nickname can be the
+frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
+them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
+run short, or one to three after each frame drawn) and nothing else: the game runs exactly as it would,
+and the frames drawn are the same.
 
 Cheats are Action Replay DS codes, as RetroArch's cheat files and the app's cheat menu give them:
 lines of two 8-digit hex words (encrypted CodeBreaker codes aren't read). They run once a frame as
