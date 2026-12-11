@@ -657,7 +657,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 			memset(&micInterface, 0, sizeof(micInterface));
 		}
 	}
-	bool ok = nds && ndsLoadSystem(nds, bios9, bios7, firmware, nf) && ndsLoadGame(nds, rom, nr);
+	bool const systemOk = nds && ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf);
+	bool ok = systemOk && ndsLoadGame(nds, rom, nr);
 	free(bios9);
 	free(bios7);
 	free(firmware);
@@ -665,7 +666,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (!ok) {
 		ndsDestroy(nds);
 		nds = NULL;
-		arqLoadError(environ_cb, log_cb, "arqNDS", "the system files or the game didn't load");
+		arqLoadError(environ_cb, log_cb, "arqNDS", "%s",
+		             systemOk ? "the game's header doesn't fit the file, so it can't be started" : "bios9.bin must be 4 KB, bios7.bin 16 KB and firmware.bin 256 KB");
 		return false;
 	}
 	// A DSi title runs in DSi mode, with the DSi's own files.
@@ -675,7 +677,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		uint8_t* dsi7 = systemFile("dsi_bios7.bin", &d7);
 		uint8_t* dsiFirmware = systemFile("dsi_firmware.bin", &df);
 		uint8_t* dsiNand = systemFile("dsi_nand.bin", &dn);
-		ok = dsi9 && dsi7 && dsiFirmware && dsiNand && d9 >= 0x10000 && d7 >= 0x10000 && dsiLoadSystem(nds, dsi9, dsi7, dsiFirmware, df, dsiNand, dn);
+		ok = dsi9 && dsi7 && dsiFirmware && dsiNand && dsiLoadSystem(nds, dsi9, d9, dsi7, d7, dsiFirmware, df, dsiNand, dn);
 		free(dsi9);
 		free(dsi7);
 		free(dsiFirmware);
@@ -683,7 +685,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		if (!ok) {
 			ndsDestroy(nds);
 			nds = NULL;
-			arqLoadError(environ_cb, log_cb, "arqNDS", "a DSi title needs dsi_bios9.bin, dsi_bios7.bin, dsi_firmware.bin and dsi_nand.bin in the system folder");
+			arqLoadError(environ_cb, log_cb, "arqNDS", "a DSi title needs dsi_bios9.bin and dsi_bios7.bin (64 KB each), dsi_firmware.bin and dsi_nand.bin in the system folder");
 			return false;
 		}
 	}

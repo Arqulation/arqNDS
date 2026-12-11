@@ -15,9 +15,9 @@ static uint32_t read32(const uint8_t* p) {
 	return p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
 }
 
-bool dsiLoadSystem(struct NDS* nds, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize, const uint8_t* nand, size_t nandSize) {
+bool dsiLoadSystem(struct NDS* nds, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize, const uint8_t* nand, size_t nandSize) {
 	// The image ends in no$gba's 40h-byte footer: "DSi eMMC CID/CPU", the CID, the console ID.
-	if (!bios9 || !bios7 || !firmware || firmwareSize < SIZE_DSI_FIRMWARE || !nand || nandSize < 0x40 || memcmp(nand + nandSize - 0x40, "DSi eMMC CID/CPU", 16) != 0) {
+	if (!bios9 || bios9Size != SIZE_DSI_BIOS || !bios7 || bios7Size != SIZE_DSI_BIOS || !firmware || firmwareSize < SIZE_DSI_FIRMWARE || !nand || nandSize < 0x40 || memcmp(nand + nandSize - 0x40, "DSi eMMC CID/CPU", 16) != 0) {
 		return false;
 	}
 	struct Dsi* dsi = nds->dsi;

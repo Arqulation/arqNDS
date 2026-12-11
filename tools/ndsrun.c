@@ -304,8 +304,12 @@ int main(int argc, char** argv) {
 		ndsSetLanguage(nds, language);
 		ndsSetRumblePak(nds, rumble);
 	}
-	if (!nds || !ndsLoadSystem(nds, bios9, bios7, firmware, nf) || !ndsLoadGame(nds, rom, nr)) {
-		fprintf(stderr, "can't load\n");
+	if (!nds || !ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf)) {
+		fprintf(stderr, "can't load the BIOSes and firmware (bios9.bin 4K, bios7.bin 16K, firmware.bin 256K)\n");
+		return 1;
+	}
+	if (!ndsLoadGame(nds, rom, nr)) {
+		fprintf(stderr, "can't load the game: its header doesn't fit the file\n");
 		return 1;
 	}
 #if defined(ARQ_NDS_GPU)
@@ -348,8 +352,8 @@ int main(int argc, char** argv) {
 	uint8_t* dsi7 = systemFile(argv[1], "dsi_bios7.bin", &d7);
 	uint8_t* dsiFirmware = systemFile(argv[1], "dsi_firmware.bin", &df);
 	uint8_t* dsiNand = systemFile(argv[1], "dsi_nand.bin", &dn);
-	if (dsi9 && dsi7 && dsiFirmware && dsiNand && d9 >= 0x10000 && d7 >= 0x10000) {
-		if (!dsiLoadSystem(nds, dsi9, dsi7, dsiFirmware, df, dsiNand, dn)) {
+	if (dsi9 && dsi7 && dsiFirmware && dsiNand) {
+		if (!dsiLoadSystem(nds, dsi9, d9, dsi7, d7, dsiFirmware, df, dsiNand, dn)) {
 			fprintf(stderr, "the DSi files didn't load\n");
 		}
 	}

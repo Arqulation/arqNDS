@@ -431,9 +431,11 @@ enum Event {
 
 struct NDS* ndsCreate(void);
 void ndsDestroy(struct NDS*);
-// The BIOS and firmware dumps: bios9 4K, bios7 16K, firmware 256K.
-bool ndsLoadSystem(struct NDS*, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize);
-// The game; the emulator keeps its own copy.
+// The BIOS and firmware dumps: bios9 4K, bios7 16K, firmware 256K (or more). BIOSes of other sizes are
+// refused.
+bool ndsLoadSystem(struct NDS*, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize);
+// The game; the emulator keeps its own copy. One whose header puts its binaries past the image's end
+// is refused (cartLoad).
 bool ndsLoadGame(struct NDS*, const uint8_t* rom, size_t size);
 // Starts the game as the firmware would have left it (direct boot).
 void ndsReset(struct NDS*);

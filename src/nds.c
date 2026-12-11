@@ -103,8 +103,8 @@ void ndsDestroy(struct NDS* nds) {
 	free(nds);
 }
 
-bool ndsLoadSystem(struct NDS* nds, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize) {
-	if (!bios9 || !bios7 || !firmware || firmwareSize < SIZE_FIRMWARE) {
+bool ndsLoadSystem(struct NDS* nds, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize) {
+	if (!bios9 || bios9Size != SIZE_BIOS9 || !bios7 || bios7Size != SIZE_BIOS7 || !firmware || firmwareSize < SIZE_FIRMWARE) {
 		return false;
 	}
 	memcpy(nds->bios9, bios9, SIZE_BIOS9);

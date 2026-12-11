@@ -234,9 +234,9 @@ struct Dsi {
 // keeps a copy and scales it to the camera's output size.
 bool dsiSetCameraImage(struct NDS*, int camera, const uint32_t* pixels, int width, int height);
 
-// Setup: the DSi BIOSes (64K each), the SPI FLASH (128K) and the eMMC image (with no$gba's footer
-// for the CID and the console ID).
-bool dsiLoadSystem(struct NDS*, const uint8_t* bios9, const uint8_t* bios7, const uint8_t* firmware, size_t firmwareSize, const uint8_t* nand, size_t nandSize);
+// Setup: the DSi BIOSes (64K each; other sizes are refused), the SPI FLASH (128K) and the eMMC image
+// (with no$gba's footer for the CID and the console ID).
+bool dsiLoadSystem(struct NDS*, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize, const uint8_t* nand, size_t nandSize);
 void dsiReset(struct NDS*);
 // Before the eMMC's bytes from offset change, while a title runs: their sectors' contents are kept
 // as they were when it started. dsiNandMark makes the eMMC as it is now that starting point (after

@@ -155,8 +155,30 @@ bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* are
 	return good;
 }
 
+// What the header says that boot follows fits the image ("DS Cartridge Header"): the ARM9 and ARM7
+// binaries (offset at 20h and 30h, size at 2Ch and 3Ch) lie inside it. A DSi-only title (unit code
+// 3) has the whole DSi header (1000h bytes), its ARM9i and ARM7i binaries inside (1C0h and 1D0h, 1CCh
+// and 1DCh), and public and private saves (238h, 23Ch) of at most DSI_SAVE_MOST, as they're made on
+// the eMMC at that size (the largest in the DSiware set is under 12 MB).
+enum { DSI_SAVE_MOST = 32 << 20 };
+
+static bool inside(const uint8_t* rom, uint32_t size, uint32_t offsetAt, uint32_t sizeAt) {
+	return (uint64_t) read32(rom + offsetAt) + read32(rom + sizeAt) <= size;
+}
+
+static bool headerFits(const uint8_t* rom, uint32_t size) {
+	if (size < 0x200 || !inside(rom, size, 0x20, 0x2C) || !inside(rom, size, 0x30, 0x3C)) {
+		return false;
+	}
+	if (rom[0x12] != 3) {
+		return true;
+	}
+	return size >= 0x1000 && inside(rom, size, 0x1C0, 0x1CC) && inside(rom, size, 0x1D0, 0x1DC) && read32(rom + 0x238) <= DSI_SAVE_MOST
+	    && read32(rom + 0x23C) <= DSI_SAVE_MOST;
+}
+
 bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
-	if (size < 0x200) {
+	if (!headerFits(rom, size)) {
 		return false;
 	}
 	cartUnload(nds);
@@ -189,7 +211,9 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	if (nandHeader || !memcmp(cart->gameCode, "UXB", 3) || !memcmp(cart->gameCode, "UOR", 3)) {
 		cart->isNand = true;
 		cart->chipId = 0xEC | 0x7F << 8 | (cart->gameCode[1] == 'X' ? 1u : 0u) << 16 | 0x88u << 24 | ((rom[0x12] & 2) ? 0x20000000u : 0);
-		uint32_t rwStart = (uint32_t) (rom[0x96] | rom[0x97] << 8) * nandUnit;
+		// (Past the chip's end, as in a prototype's FFFFh, the RW region is empty.)
+		uint64_t const rwAt = (uint64_t) (rom[0x96] | rom[0x97] << 8) * nandUnit;
+		uint32_t rwStart = rwAt < 0x07A00000 ? (uint32_t) rwAt : 0x07A00000;
 		if (!rwStart) {
 			// The oldest NAND title leaves the header's region entries zero; its RW region is 8MB below
 			// the reserved region at 7A00000h.
