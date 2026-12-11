@@ -466,6 +466,10 @@ uint32_t ndsSaveWrites(const struct NDS*);
 // writes one there and fails when it doesn't fit. ndsLoadState leaves the machine as it was when it
 // refuses a state.
 size_t ndsStateSize(struct NDS*);
+// The most ndsStateSize can be for the game as it is now, for a frontend that keeps one buffer: the
+// polygon lists full, a backup chip not yet known at 512K, a DSi title with 2048 more sectors written.
+// A FLASH chip grown past 512K, or more sectors, can still outgrow it.
+size_t ndsStateRoom(struct NDS*);
 bool ndsSaveState(struct NDS*, uint8_t* out, size_t capacity);
 bool ndsLoadState(struct NDS*, const uint8_t* state, size_t size);
 // Moves a running game to Fast mode or the interpreter, through a save state; false (and nothing

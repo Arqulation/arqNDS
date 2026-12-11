@@ -19,6 +19,12 @@
 //   memories, then each eMMC sector written since the title started (its number, its 512 bytes).
 // What points somewhere, the loaded BIOSes and files, and the frontend's choices (Fast mode) stay as
 // the running machine has them. States are taken between frames, with the drawing threads done.
+//
+// A state holds the machine alone: what points somewhere in this process, what is kept to save work
+// (caches, and the counts that say when they're out of date) and the frontend's bookkeeping go in as
+// zeros (clearNds, gpu3dStateSave). So two runs to the same frame make the same bytes, and so does a
+// state saved after loading one, as netplay and run-ahead need. A load keeps the running machine's
+// caches where what they came from hasn't changed: compiled code, decoded textures.
 
 enum { STATE_VERSION = 1, SECTOR = 512 };
 
@@ -80,6 +86,59 @@ static size_t dsiBytes(void) {
 	return sizeof(struct Dsi) - offsetof(struct Dsi, scfgRom);
 }
 
+static void clearBytes(uint8_t* at, size_t offset, size_t size) {
+	memset(at + offset, 0, size);
+}
+
+#define CLEAR(at, type, field) clearBytes(at, offsetof(type, field), sizeof(((type*) 0)->field))
+
+// struct NDS as a state has it (see above): the fields ndsLoadState takes from the running machine.
+static void clearNds(uint8_t* at) {
+	CLEAR(at, struct NDS, cp15.cachable);
+	CLEAR(at, struct NDS, main);
+	CLEAR(at, struct NDS, vram);
+	CLEAR(at, struct NDS, vramPageBgA);
+	CLEAR(at, struct NDS, vramPageBgB);
+	CLEAR(at, struct NDS, vramPageObjA);
+	CLEAR(at, struct NDS, vramPageObjB);
+	CLEAR(at, struct NDS, vramPageTexture);
+	CLEAR(at, struct NDS, vramPageTexPalette);
+	CLEAR(at, struct NDS, video2dGen);
+	CLEAR(at, struct NDS, vramMaps);
+	CLEAR(at, struct NDS, video3dFrames);
+	CLEAR(at, struct NDS, vramGen);
+	CLEAR(at, struct NDS, screenTop);
+	CLEAR(at, struct NDS, screenBottom);
+	CLEAR(at, struct NDS, cart);
+	CLEAR(at, struct NDS, gpu3d);
+	CLEAR(at, struct NDS, spu);
+	CLEAR(at, struct NDS, audio);
+	CLEAR(at, struct NDS, audioCapacity);
+	CLEAR(at, struct NDS, audioCount);
+	CLEAR(at, struct NDS, dsi);
+	CLEAR(at, struct NDS, decoded9);
+	CLEAR(at, struct NDS, decoded7);
+	CLEAR(at, struct NDS, jit);
+	CLEAR(at, struct NDS, jitUntil);
+	CLEAR(at, struct NDS, jitExit);
+	CLEAR(at, struct NDS, codePages);
+}
+
+// Fast mode: the blocks compiled from code a load changes go, word by word, as writes there would
+// take them; the rest stay compiled. `before` and `after` are the memory of code pages from `page` on.
+static void dropChanged(struct NDS* nds, int page, const uint8_t* before, const uint8_t* after, size_t size) {
+	for (size_t at = 0; at < size; at += 0x1000, ++page) {
+		if (!jitPageHasBlocks(nds, page) || !memcmp(before + at, after + at, 0x1000)) {
+			continue;
+		}
+		for (uint32_t offset = 0; offset < 0x1000; offset += 4) {
+			if (memcmp(before + at + offset, after + at + offset, 4)) {
+				jitInvalidate(nds, page, offset);
+			}
+		}
+	}
+}
+
 static uint32_t saveBytes(const struct Cart* cart) {
 	return cart && cart->save ? cart->saveSize : 0;
 }
@@ -122,8 +181,26 @@ size_t ndsStateSize(struct NDS* nds) {
 	return (size_t) h.size;
 }
 
+size_t ndsStateRoom(struct NDS* nds) {
+	video2dSync(nds);
+	struct StateHeader h;
+	header(nds, &h);
+	h.gpu3dSize = (uint32_t) gpu3dStateRoom();
+	// A backup chip not yet known, or FLASH without a save file, can still grow (cart.c): to 512K.
+	const struct Cart* cart = nds->cart;
+	if (cart && !cart->isNand && !cart->saveFixed && h.saveSize < (512u << 10)) {
+		h.saveSize = 512u << 10;
+	}
+	// A DSi title's eMMC sectors: room for 2048 more to be written.
+	if (h.dsiMode) {
+		h.sectors += 2048;
+	}
+	return sizeof(h) + (size_t) bodySize(&h, cart != NULL);
+}
+
 bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 	video2dSync(nds);
+	gpu3dStateBegin(nds);
 	struct StateHeader h;
 	header(nds, &h);
 	if (capacity < h.size) {
@@ -133,18 +210,24 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 	memcpy(at, &h, sizeof(h));
 	at += sizeof(h);
 	memcpy(at, nds, sizeof(*nds));
+	clearNds(at);
 	at += sizeof(*nds);
 	memcpy(at, nds->main, mainBytes(nds));
 	at += mainBytes(nds);
 	memcpy(at, nds->vram, SIZE_VRAM);
 	at += SIZE_VRAM;
-	gpu3dStateSave(nds, at);
+	// The 3D engine last, as the frame it draws may still be drawing.
+	uint8_t* const gpu3dAt = at;
 	at += h.gpu3dSize;
 	spuStateSave(nds, at);
 	at += spuStateSize();
 	if (nds->cart) {
 		const struct Cart* cart = nds->cart;
 		memcpy(at, cart, sizeof(*cart));
+		CLEAR(at, struct Cart, rom);
+		CLEAR(at, struct Cart, save);
+		CLEAR(at, struct Cart, nand);
+		CLEAR(at, struct Cart, dsiSave);
 		at += sizeof(*cart);
 		if (h.saveSize) {
 			memcpy(at, cart->save, h.saveSize);
@@ -166,6 +249,7 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 			at += 4 + SECTOR;
 		}
 	}
+	gpu3dStateSave(nds, gpu3dAt);
 	return true;
 }
 
@@ -264,11 +348,37 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	nds->jitExit = false;
 	memcpy(nds->bios9, live->bios9, sizeof(nds->bios9));
 	memcpy(nds->bios7, live->bios7, sizeof(nds->bios7));
+	// The caches' counts and the compiled code go on from the running machine's.
+	memcpy(nds->codePages, live->codePages, sizeof(nds->codePages));
+	memcpy(nds->video2dGen, live->video2dGen, sizeof(nds->video2dGen));
+	nds->vramMaps = live->vramMaps;
+	// (The 3D frame in the state is another than the one drawn last.)
+	nds->video3dFrames = live->video3dFrames + 1;
+	memcpy(nds->vramGen, live->vramGen, sizeof(nds->vramGen));
+	if (nds->jit) {
+		dropChanged(nds, CODE_SHARED, live->sharedWram, nds->sharedWram, SIZE_SHARED_WRAM);
+		dropChanged(nds, CODE_WRAM7, live->arm7Wram, nds->arm7Wram, SIZE_ARM7_WRAM);
+		dropChanged(nds, CODE_ITCM, live->itcm, nds->itcm, SIZE_ITCM);
+	}
 	free(live);
 	const uint8_t* at = body + sizeof(*nds);
+	if (nds->jit) {
+		dropChanged(nds, CODE_MAIN, nds->main, at, mainBytes(nds));
+	}
 	memcpy(nds->main, at, mainBytes(nds));
 	at += mainBytes(nds);
-	memcpy(nds->vram, at, SIZE_VRAM);
+	// VRAM banks C and D, where the ARM7 can run code from (CODE_VRAM7).
+	if (nds->jit) {
+		dropChanged(nds, CODE_VRAM7, nds->vram + 0x40000, at + 0x40000, 0x40000);
+	}
+	// Decoded textures and 2D lines are kept by the generation of their 16K of VRAM, which goes up
+	// where the state changes it.
+	for (size_t page = 0; page < SIZE_VRAM >> 14; ++page) {
+		if (memcmp(nds->vram + (page << 14), at + (page << 14), 1u << 14)) {
+			memcpy(nds->vram + (page << 14), at + (page << 14), 1u << 14);
+			nds->vramGen[page]++;
+		}
+	}
 	spuStateLoad(nds, spuAt);
 	if (cart) {
 		uint8_t* rom = cart->rom;
@@ -304,7 +414,9 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	cp15Refresh(nds);
 	video2dForget(nds);
 	if (nds->jit) {
-		jitFlush(nds);
+		// All compiled code goes if the state maps memory otherwise.
+		jitMemoryChanged(nds);
+		nds->jitExit = false;
 	} else if (h.fast) {
 		arm9Refetch(nds);
 		arm7Refetch(nds);

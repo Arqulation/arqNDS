@@ -69,5 +69,7 @@ void jitRun(struct NDS*, int cpu, int64_t until);
 bool jitMustStop(struct NDS*, int core);
 // A write landed in a page blocks were compiled from (offset within the page).
 void jitInvalidate(struct NDS*, int page, uint32_t offset);
+// Whether blocks were compiled from a code page (any page, CODE_VRAM7's too).
+bool jitPageHasBlocks(const struct NDS*, int page);
 
 #endif

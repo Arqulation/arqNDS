@@ -51,6 +51,11 @@ int gpu3dBuffer(const struct NDS*);
 // Save states (state.c), once the geometry thread and the frame being drawn are done: the engine,
 // the polygons in both lists and the frame drawn last.
 size_t gpu3dStateSize(struct NDS*);
+// The most gpu3dStateSize can be (both polygon lists full).
+size_t gpu3dStateRoom(void);
+// Before a state is saved: a frame deferred starts drawing, and the geometry thread is done.
+// gpu3dStateSave waits for the frame, so the rest of the state can be copied while it draws.
+void gpu3dStateBegin(struct NDS*);
 void gpu3dStateSave(struct NDS*, uint8_t* out);
 bool gpu3dStateLoad(struct NDS*, const uint8_t* in, size_t size);
 

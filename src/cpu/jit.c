@@ -398,6 +398,10 @@ static void addToPage(struct NDS* nds, int page, uint32_t entry) {
 	}
 }
 
+bool jitPageHasBlocks(const struct NDS* nds, int page) {
+	return nds->jit && nds->jit->pages[page].count != 0;
+}
+
 void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 	struct Jit* j = nds->jit;
 	if (!j) {

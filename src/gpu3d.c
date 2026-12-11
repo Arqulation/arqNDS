@@ -3661,14 +3661,32 @@ const uint32_t* gpu3dLine(struct NDS* nds, int line) {
 }
 
 // A state holds the engine up to its per-pixel buffers (refilled by each frame drawn), then the
-// polygons in both lists. The frame drawn last stays, as the 2D engines still show it.
+// polygons in both lists. The frame drawn last stays, as the 2D engines still show it. What points
+// somewhere and what is kept to save work go in as zeros (see state.c): gpu3dStateLoad takes those from
+// the running engine, or works them out again.
 static size_t stateHead(void) {
 	return offsetof(struct Gpu3D, depthBuf);
 }
 
+static void clearBytes(uint8_t* at, size_t offset, size_t size) {
+	memset(at + offset, 0, size);
+}
+
+#define CLEAR3D(at, field) clearBytes(at, offsetof(struct Gpu3D, field), sizeof(((struct Gpu3D*) 0)->field))
+
+size_t gpu3dStateRoom(void) {
+	return stateHead() + 2 * (size_t) MAX_POLYGONS * sizeof(struct Polygon);
+}
+
+void gpu3dStateBegin(struct NDS* nds) {
+	if (nds->gpu3d->thread->deferred) {
+		startRender(nds);
+	}
+	gpu3dSyncGeometry(nds);
+}
+
 size_t gpu3dStateSize(struct NDS* nds) {
 	struct Gpu3D* g = nds->gpu3d;
-	gpu3dSync(nds);
 	gpu3dSyncGeometry(nds);
 	return stateHead() + (size_t) (g->polyCount[0] + g->polyCount[1]) * sizeof(struct Polygon);
 }
@@ -3678,6 +3696,33 @@ void gpu3dStateSave(struct NDS* nds, uint8_t* out) {
 	gpu3dSync(nds);
 	gpu3dSyncGeometry(nds);
 	memcpy(out, g, stateHead());
+	CLEAR3D(out, thread);
+	CLEAR3D(out, geo);
+	CLEAR3D(out, inFlight);
+	CLEAR3D(out, cpuMatrices);
+	CLEAR3D(out, cpuMatricesRead);
+	CLEAR3D(out, cpu);
+	CLEAR3D(out, polys);
+	CLEAR3D(out, r.texture);
+	CLEAR3D(out, r.texPalette);
+	// (The frame the registers were taken at, for NDS_3DDUMP, and the polygon list drawn: a scene like
+	// the last one isn't drawn again, which a state's next frame always is.)
+	CLEAR3D(out, r.frame);
+	CLEAR3D(out, r.buffer);
+	CLEAR3D(out, fogDensity);
+	CLEAR3D(out, fogKey);
+	CLEAR3D(out, fogKeyTable);
+	CLEAR3D(out, fogValid);
+	CLEAR3D(out, texCache);
+	CLEAR3D(out, polyTex);
+	CLEAR3D(out, lastR);
+	CLEAR3D(out, lastPolys);
+	CLEAR3D(out, lastCount);
+	CLEAR3D(out, lastSort);
+	CLEAR3D(out, lastValid);
+	CLEAR3D(out, lastMaps);
+	CLEAR3D(out, order);
+	CLEAR3D(out, orderCount);
 	// The frame drawn last goes where frame is.
 	if (g->target) {
 		memcpy(out + offsetof(struct Gpu3D, frame), g->frame2, sizeof(g->frame));
@@ -3685,7 +3730,13 @@ void gpu3dStateSave(struct NDS* nds, uint8_t* out) {
 	out += stateHead();
 	for (int b = 0; b < 2; ++b) {
 		memcpy(out, g->polys[b], (size_t) g->polyCount[b] * sizeof(struct Polygon));
-		out += (size_t) g->polyCount[b] * sizeof(struct Polygon);
+		// The vertices past a polygon's count are what an earlier one left in its place: zeros here.
+		int const most = (int) (sizeof(g->polys[b][0].v) / sizeof(g->polys[b][0].v[0]));
+		for (int i = 0; i < g->polyCount[b]; ++i) {
+			int const count = g->polys[b][i].count < 0 ? 0 : g->polys[b][i].count > most ? most : g->polys[b][i].count;
+			memset(out + offsetof(struct Polygon, v) + (size_t) count * sizeof(struct Vertex), 0, (size_t) (most - count) * sizeof(struct Vertex));
+			out += sizeof(struct Polygon);
+		}
 	}
 }
 
@@ -3702,6 +3753,8 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	    || size != stateHead() + (size_t) (counts[0] + counts[1]) * sizeof(struct Polygon)) {
 		return false;
 	}
+	// A frame deferred and not yet drawn is the old machine's: it isn't drawn now.
+	g->thread->deferred = false;
 	gpu3dSync(nds);
 	gpu3dSyncGeometry(nds);
 	struct Polygon* polys[2] = { g->polys[0], g->polys[1] };
@@ -3720,18 +3773,13 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	g->target = 0;
 	g->inFlight = false;
 	g->cpuMatrices = false;
+	g->cpuMatricesRead = false;
 	geo->safeVertices = 0;
-	// What was kept from frames drawn before goes: the decoded textures, the fog table, and the frame
-	// the next one is compared with.
-	texCacheClear(texCache);
+	// The fog table is worked out again, and the next frame isn't compared with the last one drawn
+	// (the state's fields for these are zeros). The decoded textures stay: they are kept by their VRAM's
+	// generation, which goes up where the state changes it (state.c).
 	g->fogValid = false;
 	g->lastValid = false;
-	memset(g->r.texture, 0, sizeof(g->r.texture));
-	memset(g->r.texPalette, 0, sizeof(g->r.texPalette));
-	memset(&g->lastR, 0, sizeof(g->lastR));
-	memset(g->polyTex, 0, sizeof(g->polyTex));
-	memset(g->order, 0, sizeof(g->order));
-	g->orderCount = 0;
 	for (int b = 0; b < 2; ++b) {
 		memcpy(g->polys[b], in, (size_t) counts[b] * sizeof(struct Polygon));
 		in += (size_t) counts[b] * sizeof(struct Polygon);

@@ -43,9 +43,13 @@ changing.
 | DSi game cards (DSi only) | 13 | 11 running, 2 waiting on the DSP |
 | DSiware | 24 | 20 running (two of them sit on their first question, whether the clock is right); 1 waiting on the DSP; 2 Korean titles look for fonts only a Korean console's eMMC has; 1 is system data, not a program |
 | Save states | 22 | A run continued from a state matches the unbroken run picture for picture and sample for sample: 6 DS games, 2 DSi cards and 3 DSiware titles, each in both modes |
+| Run-ahead and netplay | 6 DS games in both modes, 5 DSi titles | A state comes out the same, byte for byte, however the run reached its frame: straight through, from a loaded state (also one loaded after the game's own first frames, as a netplay client joins), with `ndsrun --runahead` 1 or 2, or on 64-bit ARM. In RetroArch, run-ahead (one instance or two) and preemptive frames show the same pictures as a plain run, and two instances in netplay stay in step |
 | libretro core | | The same pictures as `ndsrun`; its options pass Arqulators' `optcheck` |
 | 64-bit ARM | 11 games, 3000 frames each, on a handheld with a Snapdragon 865 | Fast mode gives the same pictures as on x86-64, frame for frame |
 | 32-bit ARM | 161 games, 3000 frames each, on a Raspberry Pi 5 running 32-bit code | Fast mode gives the same pictures and sound as the 64-bit ARM build, frame for frame |
+
+Netplay passes on what RetroArch's netplay carries: the buttons, and the right stick's cursor where it
+carries the sticks too. A mouse's or touchscreen's touches don't reach the other player.
 
 Speed on that handheld, in milliseconds a frame (a frame lasts 16.7), over the second half of those
 runs (`ndsrun --time-from 1500`): in Fast mode on the four big cores, 0.5 to 3.2 on average for

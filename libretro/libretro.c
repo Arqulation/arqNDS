@@ -103,9 +103,11 @@ static int language(void) {
 }
 
 // Frame skipping: the option (0 off, -1 Auto, else frames left undrawn after each drawn), what the
-// frontend says of its sound buffer (for Auto), and the frames left undrawn in a row.
+// frontend says of its sound buffer (for Auto), and the frames left undrawn in a row. And whether the
+// last frame run was one the frontend shows no one (run-ahead's, netplay's replays), which are left
+// undrawn too.
 static int frameSkip, skipRun;
-static bool soundActive, soundShort, canDupe;
+static bool soundActive, soundShort, canDupe, lastHidden;
 static unsigned soundFull;
 
 static void soundBufferStatus(bool active, unsigned occupancy, bool underrunLikely) {
@@ -160,8 +162,6 @@ static void updateRumble(void) {
 // breath of noise.
 static struct retro_microphone_interface micInterface;
 static retro_microphone_t* mic;
-static uint32_t micSeed = 1;
-static int64_t micOwed;
 
 static void micOpen(void) {
 	bool const want = optionIs(environ_cb, "arq_nds_mic", "host");
@@ -184,17 +184,25 @@ static void micClose(void) {
 	}
 }
 
+// The samples heard before frame f, at NDS_MIC_RATE a second (f * rate * frame length, in two parts
+// that each fit in 64 bits).
+static uint64_t micSamplesBefore(uint64_t f) {
+	uint64_t const perFrame = (uint64_t) NDS_MIC_RATE * NDS_CYCLES_PER_FRAME, second = 2 * (uint64_t) NDS_BUS_HZ;
+	return f / second * perFrame + f % second * perFrame / second;
+}
+
 static void feedMicrophone(bool blowing) {
-	// NDS_MIC_RATE samples a second, at the console's 59.83 frames a second: 547 or 548 a frame.
+	// 547 or 548 samples a frame, at the console's 59.83 frames a second. How many, and the breath's
+	// noise, go by the frame's number, so a frame run again (run-ahead, netplay) hears the same.
 	static int16_t samples[1024];
-	micOwed += (int64_t) NDS_MIC_RATE * NDS_CYCLES_PER_FRAME;
-	int const count = (int) (micOwed / (2 * (int64_t) NDS_BUS_HZ));
-	micOwed -= (int64_t) count * 2 * NDS_BUS_HZ;
+	uint64_t const frame = nds->frame;
+	int const count = (int) (micSamplesBefore(frame + 1) - micSamplesBefore(frame));
 	int got = mic ? micInterface.read_mic(mic, samples, (size_t) count) : 0;
 	for (int i = got < 0 ? 0 : got; i < count; ++i) {
 		samples[i] = 0;
 	}
 	if (blowing) {
+		uint32_t micSeed = (uint32_t) frame * 2654435761u + 1;
 		for (int i = 0; i < count; ++i) {
 			micSeed = micSeed * 1103515245u + 12345u;
 			int const v = samples[i] + (int) ((micSeed >> 16) & 0xFFFF) - 0x8000;
@@ -280,7 +288,8 @@ static void geometry(struct retro_game_geometry* g) {
 	g->aspect_ratio = (float) outW / (float) outH;
 }
 
-// ---- Touching: a mouse or touchscreen through the frontend's pointer, or the stick's cursor.
+// ---- Touching: a mouse or touchscreen through the frontend's pointer, or the stick's cursor. The
+// cursor goes on from frame to frame, so states hold it too (retro_serialize).
 
 static int cursorX = NDS_WIDTH / 2 << 8, cursorY = NDS_HEIGHT / 2 << 8;
 static int cursorShown;
@@ -647,7 +656,6 @@ bool retro_load_game(const struct retro_game_info* game) {
 		if (!environ_cb(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface)) {
 			memset(&micInterface, 0, sizeof(micInterface));
 		}
-		micOwed = 0;
 	}
 	bool ok = nds && ndsLoadSystem(nds, bios9, bios7, firmware, nf) && ndsLoadGame(nds, rom, nr);
 	free(bios9);
@@ -737,6 +745,7 @@ void retro_unload_game(void) {
 		environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, &status);
 	}
 	frameSkip = skipRun = 0;
+	lastHidden = false;
 	ndsDestroy(nds);
 	nds = NULL;
 }
@@ -802,11 +811,25 @@ void retro_run(void) {
 	ndsSetTouch(nds, touching, tx, ty);
 	micOpen();
 	feedMicrophone(input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3) != 0);
+	// Frames the frontend shows no one (bit 0 of GET_AUDIO_VIDEO_ENABLE off: run-ahead's, netplay's
+	// replays) are left undrawn like Frame Skip's. Their sound goes only where the frontend wants it.
+	int shown = 3;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &shown)) {
+		shown = 3;
+	}
+	bool const hidden = !(shown & 1);
 	readFrameSkip();
-	bool const skip = frameSkip && skipAfter(skipRun);
-	skipRun = skip ? skipRun + 1 : 0;
-	// The next frame is guessed from what this one does: right or wrong, the game runs the same.
-	ndsSkipFrame(nds, skip, frameSkip && skipAfter(skipRun));
+	bool skip = hidden;
+	if (!hidden) {
+		skip = frameSkip && skipAfter(skipRun);
+		skipRun = skip ? skipRun + 1 : 0;
+	}
+	// The next frame is guessed from what this one does: right or wrong, the game runs the same. The
+	// one after an unseen frame is drawn (its 3D is needed for a state, or for the seen frame); the one
+	// after a seen frame that followed an unseen one is guessed unseen, as run-ahead goes.
+	bool const skipNext = hidden ? false : (frameSkip && skipAfter(skipRun)) || lastHidden;
+	lastHidden = hidden;
+	ndsSkipFrame(nds, skip, skipNext);
 	ndsRunFrame(nds);
 	updateRumble();
 	if (skip && canDupe && outW == oldW && outH == oldH) {
@@ -815,7 +838,7 @@ void retro_run(void) {
 		compose();
 		video_cb(out, outW, outH, outW * sizeof(uint32_t));
 	}
-	if (nds->audioCount) {
+	if (nds->audioCount && (shown & 2)) {
 		audio_batch_cb(nds->audio, (size_t) nds->audioCount);
 	}
 	watchSaves();
@@ -823,10 +846,18 @@ void retro_run(void) {
 
 // ---- States
 
-// A DSi state grows with the eMMC sectors written since the title started: room is kept for more.
+// A state is the machine's (ndsSaveState), then the stick's cursor: where it is and how long it stays
+// shown, which go on from frame to frame like the machine. Then zeros up to the most a state can be
+// (ndsStateRoom), as run-ahead and netplay keep one buffer. A DSi state grows with the eMMC sectors
+// written since the title started. A state without the cursor (ndsrun's, or an older core's) leaves it
+// where it is.
+struct CursorState {
+	char magic[4];
+	int32_t x, y, shown;
+};
+
 static size_t stateRoom(void) {
-	size_t const now = ndsStateSize(nds);
-	return nds->dsiMode ? now + (1u << 20) : now;
+	return ndsStateRoom(nds) + sizeof(struct CursorState);
 }
 
 size_t retro_serialize_size(void) {
@@ -838,15 +869,28 @@ bool retro_serialize(void* data, size_t size) {
 		return false;
 	}
 	size_t const used = ndsStateSize(nds);
-	if (used < size) {
-		memset((uint8_t*) data + used, 0, size - used);
+	if (size - used < sizeof(struct CursorState)) {
+		return false;
 	}
+	struct CursorState const cursor = { { 'c', 'u', 'r', '1' }, cursorX, cursorY, cursorShown };
+	memcpy((uint8_t*) data + used, &cursor, sizeof(cursor));
+	memset((uint8_t*) data + used + sizeof(cursor), 0, size - used - sizeof(cursor));
 	return true;
 }
 
 bool retro_unserialize(const void* data, size_t size) {
 	if (!nds || !ndsLoadState(nds, data, size)) {
 		return false;
+	}
+	size_t const used = ndsStateSize(nds);
+	struct CursorState cursor;
+	if (size - used >= sizeof(cursor)) {
+		memcpy(&cursor, (const uint8_t*) data + used, sizeof(cursor));
+		if (!memcmp(cursor.magic, "cur1", 4)) {
+			cursorX = cursor.x;
+			cursorY = cursor.y;
+			cursorShown = cursor.shown;
+		}
 	}
 	// The motor's count comes from the state: no rumble for the jump.
 	rumbleSeen = ndsRumble(nds);

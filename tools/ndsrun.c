@@ -36,6 +36,8 @@
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 //   --save-state F FILE    a save state of the machine after F frames
 //   --load-state FILE      starts from a save state (at its frame) instead of the game's start
+//   --load-after N         first runs N frames from the game's start, untouched, as a netplay client
+//                          does before it is sent the host's state
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
@@ -44,6 +46,9 @@
 //                          Both also give the processor time per frame: this thread's (the CPUs and
 //                          what runs with them) and the whole program's (with the drawing threads).
 //   --frame-skip N         draws one frame in N + 1: --hash and --ppm-every give only frames drawn
+//   --runahead N           runs ahead as a frontend does: each frame unseen, a state saved, N frames
+//                          more (the last one seen), and the state loaded again. --wav and the states
+//                          are the real frames'; --hash and --ppm-every show the seen frame, N ahead
 //   --gpu vulkan|gl        draws the 3D frames on the GPU (src/gpu), with Vulkan or GL (a GLES 3.0
 //                          context of EGL's own, with no window), at --scale N times the resolution
 
@@ -211,6 +216,7 @@ int main(int argc, char** argv) {
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
 	long timeFrom = 0;
 	int frameSkip = 0;
+	int runahead = 0;
 	const char* gpuName = NULL;
 	int scale = 1;
 	int language = NDS_LANGUAGE_AUTO;
@@ -224,6 +230,7 @@ int main(int argc, char** argv) {
 	uint32_t wavBytes = 0;
 	const char* stateOut = NULL;
 	const char* stateIn = NULL;
+	long loadAfter = 0;
 	long stateAt = -1;
 	for (int i = 4; i < argc; ++i) {
 		if (!strcmp(argv[i], "--ppm-every") && i + 2 < argc) {
@@ -262,12 +269,16 @@ int main(int argc, char** argv) {
 			stateOut = argv[++i];
 		} else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) {
 			stateIn = argv[++i];
+		} else if (!strcmp(argv[i], "--load-after") && i + 1 < argc) {
+			loadAfter = atol(argv[++i]);
 		} else if (!strcmp(argv[i], "--status")) {
 			status = true;
 		} else if (!strcmp(argv[i], "--fast")) {
 			fast = true;
 		} else if (!strcmp(argv[i], "--frame-skip") && i + 1 < argc) {
 			frameSkip = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--runahead") && i + 1 < argc) {
+			runahead = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
 			gpuName = argv[++i];
 		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
@@ -371,6 +382,9 @@ int main(int argc, char** argv) {
 	ndsReset(nds);
 	long first = 0;
 	if (stateIn) {
+		for (long f = 0; f < loadAfter; ++f) {
+			ndsRunFrame(nds);
+		}
 		size_t size;
 		uint8_t* state = readFile(stateIn, &size);
 		if (!state || !ndsLoadState(nds, state, size)) {
@@ -380,6 +394,10 @@ int main(int argc, char** argv) {
 		free(state);
 		first = (long) nds->frame;
 	}
+	// Run-ahead's state buffer, sized once as a frontend sizes it.
+	size_t const aheadRoom = runahead > 0 ? ndsStateRoom(nds) : 0;
+	uint8_t* ahead = runahead > 0 ? malloc(aheadRoom) : NULL;
+	double aheadSave = 0, aheadLoad = 0;
 	double* times = timing && frames >= first ? malloc((size_t) (frames - first + 1) * sizeof(double)) : NULL;
 	size_t timed = 0;
 	double threadStart = 0, processStart = 0;
@@ -469,13 +487,39 @@ int main(int argc, char** argv) {
 			ndsSkipFrame(nds, !drawn, (f + 1 - first) % (frameSkip + 1) != 0);
 		}
 		double const start = times ? milliseconds() : 0;
-		ndsRunFrame(nds);
-		if (times && f >= timeFrom) {
-			times[timed++] = milliseconds() - start;
+		if (runahead > 0) {
+			ndsSkipFrame(nds, true, false);
 		}
+		ndsRunFrame(nds);
 		if (wav) {
 			fwrite(nds->audio, 4, (size_t) nds->audioCount, wav);
 			wavBytes += (uint32_t) nds->audioCount * 4;
+		}
+		if (runahead > 0) {
+			double const saveStart = milliseconds();
+			if (!ahead || !ndsSaveState(nds, ahead, aheadRoom)) {
+				fprintf(stderr, "frame %ld: the state outgrew its room (%zu bytes, now %zu)\n", f, aheadRoom, ndsStateSize(nds));
+				return 1;
+			}
+			double const loadStart = milliseconds();
+			if (times && f >= timeFrom) {
+				aheadSave += loadStart - saveStart;
+			}
+			for (int k = 1; k <= runahead; ++k) {
+				ndsSkipFrame(nds, k < runahead, k < runahead - 1 || k == runahead);
+				ndsRunFrame(nds);
+			}
+			double const loadAt = milliseconds();
+			if (!ndsLoadState(nds, ahead, aheadRoom)) {
+				fprintf(stderr, "frame %ld: the state didn't load\n", f);
+				return 1;
+			}
+			if (times && f >= timeFrom) {
+				aheadLoad += milliseconds() - loadAt;
+			}
+		}
+		if (times && f >= timeFrom) {
+			times[timed++] = milliseconds() - start;
 		}
 		if (hash && drawn) {
 			printf("%ld %016llx\n", f, (unsigned long long) hashScreens(nds));
@@ -517,8 +561,12 @@ int main(int argc, char** argv) {
 		double const process = clockMilliseconds(CLOCK_PROCESS_CPUTIME_ID) - processStart;
 		printf("time %zu frames %.3f s: mean %.2f ms, median %.2f, p95 %.2f, worst %.2f; cpu per frame %.2f ms, all threads %.2f\n", timed, total / 1e3,
 			total / (double) timed, times[timed / 2], times[timed * 95 / 100], times[timed - 1], thread / (double) timed, process / (double) timed);
+		if (runahead > 0 && timed) {
+			printf("runahead: saving %.2f ms and loading %.2f ms a frame\n", aheadSave / (double) timed, aheadLoad / (double) timed);
+		}
 	}
 	free(times);
+	free(ahead);
 	if (wav) {
 		// The mixer runs at the bus clock / 1024.
 		uint32_t rate = NDS_BUS_HZ / 1024;
