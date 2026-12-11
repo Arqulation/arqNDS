@@ -45,7 +45,9 @@ struct StateHeader {
 	uint8_t dsiMode;
 	// Saved in Fast mode, which doesn't keep the CPUs' prefetched instructions.
 	uint8_t fast;
-	uint8_t pad[2];
+	// With a GBA cartridge in the slot: its backup and FLASH state follow.
+	uint8_t gbaCart;
+	uint8_t pad;
 };
 
 static uint32_t layout(void) {
@@ -55,6 +57,7 @@ static uint32_t layout(void) {
 		offsetof(struct NDS, cart), offsetof(struct NDS, dsi), offsetof(struct NDS, codePages),
 		sizeof(struct Cart), offsetof(struct Cart, nand), sizeof(struct Dsi), offsetof(struct Dsi, scfgRom),
 		offsetof(struct Dsi, sd), offsetof(struct Dsi, tsc), spuStateSize(), SIZE_VRAM, SIZE_DSI_MAIN,
+		sizeof(struct GbaCart), offsetof(struct GbaCart, save),
 	};
 	uint32_t h = 2166136261u;
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
@@ -123,6 +126,7 @@ static void clearNds(uint8_t* at) {
 	CLEAR(at, struct NDS, jitExit);
 	CLEAR(at, struct NDS, codePages);
 	CLEAR(at, struct NDS, cheats);
+	CLEAR(at, struct NDS, gba);
 }
 
 // Fast mode: the blocks compiled from code a load changes go, word by word, as writes there would
@@ -157,6 +161,9 @@ static uint64_t bodySize(const struct StateHeader* h, bool cart) {
 	if (h->dsiMode) {
 		size += dsiBytes() + (uint64_t) h->sectors * (4 + SECTOR);
 	}
+	if (h->gbaCart) {
+		size += slot2StateBytes();
+	}
 	return size;
 }
 
@@ -172,6 +179,7 @@ static void header(struct NDS* nds, struct StateHeader* h) {
 	h->sectors = nds->dsiMode ? nds->dsi->nandOldCount : 0;
 	h->dsiMode = nds->dsiMode;
 	h->fast = nds->jit != NULL;
+	h->gbaCart = nds->gba != NULL;
 	h->size = sizeof(*h) + bodySize(h, nds->cart != NULL);
 }
 
@@ -250,6 +258,10 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 			at += 4 + SECTOR;
 		}
 	}
+	if (nds->gba) {
+		memcpy(at, nds->gba->save, slot2StateBytes());
+		at += slot2StateBytes();
+	}
 	gpu3dStateSave(nds, gpu3dAt);
 	return true;
 }
@@ -281,7 +293,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (memcmp(h.magic, "arqNDS", 7) || h.version != STATE_VERSION || h.layout != layout() || h.size > size
 	    || h.size != sizeof(h) + bodySize(&h, cart != NULL) || h.gameCode != now.gameCode || h.headerCrc != now.headerCrc
 	    || h.romSize != now.romSize || h.dsiMode != nds->dsiMode || h.nandCardSize != nandCardBytes(cart)
-	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u) {
+	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL)) {
 		return false;
 	}
 	const uint8_t* const body = state + sizeof(h);
@@ -289,6 +301,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	const uint8_t* const spuAt = gpu3dAt + h.gpu3dSize;
 	const uint8_t* const cartAt = spuAt + spuStateSize();
 	const uint8_t* const dsiAt = cartAt + (cart ? sizeof(struct Cart) + h.saveSize + h.nandCardSize : 0);
+	const uint8_t* const gbaAt = dsiAt + (h.dsiMode ? dsiBytes() + (size_t) h.sectors * (4 + SECTOR) : 0);
 	if (h.dsiMode) {
 		uint32_t const sectors = nds->dsi->nandSize / SECTOR;
 		for (uint32_t i = 0; i < h.sectors; ++i) {
@@ -344,7 +357,8 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	nds->fastSlice = live->fastSlice;
 	nds->language = live->language;
 	nds->owner = live->owner;
-	nds->rumblePak = live->rumblePak;
+	nds->slot2 = live->slot2;
+	nds->gba = live->gba;
 	nds->cheats = live->cheats;
 	memcpy(nds->userSettings, live->userSettings, sizeof(nds->userSettings));
 	nds->jitUntil = 0;
@@ -407,6 +421,9 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (h.dsiMode) {
 		memcpy((uint8_t*) nds->dsi + offsetof(struct Dsi, scfgRom), dsiAt, dsiBytes());
 		loadSectors(nds->dsi, dsiAt + dsiBytes(), h.sectors);
+	}
+	if (nds->gba) {
+		memcpy(nds->gba->save, gbaAt, slot2StateBytes());
 	}
 	// The CPUs' flags and banked registers put right, should the state be a crafted one (a state saved
 	// here is left as it was); then what is worked out from the registers, worked out again, and what

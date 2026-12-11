@@ -210,6 +210,23 @@ struct Wifi {
 	int64_t txWhen;
 };
 
+// What is in the GBA slot (ndsSetSlot2, ndsSetGbaCart, below; slot2.c).
+enum { NDS_SLOT2_EMPTY, NDS_SLOT2_RUMBLE, NDS_SLOT2_GBA, NDS_SLOT2_GUITAR };
+enum { GBA_SAVE_NONE, GBA_SAVE_SRAM, GBA_SAVE_FLASH64, GBA_SAVE_FLASH128 };
+
+// A GBA cartridge in the slot: its ROM, then what a state holds, its backup and the FLASH's
+// command under way.
+struct GbaCart {
+	uint8_t* rom;
+	uint32_t romSize;
+	uint8_t save[0x20000];
+	uint32_t saveSize;
+	uint8_t saveType;
+	uint8_t flashStep;
+	uint8_t flashMode;
+	uint8_t bank;
+};
+
 // The owner's details for the console's settings (ndsSetOwner, below).
 struct NdsOwner {
 	char name[64];
@@ -387,9 +404,12 @@ struct NDS {
 	int language;
 	struct NdsOwner owner;
 	uint8_t userSettings[0x200];
-	// A Rumble Pak in the GBA slot (ndsSetRumblePak); the motor's input (bit 1 of the last halfword
-	// written to the slot's ROM area), and how many times it has switched (ndsRumble).
-	bool rumblePak;
+	// What is in the GBA slot (NDS_SLOT2_...), a GBA cartridge, the Guitar Grip's frets held (bits
+	// 0-3 green, red, yellow, blue); a Rumble Pak's motor input (bit 1 of the last halfword written to
+	// the slot's ROM area), and how many times it has switched (ndsRumble).
+	uint8_t slot2;
+	uint8_t guitarFrets;
+	struct GbaCart* gba;
 	uint8_t rumbleLatch;
 	uint32_t rumbleSwitches;
 	// Cheats (cheats.c): the frontend's codes, kept across resets and state loads, and their C5
@@ -539,11 +559,21 @@ void ndsSetLanguage(struct NDS*, int language);
 // the birthday (month 1-12 and day 1-31, a day the month has; 0 keeps them).
 void ndsSetOwner(struct NDS*, const struct NdsOwner*);
 
-// A DS Rumble Pak in the GBA slot, for DS games (set before ndsReset; the DSi has no GBA slot). Its
-// motor turns while the game keeps switching it: ndsRumble counts the switches, and a frontend
-// rumbles while the count moves.
-void ndsSetRumblePak(struct NDS*, bool inserted);
+// What is in the GBA slot, for DS games (set before ndsReset; the DSi has no GBA slot): nothing, a
+// Rumble Pak or the Guitar Grip (ndsSetSlot2), or a GBA cartridge (ndsSetGbaCart: its ROM, and its
+// save, SRAM or FLASH, which the emulator keeps its own copy of and doesn't give back). A Rumble
+// Pak's motor turns while the game keeps switching it: ndsRumble counts the switches, and a frontend
+// rumbles while the count moves. The Guitar Grip's frets are given before each frame.
+void ndsSetSlot2(struct NDS*, int device);
+bool ndsSetGbaCart(struct NDS*, const uint8_t* rom, size_t size, const uint8_t* save, size_t saveSize);
+void ndsSetGuitarFrets(struct NDS*, unsigned frets);
 uint32_t ndsRumble(const struct NDS*);
+// slot2.c: the slot's areas as the CPU that owns it reads and writes them.
+uint32_t slot2Read(const struct NDS*, uint32_t address, int size, uint16_t exmem);
+void slot2Write(struct NDS*, uint32_t address, uint32_t value, int size);
+void slot2Reset(struct NDS*);
+void slot2Eject(struct NDS*);
+size_t slot2StateBytes(void);
 
 // Cheats: Action Replay DS codes as text, hex words in eights (spaces, '+' or new lines between),
 // cheat `index` added or replaced; run once a frame as the VBlank starts (cheats.c says how). False
@@ -571,7 +601,7 @@ static inline uint16_t ndsGbaSlotRom(const struct NDS* nds, uint32_t address, ui
 		half = (uint16_t) (address >> 1);
 		break;
 	}
-	return nds->rumblePak ? (uint16_t) (half & 0xFFFD) : half;
+	return nds->slot2 == NDS_SLOT2_RUMBLE ? (uint16_t) (half & 0xFFFD) : half;
 }
 
 // For debugging: NDS_TRACE9 / NDS_TRACE7 name a file that gets each instruction's PC and the

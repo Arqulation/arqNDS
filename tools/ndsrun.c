@@ -41,6 +41,8 @@
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
+//   --guitar FRETS         the Guitar Grip in the GBA slot, its frets (bits 0-3 green, red, yellow, blue) held
+//   --gba FILE             a GBA cartridge in the GBA slot, with FILE.sav as its save if there is one
 //   --cheat "CODES"        an Action Replay DS cheat (lines of two hex words), given again for more
 //   --owner "NAME:C:M:D"   the owner's nickname, favorite color (0-15), birthday month and day in the
 //                          console's settings (an empty or -1 field keeps the firmware's)
@@ -217,6 +219,8 @@ int main(int argc, char** argv) {
 	const char* touch = NULL;
 	const char* blow = NULL;
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
+	const char* gbaFile = NULL;
+	int guitarFrets = -1;
 	long timeFrom = 0;
 	int frameSkip = 0;
 	int runahead = 0;
@@ -293,6 +297,10 @@ int main(int argc, char** argv) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
 			rumble = true;
+		} else if (!strcmp(argv[i], "--gba") && i + 1 < argc) {
+			gbaFile = argv[++i];
+		} else if (!strcmp(argv[i], "--guitar") && i + 1 < argc) {
+			guitarFrets = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--owner") && i + 1 < argc) {
 			char text[128];
 			snprintf(text, sizeof(text), "%s", argv[++i]);
@@ -329,7 +337,23 @@ int main(int argc, char** argv) {
 		ndsSetFast(nds, fast);
 		ndsSetLanguage(nds, language);
 		ndsSetOwner(nds, &owner);
-		ndsSetRumblePak(nds, rumble);
+		ndsSetSlot2(nds, rumble ? NDS_SLOT2_RUMBLE : guitarFrets >= 0 ? NDS_SLOT2_GUITAR : NDS_SLOT2_EMPTY);
+		if (guitarFrets >= 0) {
+			ndsSetGuitarFrets(nds, (unsigned) guitarFrets);
+		}
+		if (gbaFile) {
+			size_t gn = 0, sn = 0;
+			char savePath[4096];
+			snprintf(savePath, sizeof(savePath), "%s.sav", gbaFile);
+			uint8_t* gba = readFile(gbaFile, &gn);
+			uint8_t* gbaSave = readFile(savePath, &sn);
+			if (!gba || !ndsSetGbaCart(nds, gba, gn, gbaSave, sn)) {
+				fprintf(stderr, "can't read the GBA cartridge %s\n", gbaFile);
+				return 1;
+			}
+			free(gba);
+			free(gbaSave);
+		}
 	}
 	if (!nds || !ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf)) {
 		fprintf(stderr, "can't load the BIOSes and firmware (bios9.bin 4K, bios7.bin 16K, firmware.bin 256K)\n");

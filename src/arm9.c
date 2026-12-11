@@ -351,23 +351,10 @@ static const uint16_t* vramArea9(struct NDS* nds, uint32_t address, uint32_t* of
 	}
 }
 
-// The GBA slot without a cartridge: its ROM reads back what ndsGbaSlotRom says, its RAM FFh, and 0
-// for the CPU that doesn't own it ("DS Memory Control - Cartridges and Main RAM").
+// The GBA slot (slot2.c), and 0 for the CPU that doesn't own it ("DS Memory Control - Cartridges and
+// Main RAM").
 static uint32_t gbaSlot(const struct NDS* nds, uint32_t address, int size, bool owner) {
-	if (!owner) {
-		return 0;
-	}
-	if ((address >> 24) >= 0x0A) {
-		return size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFF : 0xFF;
-	}
-	uint16_t const half = ndsGbaSlotRom(nds, address & ~1u, nds->io9.exmem);
-	if (size == 4) {
-		return half | (uint32_t) ndsGbaSlotRom(nds, (address & ~1u) + 2, nds->io9.exmem) << 16;
-	}
-	if (size == 2) {
-		return half;
-	}
-	return (address & 1) ? half >> 8 : half & 0xFF;
+	return owner ? slot2Read(nds, address, size, nds->io9.exmem) : 0;
 }
 
 // The bus as DMA sees it: without the TCMs, which are inside the CPU.
@@ -466,11 +453,9 @@ void ndsBusWrite9(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		return;
 	case 0x08:
 	case 0x09:
-		if (!(nds->io9.exmem & 0x80) && size > 1) {
-			ndsGbaSlotWrite(nds, value);
-			if (size == 4) {
-				ndsGbaSlotWrite(nds, value >> 16);
-			}
+	case 0x0A:
+		if (!(nds->io9.exmem & 0x80) && !nds->dsiMode) {
+			slot2Write(nds, address, value, size);
 		}
 		return;
 	case 0x05:

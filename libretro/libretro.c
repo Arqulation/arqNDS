@@ -62,8 +62,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"auto" },
 	{ "arq_nds_slot2", "GBA Slot", NULL,
 		"What is in the GBA slot for DS games. A Rumble Pak shakes the controller when a game that knows it "
-		"switches its motor. Applies on Restart.",
-		NULL, "system", { { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { NULL, NULL } }, "empty" },
+		"switches its motor. A GBA Cartridge is the .gba file named as the game, in its folder (with its "
+		"save beside it as .gba.sav), for games that read one. The Guitar Grip's frets are L2, L, R and R2. "
+		"Applies on Restart.",
+		NULL, "system",
+		{ { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { "gba", "GBA Cartridge" }, { "guitar", "Guitar Grip" }, { NULL, NULL } },
+		"empty" },
 	{ "arq_nds_nickname", "Nickname", NULL,
 		"The owner's name in the console's settings, which some games greet you by or show to other players. "
 		"Frontend's takes the frontend's username (in RetroArch, User: Username). Applies on Restart.",
@@ -177,8 +181,41 @@ static bool skipAfter(int run) {
 	return run < frameSkip;
 }
 
-static bool rumblePak(void) {
-	return optionIs(environ_cb, "arq_nds_slot2", "rumble");
+// The GBA slot, as the option has it; a GBA cartridge is <game>.gba beside the game.
+static bool guitar;
+static char gbaPath[4096];
+
+static void insertSlot2(void) {
+	guitar = optionIs(environ_cb, "arq_nds_slot2", "guitar");
+	if (optionIs(environ_cb, "arq_nds_slot2", "gba")) {
+		size_t size = 0, saveSize = 0;
+		uint8_t* rom = gbaPath[0] ? arqReadFile(gbaPath, &size) : NULL;
+		char savePath[sizeof(gbaPath) + 8];
+		snprintf(savePath, sizeof(savePath), "%s.sav", gbaPath);
+		uint8_t* save = rom ? arqReadFile(savePath, &saveSize) : NULL;
+		bool const in = rom && ndsSetGbaCart(nds, rom, size, save, saveSize);
+		free(rom);
+		free(save);
+		if (!in) {
+			ndsSetSlot2(nds, NDS_SLOT2_EMPTY);
+			if (log_cb) {
+				log_cb(RETRO_LOG_WARN, "arqNDS: no GBA cartridge at %s\n", gbaPath);
+			}
+		}
+		return;
+	}
+	ndsSetSlot2(nds, optionIs(environ_cb, "arq_nds_slot2", "rumble") ? NDS_SLOT2_RUMBLE : guitar ? NDS_SLOT2_GUITAR : NDS_SLOT2_EMPTY);
+}
+
+static void gbaPathFor(const char* gamePath) {
+	const char* slash = strrchr(gamePath, '/');
+	const char* back = strrchr(gamePath, '\\');
+	if (back && (!slash || back > slash)) {
+		slash = back;
+	}
+	const char* dot = strrchr(gamePath, '.');
+	size_t const length = dot && (!slash || dot > slash) ? (size_t) (dot - gamePath) : strlen(gamePath);
+	snprintf(gbaPath, sizeof(gbaPath), "%.*s.gba", (int) length, gamePath);
 }
 
 // The controller's rumble, on while the Rumble Pak's motor switched during the frame.
@@ -389,7 +426,7 @@ static void touch(bool* touching, int* x, int* y) {
 		dx += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X));
 		dy += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y));
 	}
-	bool const pressed = held(RETRO_DEVICE_ID_JOYPAD_R2) || held(RETRO_DEVICE_ID_JOYPAD_R3);
+	bool const pressed = (!guitar && held(RETRO_DEVICE_ID_JOYPAD_R2)) || held(RETRO_DEVICE_ID_JOYPAD_R3);
 	if (dx || dy || pressed) {
 		// Shown for three seconds after it last moved or touched.
 		cursorShown = 180;
@@ -637,7 +674,8 @@ static void describeInput(void) {
 	for (unsigned port = 0; port < PLAYERS_MOST; ++port) {
 		struct retro_input_descriptor const each[EACH] = {
 			D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
-			D(L, "L"), D(R, "R"), D(START, "Start"), D(SELECT, "Select"), D(L2, "Swap Screens"), D(R2, "Touch at the Cursor"),
+			D(L, guitar ? "Guitar Grip Red" : "L"), D(R, guitar ? "Guitar Grip Yellow" : "R"), D(START, "Start"), D(SELECT, "Select"),
+			D(L2, guitar ? "Guitar Grip Green" : "Swap Screens"), D(R2, guitar ? "Guitar Grip Blue" : "Touch at the Cursor"),
 			D(R3, "Touch at the Cursor"), D(L3, "Blow into the Microphone"),
 			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
 			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
@@ -721,7 +759,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 		ndsSetLanguage(nds, language());
 		struct NdsOwner const o = owner();
 		ndsSetOwner(nds, &o);
-		ndsSetRumblePak(nds, rumblePak());
+		gbaPathFor(game->path);
+		insertSlot2();
 		if (!environ_cb(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble)) {
 			rumble.set_rumble_state = NULL;
 		}
@@ -839,7 +878,8 @@ void retro_reset(void) {
 		ndsSetLanguage(nds, language());
 		struct NdsOwner const o = owner();
 		ndsSetOwner(nds, &o);
-		ndsSetRumblePak(nds, rumblePak());
+		insertSlot2();
+		describeInput();
 		ndsReset(nds);
 		rumbleSeen = 0;
 		saveSeen = saveWritten = ndsSaveWrites(nds);
@@ -861,7 +901,7 @@ void retro_run(void) {
 	unsigned const oldW = outW, oldH = outH;
 	readLayout();
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
-	bool const swap = held(RETRO_DEVICE_ID_JOYPAD_L2);
+	bool const swap = !guitar && held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {
 		swapped = !swapped;
 	}
@@ -877,10 +917,16 @@ void retro_run(void) {
 		RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_LEFT, RETRO_DEVICE_ID_JOYPAD_UP,
 		RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_R, RETRO_DEVICE_ID_JOYPAD_L };
 	uint16_t keys = 0x3FF, ext = 0x3;
-	for (int i = 0; i < 10; ++i) {
+	// With the Guitar Grip, L2, L, R and R2 are its frets.
+	int const keyCount = guitar ? 8 : 10;
+	for (int i = 0; i < keyCount; ++i) {
 		if (held(keyIds[i])) {
 			keys &= (uint16_t) ~(1u << i);
 		}
+	}
+	if (guitar) {
+		ndsSetGuitarFrets(nds, (held(RETRO_DEVICE_ID_JOYPAD_L2) ? 1u : 0) | (held(RETRO_DEVICE_ID_JOYPAD_L) ? 2u : 0)
+		                           | (held(RETRO_DEVICE_ID_JOYPAD_R) ? 4u : 0) | (held(RETRO_DEVICE_ID_JOYPAD_R2) ? 8u : 0));
 	}
 	if (held(RETRO_DEVICE_ID_JOYPAD_X)) {
 		ext &= ~1u;

@@ -19,7 +19,7 @@ plainly.
 | Sound | The 16 channels (PCM8, PCM16, IMA-ADPCM, PSG and noise), the mixer and both capture units, at 32,768 Hz |
 | Game cards | KEY1 and KEY2 encryption, saves on EEPROM, FLASH or FRAM (the chip and its size found from what the game does), NAND cards, and the infrared port's prefix (the cards' sensors read as still) |
 | The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the microphone (sound the frontend gives), the power manager and the firmware |
-| GBA slot | Empty, reading back what an empty slot does at each access time, or a Rumble Pak, whose motor the frontend's controller follows |
+| GBA slot | Empty, reading back what an empty slot does at each access time; a Rumble Pak, whose motor the frontend's controller follows; a GBA cartridge, its ROM with its SRAM or FLASH save, for DS games that read one; or the Guitar Grip |
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, or a picture the frontend gives), the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
@@ -102,6 +102,13 @@ Registers that GBATEK leaves undefined may hold other values. The one thing it c
 dump whose secure area is still encrypted, as a few dumps have it; those need `bios7.bin`, and the
 core says so.
 
+A GBA cartridge for the GBA slot is a `.gba` file named as the game, in the game's folder (for
+`Game.nds` or `Game.zip`, `Game.gba`), with its save beside it as `Game.gba.sav`. The DS game sees
+the cartridge and its save as they are; what it writes to the save stays in the running console and
+is not written back to the file. With the Guitar Grip in, L2, L, R and R2 are its green, red,
+yellow and blue frets, so the DS's L and R, the screen swap and R2's touch are off; R3 still
+touches.
+
 DSi titles (DSiware, and game cards made only for the DSi) run in DSi mode; everything else runs as
 on a DS. The game's save is `<game>.sav` in the frontend's save folder (a DSi title's private save
 beside it as `<game>.private.sav`), written a second after the game stops writing it and when the
@@ -117,7 +124,7 @@ game is closed.
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
-and what is in the GBA slot (nothing, or a Rumble Pak) under System, the owner's nickname, favorite
+and what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the screens'
 layout and the gap between them under Video, the stick's cursor and the microphone under Input, Shared
 Controls under Link. With the language on Auto, a DSi title made only for other regions gets its

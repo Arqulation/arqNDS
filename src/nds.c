@@ -82,6 +82,7 @@ void ndsDestroy(struct NDS* nds) {
 	video2dStop();
 	jitDestroy(nds);
 	cartUnload(nds);
+	slot2Eject(nds);
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
 	if (nds->dsi) {
@@ -293,7 +294,8 @@ void ndsReset(struct NDS* nds) {
 	int fastSlice = nds->fastSlice;
 	int language = nds->language;
 	struct NdsOwner owner = nds->owner;
-	bool rumblePak = nds->rumblePak;
+	uint8_t slot2 = nds->slot2;
+	struct GbaCart* gba = nds->gba;
 	struct Cheats* cheats = nds->cheats;
 	uint8_t settings[sizeof(nds->userSettings)];
 	memcpy(settings, nds->userSettings, sizeof(settings));
@@ -325,7 +327,9 @@ void ndsReset(struct NDS* nds) {
 	nds->fastSlice = fastSlice;
 	nds->language = language;
 	nds->owner = owner;
-	nds->rumblePak = rumblePak;
+	nds->slot2 = slot2;
+	nds->gba = gba;
+	slot2Reset(nds);
 	nds->cheats = cheats;
 	memcpy(nds->userSettings, settings, sizeof(settings));
 	if (nds->fast && !nds->jit) {
@@ -424,10 +428,6 @@ void ndsSetLanguage(struct NDS* nds, int language) {
 	nds->language = language >= NDS_LANGUAGE_JAPANESE && language <= NDS_LANGUAGE_CHINESE ? language : NDS_LANGUAGE_AUTO;
 }
 
-void ndsSetRumblePak(struct NDS* nds, bool inserted) {
-	nds->rumblePak = inserted;
-}
-
 uint32_t ndsRumble(const struct NDS* nds) {
 	return nds->rumbleSwitches;
 }
@@ -435,7 +435,7 @@ uint32_t ndsRumble(const struct NDS* nds) {
 // The Rumble Pak latches data bit 1 (its AD1 line) on each write ("DS Cart Rumble Pak").
 void ndsGbaSlotWrite(struct NDS* nds, uint32_t value) {
 	uint8_t const latch = (value >> 1) & 1;
-	if (nds->rumblePak && !nds->dsiMode && latch != nds->rumbleLatch) {
+	if (nds->slot2 == NDS_SLOT2_RUMBLE && !nds->dsiMode && latch != nds->rumbleLatch) {
 		nds->rumbleLatch = latch;
 		nds->rumbleSwitches++;
 	}
