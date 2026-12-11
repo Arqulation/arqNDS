@@ -3,7 +3,7 @@
 set(APP_ID arq_nds)
 set(APP_NAME arqNDS)
 set(APP_WORDMARK ARQNDS)
-set(APP_ACCENT Pink)
+set(APP_ACCENT White)
 set(APP_JAVA_PACKAGE org.arq_nds.app)
 set(APP_JAVA_CLASS Arq_nds)
 # Its version, and how it's built: the CMake option that turns it on, and its target.
