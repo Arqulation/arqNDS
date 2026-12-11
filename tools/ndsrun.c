@@ -42,6 +42,8 @@
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
 //   --cheat "CODES"        an Action Replay DS cheat (lines of two hex words), given again for more
+//   --owner "NAME:C:M:D"   the owner's nickname, favorite color (0-15), birthday month and day in the
+//                          console's settings (an empty or -1 field keeps the firmware's)
 //   --time                 how long each frame took to run: the mean, median, 95th percentile and worst
 //   --time-from F          the same, counting only frames from F on (past a game's start)
 //                          Both also give the processor time per frame: this thread's (the CPUs and
@@ -223,6 +225,7 @@ int main(int argc, char** argv) {
 	int language = NDS_LANGUAGE_AUTO;
 	const char* cheats[64];
 	int cheatCount = 0;
+	struct NdsOwner owner = { .color = -1 };
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
 	const char* cameraPaths[2] = { NULL, NULL };
@@ -290,6 +293,21 @@ int main(int argc, char** argv) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
 			rumble = true;
+		} else if (!strcmp(argv[i], "--owner") && i + 1 < argc) {
+			char text[128];
+			snprintf(text, sizeof(text), "%s", argv[++i]);
+			char* fields[4] = { text, NULL, NULL, NULL };
+			for (int f = 1; f < 4 && fields[f - 1]; ++f) {
+				char* colon = strchr(fields[f - 1], ':');
+				fields[f] = colon ? colon + 1 : NULL;
+				if (colon) {
+					*colon = 0;
+				}
+			}
+			snprintf(owner.name, sizeof(owner.name), "%.63s", fields[0]);
+			owner.color = fields[1] && *fields[1] ? atoi(fields[1]) : -1;
+			owner.month = fields[2] && *fields[2] ? atoi(fields[2]) : 0;
+			owner.day = fields[3] && *fields[3] ? atoi(fields[3]) : 0;
 		} else if (!strcmp(argv[i], "--cheat") && i + 1 < argc && cheatCount < 64) {
 			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
@@ -307,6 +325,7 @@ int main(int argc, char** argv) {
 	if (nds) {
 		ndsSetFast(nds, fast);
 		ndsSetLanguage(nds, language);
+		ndsSetOwner(nds, &owner);
 		ndsSetRumblePak(nds, rumble);
 	}
 	if (!nds || !ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf)) {

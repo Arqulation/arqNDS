@@ -38,6 +38,7 @@ static bool dsiTitle;
 
 static struct retro_core_option_v2_category optionCategories[] = {
 	{ "system", "System", "The console: how it is emulated." },
+	{ "system_firmware", "System: Firmware", "The owner's details in the console's settings." },
 	{ "system_performance", "System: Performance", "Leaving frames undrawn to keep up." },
 	{ "video", "Video", "Where the two screens go." },
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
@@ -62,6 +63,21 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What is in the GBA slot for DS games. A Rumble Pak shakes the controller when a game that knows it "
 		"switches its motor. Applies on Restart.",
 		NULL, "system", { { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { NULL, NULL } }, "empty" },
+	{ "arq_nds_nickname", "Nickname", NULL,
+		"The owner's name in the console's settings, which some games greet you by or show to other players. "
+		"Frontend's takes the frontend's username (in RetroArch, User: Username). Applies on Restart.",
+		NULL, "system_firmware", { { "firmware", "Firmware's" }, { "frontend", "Frontend's" }, { NULL, NULL } }, "firmware" },
+	{ "arq_nds_color", "Favorite Color", NULL,
+		"The owner's favorite color in the console's settings, which some games and menus are drawn in. "
+		"Applies on Restart.",
+		NULL, "system_firmware", { { "firmware", "Firmware's" }, { "0", "Gray" }, { "1", "Brown" }, { "2", "Red" }, { "3", "Pink" }, { "4", "Orange" }, { "5", "Yellow" }, { "6", "Lime" }, { "7", "Green" }, { "8", "Dark Green" }, { "9", "Sea Green" }, { "10", "Turquoise" }, { "11", "Blue" }, { "12", "Dark Blue" }, { "13", "Purple" }, { "14", "Violet" }, { "15", "Magenta" }, { NULL, NULL } }, "firmware" },
+	{ "arq_nds_birthday_month", "Birthday Month", NULL,
+		"The month of the owner's birthday in the console's settings, which some games celebrate. Applies on "
+		"Restart.",
+		NULL, "system_firmware", { { "firmware", "Firmware's" }, { "1", "January" }, { "2", "February" }, { "3", "March" }, { "4", "April" }, { "5", "May" }, { "6", "June" }, { "7", "July" }, { "8", "August" }, { "9", "September" }, { "10", "October" }, { "11", "November" }, { "12", "December" }, { NULL, NULL } }, "firmware" },
+	{ "arq_nds_birthday_day", "Birthday Day", NULL,
+		"The day of the owner's birthday, with Birthday Month. Applies on Restart.",
+		NULL, "system_firmware", { { "firmware", "Firmware's" }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { "4", NULL }, { "5", NULL }, { "6", NULL }, { "7", NULL }, { "8", NULL }, { "9", NULL }, { "10", NULL }, { "11", NULL }, { "12", NULL }, { "13", NULL }, { "14", NULL }, { "15", NULL }, { "16", NULL }, { "17", NULL }, { "18", NULL }, { "19", NULL }, { "20", NULL }, { "21", NULL }, { "22", NULL }, { "23", NULL }, { "24", NULL }, { "25", NULL }, { "26", NULL }, { "27", NULL }, { "28", NULL }, { "29", NULL }, { "30", NULL }, { "31", NULL }, { NULL, NULL } }, "firmware" },
 	{ "arq_nds_frame_skip", "Frame Skip", NULL,
 		"Leaves frames undrawn to keep up: Auto when the sound is about to run short, or this many after each "
 		"frame drawn. The game itself runs exactly the same, so netplay and replays are unaffected.",
@@ -100,6 +116,24 @@ static int language(void) {
 		{ "spanish", NDS_LANGUAGE_SPANISH }, { "chinese", NDS_LANGUAGE_CHINESE },
 	};
 	return optionChoice(environ_cb, "arq_nds_language", choices, sizeof(choices) / sizeof(choices[0]), NDS_LANGUAGE_AUTO);
+}
+
+// The owner's details for the console's settings: each the firmware's own unless an option gives it.
+static struct NdsOwner owner(void) {
+	struct NdsOwner o = { .color = -1 };
+	const char* username = NULL;
+	if (optionIs(environ_cb, "arq_nds_nickname", "frontend") && environ_cb(RETRO_ENVIRONMENT_GET_USERNAME, &username) && username) {
+		snprintf(o.name, sizeof(o.name), "%s", username);
+	}
+	const char* color = optionValue(environ_cb, "arq_nds_color");
+	const char* month = optionValue(environ_cb, "arq_nds_birthday_month");
+	const char* day = optionValue(environ_cb, "arq_nds_birthday_day");
+	o.color = color && strcmp(color, "firmware") ? atoi(color) : -1;
+	if (month && day && strcmp(month, "firmware") && strcmp(day, "firmware")) {
+		o.month = atoi(month);
+		o.day = atoi(day);
+	}
+	return o;
 }
 
 // Frame skipping: the option (0 off, -1 Auto, else frames left undrawn after each drawn), what the
@@ -645,6 +679,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (nds) {
 		ndsSetFast(nds, fastMode());
 		ndsSetLanguage(nds, language());
+		struct NdsOwner const o = owner();
+		ndsSetOwner(nds, &o);
 		ndsSetRumblePak(nds, rumblePak());
 		if (!environ_cb(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble)) {
 			rumble.set_rumble_state = NULL;
@@ -758,6 +794,8 @@ void retro_reset(void) {
 			writeSaves();
 		}
 		ndsSetLanguage(nds, language());
+		struct NdsOwner const o = owner();
+		ndsSetOwner(nds, &o);
 		ndsSetRumblePak(nds, rumblePak());
 		ndsReset(nds);
 		rumbleSeen = 0;

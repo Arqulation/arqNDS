@@ -65,6 +65,7 @@ struct NDS* ndsCreate(void) {
 	nds->decoded7 = ndsDecodeSlots();
 	nds->audioCapacity = 4096;
 	nds->language = NDS_LANGUAGE_AUTO;
+	nds->owner.color = -1;
 	nds->audio = calloc((size_t) nds->audioCapacity * 2, sizeof(int16_t));
 	if (!nds->decoded9 || !nds->decoded7 || !nds->main || !nds->vram || !nds->screenTop || !nds->screenBottom || !nds->cp15.cachable || !nds->gpu3d || !nds->spu || !nds->audio) {
 		ndsDestroy(nds);
@@ -240,6 +241,7 @@ static void userSettings(struct NDS* nds) {
 	if (nds->language != NDS_LANGUAGE_AUTO) {
 		firmwareSetLanguage(a, nds->language);
 	}
+	firmwareSetOwner(a, &nds->owner);
 	const uint8_t* b = a + 0x100;
 	uint16_t ca = a[0x70] | a[0x71] << 8;
 	uint16_t cb = b[0x70] | b[0x71] << 8;
@@ -272,6 +274,7 @@ void ndsReset(struct NDS* nds) {
 	bool fast = nds->fast;
 	int fastSlice = nds->fastSlice;
 	int language = nds->language;
+	struct NdsOwner owner = nds->owner;
 	bool rumblePak = nds->rumblePak;
 	struct Cheats* cheats = nds->cheats;
 	uint8_t settings[sizeof(nds->userSettings)];
@@ -303,6 +306,7 @@ void ndsReset(struct NDS* nds) {
 	nds->fast = fast;
 	nds->fastSlice = fastSlice;
 	nds->language = language;
+	nds->owner = owner;
 	nds->rumblePak = rumblePak;
 	nds->cheats = cheats;
 	memcpy(nds->userSettings, settings, sizeof(settings));
@@ -391,6 +395,11 @@ void ndsSetFast(struct NDS* nds, bool fast) {
 	nds->fast = fast;
 	const char* slice = getenv("NDS_FAST_SLICE");
 	nds->fastSlice = slice ? atoi(slice) : 512;
+}
+
+void ndsSetOwner(struct NDS* nds, const struct NdsOwner* owner) {
+	nds->owner = *owner;
+	nds->owner.name[sizeof(nds->owner.name) - 1] = 0;
 }
 
 void ndsSetLanguage(struct NDS* nds, int language) {

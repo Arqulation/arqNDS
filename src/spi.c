@@ -54,6 +54,54 @@ void firmwareSetLanguage(uint8_t* settings, int language) {
 	}
 }
 
+int ownerName(const char* utf8, uint16_t out[10]) {
+	int n = 0;
+	for (const unsigned char* p = (const unsigned char*) utf8; *p && n < 10;) {
+		uint32_t c = *p++;
+		int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+		c &= more == 3 ? 0x07 : more == 2 ? 0x0F : more == 1 ? 0x1F : 0x7F;
+		for (; more && (*p & 0xC0) == 0x80; --more) {
+			c = c << 6 | (*p++ & 0x3F);
+		}
+		out[n++] = (uint16_t) (more || c > 0xFFFF || (c >= 0xD800 && c < 0xE000) ? '?' : c);
+	}
+	return n;
+}
+
+static bool monthHas(int month, int day) {
+	static const int days[12] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1];
+}
+
+void firmwareSetOwner(uint8_t* settings, const struct NdsOwner* owner) {
+	uint16_t name[10];
+	int const length = ownerName(owner->name, name);
+	for (int i = 0; i < 2; ++i) {
+		uint8_t* u = settings + i * 0x100;
+		if (crc16(u, 0x70) != (u[0x72] | u[0x73] << 8)) {
+			continue;
+		}
+		// 002h the color (0..15), 003h-004h the birthday (binary), 006h the nickname (UTF-16, 10
+		// characters) and 01Ah its length.
+		if (owner->color >= 0 && owner->color <= 15) {
+			u[0x02] = (uint8_t) owner->color;
+		}
+		if (monthHas(owner->month, owner->day)) {
+			u[0x03] = (uint8_t) owner->month;
+			u[0x04] = (uint8_t) owner->day;
+		}
+		if (length) {
+			for (int c = 0; c < 10; ++c) {
+				u[0x06 + c * 2] = (uint8_t) (c < length ? name[c] : 0);
+				u[0x07 + c * 2] = (uint8_t) (c < length ? name[c] >> 8 : 0);
+			}
+			u[0x1A] = (uint8_t) length;
+			u[0x1B] = 0;
+		}
+		putCrc(u + 0x72, crc16(u, 0x70));
+	}
+}
+
 static uint8_t powerByte(struct NDS* nds, uint8_t value) {
 	if (!nds->pmHaveIndex) {
 		nds->pmIndex = value;

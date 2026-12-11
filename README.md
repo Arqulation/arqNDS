@@ -25,7 +25,7 @@ plainly.
 
 Not there yet: the DSi's DSP (a few DSi titles wait on it), the DSi's own microphone registers, the
 3D engine's anti-aliasing, wifi with other consoles (local play between two emulators, or the
-internet), the DSi's newer wifi, and the firmware's user settings other than the language.
+internet) and the DSi's newer wifi.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -105,13 +105,15 @@ game is closed.
 | L3 | Blows into the microphone |
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
-The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's
-language and what is in the GBA slot (nothing, or a Rumble Pak) under System, frame skipping under
-System: Performance, the screens' layout and the gap between them under Video, the stick's cursor and
-the microphone under Input. With the language on Auto, a DSi title made only for other regions gets its
-region's language. Frame skipping leaves frames undrawn (Auto when the sound is about to run short, or
-one to three after each frame drawn) and nothing else: the game runs exactly as it would, and the frames
-drawn are the same.
+The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
+and what is in the GBA slot (nothing, or a Rumble Pak) under System, the owner's nickname, favorite
+color and birthday under System: Firmware, frame skipping under System: Performance, the screens'
+layout and the gap between them under Video, the stick's cursor and the microphone under Input. With
+the language on Auto, a DSi title made only for other regions gets its region's language. The owner's
+details stay the firmware's until set; the nickname can be the frontend's username (RetroArch's User:
+Username, or the app's netplay nickname), and a DSi title gets them in its system settings too. Frame
+skipping leaves frames undrawn (Auto when the sound is about to run short, or one to three after each
+frame drawn) and nothing else: the game runs exactly as it would, and the frames drawn are the same.
 
 Cheats are Action Replay DS codes, as RetroArch's cheat files and the app's cheat menu give them:
 lines of two 8-digit hex words (encrypted CodeBreaker codes aren't read). They run once a frame as

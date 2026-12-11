@@ -939,6 +939,26 @@ void dsiDirectBoot(struct NDS* nds) {
 		put8(nds, 0x02000406, (uint8_t) language);
 		put8(nds, 0x02FFFD68, (uint8_t) (ndsRead9(nds, 0x02FFFD68, 1) | 1u << language));
 	}
+	// The owner's details given (ndsSetOwner) go there too, and into the system settings' copy
+	// ("DSi System Settings Data Files", TWLCFG 0CCh-0E5h): the color at +44h, the birthday at
+	// +46h, the nickname (UCS-2, 10 characters and its end) at +48h.
+	firmwareSetOwner(user, &nds->owner);
+	if (haveFat) {
+		const struct NdsOwner* o = &nds->owner;
+		if (o->color >= 0 && o->color <= 15) {
+			put8(nds, 0x02000444, (uint8_t) o->color);
+		}
+		if (o->month && o->day && user[0x03] == o->month && user[0x04] == o->day) {
+			put8(nds, 0x02000446, (uint8_t) o->month);
+			put8(nds, 0x02000447, (uint8_t) o->day);
+		}
+		uint16_t name[10];
+		int const length = ownerName(o->name, name);
+		for (int c = 0; length && c < 11; ++c) {
+			put8(nds, 0x02000448 + c * 2, (uint8_t) (c < length ? name[c] : 0));
+			put8(nds, 0x02000449 + c * 2, (uint8_t) (c < length ? name[c] >> 8 : 0));
+		}
+	}
 	putBytes(nds, 0x02FFFC80, userSettings(nds), 0x70);
 	putBytes(nds, 0x02FFFCF4, dsi->firmware + 0x36, 6);
 	put8(nds, 0x02FFFCFA, 0x41);

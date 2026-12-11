@@ -210,6 +210,14 @@ struct Wifi {
 	int64_t txWhen;
 };
 
+// The owner's details for the console's settings (ndsSetOwner, below).
+struct NdsOwner {
+	char name[64];
+	int color;
+	int month;
+	int day;
+};
+
 // C5 cheat codes whose counters states keep (cheats.c).
 enum { NDS_CHEAT_COUNTERS = 128 };
 struct Cheats;
@@ -377,6 +385,7 @@ struct NDS {
 	// The language ndsReset sets in the firmware (ndsSetLanguage), and the firmware's user settings
 	// as loaded, which each reset starts from.
 	int language;
+	struct NdsOwner owner;
 	uint8_t userSettings[0x200];
 	// A Rumble Pak in the GBA slot (ndsSetRumblePak); the motor's input (bit 1 of the last halfword
 	// written to the slot's ROM area), and how many times it has switched (ndsRumble).
@@ -519,6 +528,11 @@ enum {
 	NDS_LANGUAGE_CHINESE,
 };
 void ndsSetLanguage(struct NDS*, int language);
+// The owner's details a reset puts in the console's settings (the firmware's user settings, and a DSi
+// title's system settings too), each kept as the firmware has it when not given: the nickname (UTF-8,
+// the first 10 characters; empty keeps it), the favorite color (0 gray ... 15 magenta; -1 keeps it),
+// the birthday (month 1-12 and day 1-31, a day the month has; 0 keeps them).
+void ndsSetOwner(struct NDS*, const struct NdsOwner*);
 
 // A DS Rumble Pak in the GBA slot, for DS games (set before ndsReset; the DSi has no GBA slot). Its
 // motor turns while the game keeps switching it: ndsRumble counts the switches, and a frontend
@@ -689,6 +703,11 @@ void spiControlWrite(struct NDS*, uint16_t value);
 uint8_t* firmwareUserSettings(uint8_t* firmware, uint32_t size);
 // Sets the language (NDS_LANGUAGE_*) in each intact copy of the user settings, with their CRCs.
 void firmwareSetLanguage(uint8_t* settings, int language);
+// Sets the owner's details given (ndsSetOwner) the same way.
+void firmwareSetOwner(uint8_t* settings, const struct NdsOwner*);
+// A nickname as the settings hold it: UTF-16, at most 10 characters (others than the 16-bit ones
+// become '?'); returns how many.
+int ownerName(const char* utf8, uint16_t out[10]);
 void rtcWrite(struct NDS*, uint8_t value);
 uint8_t rtcRead(struct NDS*);
 
