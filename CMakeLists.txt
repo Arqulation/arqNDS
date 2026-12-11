@@ -35,6 +35,7 @@ add_library(arq_nds STATIC
 	src/rtc.c
 	src/sdmmc.c
 	src/slot2.c
+	src/sd.c
 	src/spi.c
 	src/spu.c
 	src/state.c

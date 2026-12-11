@@ -83,6 +83,7 @@ void ndsDestroy(struct NDS* nds) {
 	jitDestroy(nds);
 	cartUnload(nds);
 	slot2Eject(nds);
+	ndsEjectSd(nds);
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
 	if (nds->dsi) {
@@ -296,6 +297,7 @@ void ndsReset(struct NDS* nds) {
 	struct NdsOwner owner = nds->owner;
 	uint8_t slot2 = nds->slot2;
 	struct GbaCart* gba = nds->gba;
+	struct SdCard* sd = nds->sd;
 	struct Cheats* cheats = nds->cheats;
 	uint8_t settings[sizeof(nds->userSettings)];
 	memcpy(settings, nds->userSettings, sizeof(settings));
@@ -329,6 +331,7 @@ void ndsReset(struct NDS* nds) {
 	nds->owner = owner;
 	nds->slot2 = slot2;
 	nds->gba = gba;
+	nds->sd = sd;
 	slot2Reset(nds);
 	nds->cheats = cheats;
 	memcpy(nds->userSettings, settings, sizeof(settings));

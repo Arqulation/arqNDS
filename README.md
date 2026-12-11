@@ -18,6 +18,7 @@ plainly.
 | 3D | The geometry engine (matrices, lighting, clipping, the FIFO and its timing) and a rasterizer with textures, toon and highlight shading, fog, edge marking, alpha blending and shadow polygons. A frame can render on a thread of its own |
 | Sound | The 16 channels (PCM8, PCM16, IMA-ADPCM, PSG and noise), the mixer and both capture units, at 32,768 Hz |
 | Game cards | KEY1 and KEY2 encryption, saves on EEPROM, FLASH or FRAM (the chip and its size found from what the game does), NAND cards, and the infrared port's prefix (the cards' sensors read as still) |
+| Homebrew | Homebrew made for flashcards gets arqNDS's own DLDI driver as it loads, which reads and writes an SD card image over the card bus |
 | The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the microphone (sound the frontend gives), the power manager and the firmware |
 | GBA slot | Empty, reading back what an empty slot does at each access time; a Rumble Pak, whose motor the frontend's controller follows; a GBA cartridge, its ROM with its SRAM or FLASH save, for DS games that read one; or the Guitar Grip |
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
@@ -101,6 +102,15 @@ what GBATEK documents each function to do, and its results match the console's o
 Registers that GBATEK leaves undefined may hold other values. The one thing it can't do is decrypt a
 dump whose secure area is still encrypted, as a few dumps have it; those need `bios7.bin`, and the
 core says so.
+
+Homebrew made for flashcards, which finds its SD card through a DLDI driver, gets arqNDS's own
+driver in its place as it loads (the program needs no patching beforehand); game cards are left as
+they are, even the few that carry a DLDI stub. The SD card is
+`arqNDS SD card.img` in the save folder, shared by all homebrew as a flashcard's card would be. It
+is made the first time, blank: a 256 MB FAT32 image without a partition table, which a PC can mount
+to copy files onto. An image of your own, of any size, can take its place. The card isn't in save
+states, so loading one doesn't undo what the program wrote to the card, and in netplay each player
+has their own.
 
 A GBA cartridge for the GBA slot is a `.gba` file named as the game, in the game's folder (for
 `Game.nds` or `Game.zip`, `Game.gba`), with its save beside it as `Game.gba.sav`. The DS game sees

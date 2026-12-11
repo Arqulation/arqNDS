@@ -499,6 +499,8 @@ static void compose(void) {
 // writing for a second, and when it unloads.
 
 static char savePaths[2][4096];
+// The homebrew SD card's image, which all homebrew shares as it would a flashcard's card.
+static char sdPath[4096];
 static uint32_t saveSeen, saveWritten;
 static int saveQuiet;
 
@@ -571,6 +573,7 @@ static void namesaves(const char* gamePath) {
 	}
 	snprintf(savePaths[0], sizeof(savePaths[0]), "%s/%s.sav", dir, stem);
 	snprintf(savePaths[1], sizeof(savePaths[1]), "%s/%s.private.sav", dir, stem);
+	snprintf(sdPath, sizeof(sdPath), "%s/arqNDS SD card.img", dir);
 }
 
 // ---- Loading
@@ -820,6 +823,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 			savePaths[which][0] = 0;
 		}
 		free(data);
+	}
+	if (ndsHasDldi(nds) && !ndsInsertSd(nds, sdPath) && log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqNDS: can't open or make the SD card %s\n", sdPath);
 	}
 	ndsReset(nds);
 	saveSeen = saveWritten = ndsSaveWrites(nds);

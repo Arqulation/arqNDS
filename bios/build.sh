@@ -35,4 +35,16 @@ build() {
 }
 build 9 0xFFFF0000 4096 "-march=armv5te -mthumb"
 build 7 0x00000000 16384 "-march=armv4t -marm -mthumb-interwork"
-python3 "$here/image.py" "$out/bios9.bin" "$out/bios7.bin" "$here/../src/bios-image.c"
+# The DLDI driver: linked where DLDI drivers are (BF800000h), its size checked against its header.
+sed "s/BASE/0xBF800000/" "$here/bios.ld" > "$out/dldi.ld"
+${CROSS}gcc $COMMON -march=armv4t -marm -c "$here/dldi.S" -o "$out/dldi.o"
+${CROSS}gcc $COMMON -march=armv4t -marm -T "$out/dldi.ld" -Wl,--no-warn-rwx-segments -Wl,-z,noexecstack -o "$out/dldi.elf" "$out/dldi.o"
+${CROSS}objcopy -O binary "$out/dldi.elf" "$out/dldi.bin"
+used=$(wc -c < "$out/dldi.bin")
+room=$((1 << $(od -An -tu1 -j13 -N1 "$out/dldi.bin")))
+if [ "$used" -gt "$room" ]; then
+	echo "the DLDI driver is $used bytes, over the $room its header gives" >&2
+	exit 1
+fi
+echo "dldi: $used bytes of $room"
+python3 "$here/image.py" "$here/../src/bios-image.c" ndsOpenBios9=SIZE_BIOS9="$out/bios9.bin" ndsOpenBios7=SIZE_BIOS7="$out/bios7.bin" ndsDldiDriver=NDS_DLDI_SIZE="$out/dldi.bin"

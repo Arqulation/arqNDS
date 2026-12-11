@@ -41,6 +41,7 @@
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
+//   --sd FILE              the SD card for homebrew with a DLDI stub, made blank if there is none
 //   --guitar FRETS         the Guitar Grip in the GBA slot, its frets (bits 0-3 green, red, yellow, blue) held
 //   --gba FILE             a GBA cartridge in the GBA slot, with FILE.sav as its save if there is one
 //   --cheat "CODES"        an Action Replay DS cheat (lines of two hex words), given again for more
@@ -220,6 +221,7 @@ int main(int argc, char** argv) {
 	const char* blow = NULL;
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
 	const char* gbaFile = NULL;
+	const char* sdFile = NULL;
 	int guitarFrets = -1;
 	long timeFrom = 0;
 	int frameSkip = 0;
@@ -297,6 +299,8 @@ int main(int argc, char** argv) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
 			rumble = true;
+		} else if (!strcmp(argv[i], "--sd") && i + 1 < argc) {
+			sdFile = argv[++i];
 		} else if (!strcmp(argv[i], "--gba") && i + 1 < argc) {
 			gbaFile = argv[++i];
 		} else if (!strcmp(argv[i], "--guitar") && i + 1 < argc) {
@@ -361,6 +365,10 @@ int main(int argc, char** argv) {
 	}
 	if (!ndsLoadGame(nds, rom, nr)) {
 		fprintf(stderr, "can't load the game: %s\n", !bios7 && ndsNeedsBios7(rom, nr) ? "its secure area is encrypted, which needs bios7.bin" : "its header doesn't fit the file");
+		return 1;
+	}
+	if (sdFile && ndsHasDldi(nds) && !ndsInsertSd(nds, sdFile)) {
+		fprintf(stderr, "can't open or make the SD card %s\n", sdFile);
 		return 1;
 	}
 	for (int i = 0; i < cheatCount; ++i) {

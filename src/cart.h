@@ -89,6 +89,10 @@ struct Cart {
 	// A DSiware title's public.sav and private.sav from save files (of the header's sizes), put on
 	// the eMMC at the next boot.
 	uint8_t* dsiSave[2];
+	// Homebrew with arqNDS's DLDI driver (sd.c): its commands C0h and C1h read and write a sector of
+	// the SD card, which goes through sdSector.
+	bool dldi;
+	uint8_t sdSector[512];
 };
 
 bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);

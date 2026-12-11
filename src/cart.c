@@ -24,6 +24,8 @@ enum {
 	CART_NAND_WRITE,
 	CART_NAND_BB,
 	CART_NAND_ID,
+	CART_SD_READ,
+	CART_SD_WRITE,
 };
 
 static uint32_t read32(const uint8_t* p) {
@@ -196,6 +198,7 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 		return false;
 	}
 	memcpy(cart->rom, rom, size);
+	cart->dldi = dldiPatch(cart->rom, size);
 	// A trimmed image reads as the FFh padding the rest of a chip holds.
 	memset(cart->rom + size, 0xFF, mirror - size);
 	cart->size = size;
@@ -361,6 +364,17 @@ static void startTransfer(struct NDS* nds, struct Cart* cart) {
 	case 0xB8:
 		cart->kind = CART_CHIP_ID;
 		break;
+	case 0xC0:
+	case 0xC1:
+		cart->kind = CART_ZERO;
+		if (cart->dldi) {
+			// arqNDS's DLDI driver: a sector of the SD card, numbered by the command's next four bytes.
+			cart->kind = cart->command[0] == 0xC0 ? CART_SD_READ : CART_SD_WRITE;
+			if (cart->kind == CART_SD_READ) {
+				sdRead(nds, cart->address, cart->sdSector);
+			}
+		}
+		break;
 	default:
 		cart->kind = CART_ZERO;
 		if (!cart->isNand) {
@@ -492,7 +506,11 @@ void cartEvent(struct NDS* nds) {
 			memcpy(&cart->word, cart->nandId + (cart->moved - 0x18), 4);
 		}
 		break;
+	case CART_SD_READ:
+		cart->word = read32(cart->sdSector + (cart->moved & 0x1FC));
+		break;
 	case CART_NAND_WRITE:
+	case CART_SD_WRITE:
 		// The cart wants the next word.
 		break;
 	default:
@@ -513,7 +531,18 @@ void cartEvent(struct NDS* nds) {
 
 void cartWriteData(struct NDS* nds, uint32_t value) {
 	struct Cart* cart = nds->cart;
-	if (!cart || !(cart->romControl & (1u << 23)) || cart->kind != CART_NAND_WRITE) {
+	if (!cart || !(cart->romControl & (1u << 23))) {
+		return;
+	}
+	if (cart->kind == CART_SD_WRITE) {
+		write32(cart->sdSector + (cart->moved & 0x1FC), value);
+		if ((cart->moved & 0x1FF) == 0x1FC) {
+			sdWrite(nds, cart->address + (cart->moved >> 9), cart->sdSector);
+		}
+		cartReadData(nds);
+		return;
+	}
+	if (cart->kind != CART_NAND_WRITE) {
 		return;
 	}
 	if (cart->nandBufferFill + 4 <= 0x800) {

@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE.
 #
-# mkrom.py arm9.bin arm7.bin out.nds: a DS card image with the two binaries (ARM9 at 2000000h, ARM7
+# mkrom.py arm9.bin arm7.bin out.nds TITLE: a DS card image with the two binaries (ARM9 at 2000000h, ARM7
 # at 2380000h) and a header with its CRC ("DS Cartridge Header").
 import sys
 
@@ -21,7 +21,7 @@ arm7 = open(sys.argv[2], 'rb').read()
 arm9 += bytes(-len(arm9) % 0x200)
 arm7 += bytes(-len(arm7) % 0x200)
 h = bytearray(0x200)
-h[0:12] = b'ARQBIOSTEST\0'
+h[0:12] = sys.argv[4].encode()[:11].ljust(12, b'\0')
 h[12:16] = b'####'
 h[16:18] = b'00'
 def word(at, v):

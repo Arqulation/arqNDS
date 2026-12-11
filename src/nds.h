@@ -410,6 +410,8 @@ struct NDS {
 	uint8_t slot2;
 	uint8_t guitarFrets;
 	struct GbaCart* gba;
+	// The homebrew SD card (sd.c), kept across resets and state loads.
+	struct SdCard* sd;
 	uint8_t rumbleLatch;
 	uint32_t rumbleSwitches;
 	// Cheats (cheats.c): the frontend's codes, kept across resets and state loads, and their C5
@@ -474,6 +476,9 @@ void ndsDestroy(struct NDS*);
 bool ndsLoadSystem(struct NDS*, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize);
 extern const uint8_t ndsOpenBios9[];
 extern const uint8_t ndsOpenBios7[];
+// arqNDS's DLDI driver (bios/dldi.S), which a homebrew's DLDI stub gets as it loads (sd.c).
+enum { NDS_DLDI_SIZE = 1 << 10 };
+extern const uint8_t ndsDldiDriver[];
 // The game; the emulator keeps its own copy. One whose header puts its binaries past the image's end
 // is refused (cartLoad), and so is one whose secure area is still encrypted with the built-in ARM7
 // BIOS, which hasn't the console's key table to decrypt it (ndsNeedsBios7).
@@ -574,6 +579,18 @@ void slot2Write(struct NDS*, uint32_t address, uint32_t value, int size);
 void slot2Reset(struct NDS*);
 void slot2Eject(struct NDS*);
 size_t slot2StateBytes(void);
+
+// The homebrew SD card (sd.c). Homebrew with a DLDI stub, made for flashcards' SD cards, gets
+// arqNDS's DLDI driver in it as it loads (ndsHasDldi); ndsInsertSd opens the card's image file for
+// it, making a blank 256 MB FAT32 card where there is none. States don't hold the card: loading
+// one doesn't undo what was written to it.
+bool ndsHasDldi(const struct NDS*);
+bool ndsInsertSd(struct NDS*, const char* path);
+void ndsEjectSd(struct NDS*);
+// sd.c: the patch (true if a stub got the driver), and the card's sectors for cart.c.
+bool dldiPatch(uint8_t* rom, uint32_t size);
+void sdRead(struct NDS*, uint32_t sector, uint8_t* out);
+void sdWrite(struct NDS*, uint32_t sector, const uint8_t* data);
 
 // Cheats: Action Replay DS codes as text, hex words in eights (spaces, '+' or new lines between),
 // cheat `index` added or replaced; run once a frame as the VBlank starts (cheats.c says how). False
