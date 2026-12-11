@@ -302,8 +302,15 @@ struct Gpu3D {
 
 enum { F_FOG = 1, F_EDGE = 2, F_TRANS = 4 };
 
+// Memory aligned as a struct with alignas needs: posix_memalign, which Android has at API 24, where
+// aligned_alloc only comes at 28. Freed with free.
+static void* allocAligned(size_t align, size_t size) {
+	void* p = NULL;
+	return posix_memalign(&p, align < sizeof(void*) ? sizeof(void*) : align, size) ? NULL : p;
+}
+
 struct Gpu3D* gpu3dCreate(void) {
-	struct Gpu3D* g = aligned_alloc(alignof(struct Gpu3D), sizeof(struct Gpu3D));
+	struct Gpu3D* g = allocAligned(alignof(struct Gpu3D), sizeof(struct Gpu3D));
 	if (!g) {
 		return NULL;
 	}
@@ -311,7 +318,7 @@ struct Gpu3D* gpu3dCreate(void) {
 	g->polys[0] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->polys[1] = calloc(MAX_POLYGONS, sizeof(struct Polygon));
 	g->thread = calloc(1, sizeof(struct RenderThread));
-	g->geo = aligned_alloc(alignof(struct GeometryThread), sizeof(struct GeometryThread));
+	g->geo = allocAligned(alignof(struct GeometryThread), sizeof(struct GeometryThread));
 	if (g->geo) {
 		memset(g->geo, 0, sizeof(struct GeometryThread));
 	}
