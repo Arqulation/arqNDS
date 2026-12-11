@@ -106,18 +106,36 @@ void ndsDestroy(struct NDS* nds) {
 }
 
 bool ndsLoadSystem(struct NDS* nds, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize) {
-	if (!bios9 || bios9Size != SIZE_BIOS9 || !bios7 || bios7Size != SIZE_BIOS7 || !firmware || firmwareSize < SIZE_FIRMWARE) {
+	if ((bios9 && bios9Size != SIZE_BIOS9) || (bios7 && bios7Size != SIZE_BIOS7) || (firmware && firmwareSize < SIZE_FIRMWARE)) {
 		return false;
 	}
-	memcpy(nds->bios9, bios9, SIZE_BIOS9);
-	memcpy(nds->bios7, bios7, SIZE_BIOS7);
-	memcpy(nds->firmware, firmware, SIZE_FIRMWARE);
+	memcpy(nds->bios9, bios9 ? bios9 : ndsOpenBios9, SIZE_BIOS9);
+	memcpy(nds->bios7, bios7 ? bios7 : ndsOpenBios7, SIZE_BIOS7);
+	if (firmware) {
+		memcpy(nds->firmware, firmware, SIZE_FIRMWARE);
+	} else {
+		firmwareMake(nds->firmware);
+	}
 	memcpy(nds->userSettings, firmwareUserSettings(nds->firmware, SIZE_FIRMWARE), sizeof(nds->userSettings));
 	return true;
 }
 
 bool ndsLoadGame(struct NDS* nds, const uint8_t* rom, size_t size) {
+	if (!memcmp(nds->bios7, ndsOpenBios7, SIZE_BIOS7) && ndsNeedsBios7(rom, size)) {
+		return false;
+	}
 	return size <= 0x80000000u && cartLoad(nds, rom, (uint32_t) size);
+}
+
+// A DS card's secure area (its first 2K at 4000h, where the ARM9 binary starts there) as dumped from
+// the card, KEY1-encrypted: not yet "encryObj", nor E7FFDEFFh twice as a decrypted dump has it.
+bool ndsNeedsBios7(const uint8_t* rom, size_t size) {
+	if (size < 0x4800 || rom[0x12] == 3) {
+		return false;
+	}
+	uint32_t const rom9 = rom[0x20] | rom[0x21] << 8 | rom[0x22] << 16 | (uint32_t) rom[0x23] << 24;
+	static const uint8_t decrypted[8] = { 0xFF, 0xDE, 0xFF, 0xE7, 0xFF, 0xDE, 0xFF, 0xE7 };
+	return rom9 == 0x4000 && memcmp(rom + 0x4000, "encryObj", 8) && memcmp(rom + 0x4000, decrypted, 8);
 }
 
 static bool dsiTitle(const struct NDS* nds) {

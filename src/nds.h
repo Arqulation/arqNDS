@@ -449,11 +449,16 @@ enum Event {
 struct NDS* ndsCreate(void);
 void ndsDestroy(struct NDS*);
 // The BIOS and firmware dumps: bios9 4K, bios7 16K, firmware 256K (or more). BIOSes of other sizes are
-// refused.
+// refused. A null one is replaced by the built-in BIOS (bios/, ndsOpenBios9 and ndsOpenBios7) or a
+// firmware made for it (firmwareMake), which run DS games without the console's files.
 bool ndsLoadSystem(struct NDS*, const uint8_t* bios9, size_t bios9Size, const uint8_t* bios7, size_t bios7Size, const uint8_t* firmware, size_t firmwareSize);
+extern const uint8_t ndsOpenBios9[];
+extern const uint8_t ndsOpenBios7[];
 // The game; the emulator keeps its own copy. One whose header puts its binaries past the image's end
-// is refused (cartLoad).
+// is refused (cartLoad), and so is one whose secure area is still encrypted with the built-in ARM7
+// BIOS, which hasn't the console's key table to decrypt it (ndsNeedsBios7).
 bool ndsLoadGame(struct NDS*, const uint8_t* rom, size_t size);
+bool ndsNeedsBios7(const uint8_t* rom, size_t size);
 // Starts the game as the firmware would have left it (direct boot).
 void ndsReset(struct NDS*);
 void ndsRunFrame(struct NDS*);
@@ -703,6 +708,9 @@ void spiControlWrite(struct NDS*, uint16_t value);
 uint8_t* firmwareUserSettings(uint8_t* firmware, uint32_t size);
 // Sets the language (NDS_LANGUAGE_*) in each intact copy of the user settings, with their CRCs.
 void firmwareSetLanguage(uint8_t* settings, int language);
+// A firmware image for a console without the dump: an original DS's header and wifi settings (no
+// access points set up), and user settings in both copies for a new owner, in English.
+void firmwareMake(uint8_t* firmware);
 // Sets the owner's details given (ndsSetOwner) the same way.
 void firmwareSetOwner(uint8_t* settings, const struct NdsOwner*);
 // A nickname as the settings hold it: UTF-16, at most 10 characters (others than the 16-bit ones

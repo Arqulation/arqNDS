@@ -701,12 +701,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 	uint8_t* bios9 = systemFile("bios9.bin", &n9);
 	uint8_t* bios7 = systemFile("bios7.bin", &n7);
 	uint8_t* firmware = systemFile("firmware.bin", &nf);
-	if (!bios9 || !bios7 || !firmware) {
-		free(bios9);
-		free(bios7);
-		free(firmware);
-		arqLoadError(environ_cb, log_cb, "arqNDS", "the DS needs bios9.bin, bios7.bin and firmware.bin in the system folder");
-		return false;
+	// What isn't there is built in (bios/): a DS game runs without the console's files.
+	if ((!bios9 || !bios7 || !firmware) && log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqNDS: built in:%s%s%s\n", bios9 ? "" : " bios9.bin", bios7 ? "" : " bios7.bin", firmware ? "" : " firmware.bin");
 	}
 	uint8_t* rom = readGame(game->path, &nr);
 	if (!rom || nr < 0x200) {
@@ -738,6 +735,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	bool const systemOk = nds && ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf);
 	bool ok = systemOk && ndsLoadGame(nds, rom, nr);
+	bool const encrypted = !bios7 && ndsNeedsBios7(rom, nr);
 	free(bios9);
 	free(bios7);
 	free(firmware);
@@ -746,7 +744,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 		ndsDestroy(nds);
 		nds = NULL;
 		arqLoadError(environ_cb, log_cb, "arqNDS", "%s",
-		             systemOk ? "the game's header doesn't fit the file, so it can't be started" : "bios9.bin must be 4 KB, bios7.bin 16 KB and firmware.bin 256 KB");
+		             !systemOk ? "bios9.bin must be 4 KB, bios7.bin 16 KB and firmware.bin 256 KB"
+		             : encrypted ? "this dump's secure area is encrypted: put bios7.bin in the system folder"
+		             : "the game's header doesn't fit the file, so it can't be started");
 		return false;
 	}
 	// A DSi title runs in DSi mode, with the DSi's own files.

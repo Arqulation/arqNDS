@@ -317,9 +317,12 @@ int main(int argc, char** argv) {
 			timeFrom = atol(argv[++i]);
 		}
 	}
-	if (!bios9 || !bios7 || !firmware || !rom) {
-		fprintf(stderr, "missing bios9.bin, bios7.bin, firmware.bin or the game\n");
+	if (!rom) {
+		fprintf(stderr, "can't read the game\n");
 		return 1;
+	}
+	if (!bios9 || !bios7 || !firmware) {
+		fprintf(stderr, "built in: %s%s%s\n", bios9 ? "" : " bios9", bios7 ? "" : " bios7", firmware ? "" : " firmware");
 	}
 	struct NDS* nds = ndsCreate();
 	if (nds) {
@@ -333,7 +336,7 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	if (!ndsLoadGame(nds, rom, nr)) {
-		fprintf(stderr, "can't load the game: its header doesn't fit the file\n");
+		fprintf(stderr, "can't load the game: %s\n", !bios7 && ndsNeedsBios7(rom, nr) ? "its secure area is encrypted, which needs bios7.bin" : "its header doesn't fit the file");
 		return 1;
 	}
 	for (int i = 0; i < cheatCount; ++i) {

@@ -42,6 +42,7 @@ changing.
 | DS game cards, a fixed sample of the set | 150, 1500 frames each | 133 running; 12 on a menu waiting for input the schedule doesn't give; 3 still on their opening screens at the end (they run when given longer or other input); 2 quit when their wireless mode started, and now host or search as they should |
 | DSi game cards (DSi only) | 13 | 11 running, 2 waiting on the DSP |
 | DSiware | 24 | 20 running (two of them sit on their first question, whether the clock is right); 1 waiting on the DSP; 2 Korean titles look for fonts only a Korean console's eMMC has; 1 is system data, not a program |
+| Without the console's files (built-in BIOS and firmware) | the 150 cards, 3000 frames each | 148 running: 126 end on the very picture they show with the console's BIOS and firmware, and 22 take another path through their menus, as the owner's settings and the BIOS's timing differ; 2 prototype dumps whose secure area is still encrypted are refused, asking for `bios7.bin`. With the console's files, every picture and sound is as it was |
 | Save states | 22 | A run continued from a state matches the unbroken run picture for picture and sample for sample: 6 DS games, 2 DSi cards and 3 DSiware titles, each in both modes |
 | Run-ahead and netplay | 6 DS games in both modes, 5 DSi titles | A state comes out the same, byte for byte, however the run reached its frame: straight through, from a loaded state (also one loaded after the game's own first frames, as a netplay client joins), with `ndsrun --runahead` 1 or 2, or on 64-bit ARM. In RetroArch, run-ahead (one instance or two) and preemptive frames show the same pictures as a plain run, and two instances in netplay stay in step |
 | libretro core | | The same pictures as `ndsrun`; its options pass Arqulators' `optcheck` |
@@ -88,11 +89,18 @@ with its TMD; the core picks the content the TMD names first. The system folder 
 
 | File | What it is |
 |---|---|
-| `bios9.bin`, `bios7.bin` | The DS's BIOSes (4 KB and 16 KB). Needed |
-| `firmware.bin` | The DS's firmware (256 KB). Needed |
+| `bios9.bin`, `bios7.bin` | The DS's BIOSes (4 KB and 16 KB). Optional |
+| `firmware.bin` | The DS's firmware (256 KB). Optional |
 | `dsi_bios9.bin`, `dsi_bios7.bin` | The DSi's BIOSes (64 KB each). Needed for DSi titles |
 | `dsi_firmware.bin` | The DSi's SPI FLASH (128 KB). Needed for DSi titles |
 | `dsi_nand.bin` | The DSi's eMMC image, with no$gba's footer. Needed for DSi titles; never written to |
+
+Without the DS's files, DS games run on a BIOS of arqNDS's own (`bios/`) and a firmware made for
+them: a new owner, "Player", in English unless the options say otherwise. The built-in BIOS does
+what GBATEK documents each function to do, and its results match the console's on `bios/test`.
+Registers that GBATEK leaves undefined may hold other values. The one thing it can't do is decrypt a
+dump whose secure area is still encrypted, as a few dumps have it; those need `bios7.bin`, and the
+core says so.
 
 DSi titles (DSiware, and game cards made only for the DSi) run in DSi mode; everything else runs as
 on a DS. The game's save is `<game>.sav` in the frontend's save folder (a DSi title's private save
@@ -125,6 +133,15 @@ the VBlank starts, through the ARM7's view of memory as the cartridge's own hook
 cheats is as repeatable as one without, and states, run-ahead and netplay keep their counters.
 `src/cheats.c` says how the codes GBATEK leaves open are taken. A cheat file's "Must Be On" code is
 the cartridge's hook into the game, not a cheat: leave it off.
+
+## The built-in BIOS
+
+`bios/` holds the replacement BIOS's sources: the exception and SWI entries in `start.S`, the
+functions in `swi.c`, and the ARM7's sound tables made from their formulas by `tables.py`. They're
+built for the ARM9 and the ARM7 by `bios/build.sh`, which writes `src/bios-image.c`. An ARM GCC is
+needed only to change it: `CROSS=arm-none-eabi- bios/build.sh`. `bios/test/build.sh` builds a card
+that runs each function and dumps what it gave; `bios/test/compare.py` compares that dump between
+the console's BIOS and the built-in one.
 
 ## Sources
 

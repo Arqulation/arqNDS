@@ -21,6 +21,7 @@ add_library(arq_nds STATIC
 	src/aes.c
 	src/arm7.c
 	src/arm9.c
+	src/bios-image.c
 	src/camera.c
 	src/cart.c
 	src/cheats.c

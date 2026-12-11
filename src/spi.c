@@ -7,6 +7,7 @@
 #include "dsi.h"
 
 #include <stdio.h>
+#include <string.h>
 
 // The ARM7's SPI bus ("DS Serial Peripheral Interface Bus"): the power management device, the
 // firmware flash and the touchscreen controller. A transfer completes at once.
@@ -18,9 +19,8 @@ uint8_t* firmwareUserSettings(uint8_t* firmware, uint32_t size) {
 	return firmware + (base + 0x200 <= size ? base : size - 0x200);
 }
 
-// The user settings' checksums: CRC16, starting from FFFFh.
-static uint16_t crc16(const uint8_t* data, uint32_t size) {
-	uint16_t crc = 0xFFFF;
+// The firmware's checksums: CRC16, starting from FFFFh (the user settings) or 0 (the wifi settings).
+static uint16_t crc16From(uint16_t crc, const uint8_t* data, uint32_t size) {
 	for (uint32_t i = 0; i < size; ++i) {
 		crc ^= data[i];
 		for (int bit = 0; bit < 8; ++bit) {
@@ -28,6 +28,10 @@ static uint16_t crc16(const uint8_t* data, uint32_t size) {
 		}
 	}
 	return crc;
+}
+
+static uint16_t crc16(const uint8_t* data, uint32_t size) {
+	return crc16From(0xFFFF, data, size);
 }
 
 static void putCrc(uint8_t* at, uint16_t crc) {
@@ -98,6 +102,74 @@ void firmwareSetOwner(uint8_t* settings, const struct NdsOwner* owner) {
 			u[0x1A] = (uint8_t) length;
 			u[0x1B] = 0;
 		}
+		putCrc(u + 0x72, crc16(u, 0x70));
+	}
+}
+
+void firmwareMake(uint8_t* f) {
+	memset(f, 0xFF, SIZE_FIRMWARE);
+	// The header ("DS Firmware Header"): no boot code, as the game is started directly; an original
+	// DS; the user settings at 3FE00h.
+	memset(f, 0, 0x08);
+	memcpy(f + 0x08, "MACP", 4);
+	memset(f + 0x0C, 0, 0x0C);
+	static const uint8_t built[5] = { 0x00, 0x00, 0x01, 0x01, 0x05 };
+	memcpy(f + 0x18, built, sizeof(built));
+	f[0x1D] = 0xFF;
+	f[0x20] = 0xC0;
+	f[0x21] = 0x7F;
+	f[0x22] = 0xC0;
+	f[0x23] = 0x7E;
+	f[0x24] = 0x40;
+	f[0x25] = 0x7E;
+	f[0x26] = f[0x27] = 0;
+	// The wifi settings ("DS Firmware Wifi Calibration Data"): 138h bytes from 2Ch under a CRC from 0;
+	// a Nintendo MAC address, channels 1-13, the original DS's RF chip (type 2) with its registers'
+	// first values left at zero, which the emulated chip takes as they are.
+	memset(f + 0x2C, 0, 0x138);
+	f[0x2C] = 0x38;
+	f[0x2D] = 0x01;
+	static const uint8_t mac[6] = { 0x00, 0x09, 0xBF, 0x12, 0x34, 0x56 };
+	memcpy(f + 0x36, mac, sizeof(mac));
+	f[0x3C] = 0xFE;
+	f[0x3D] = 0x3F;
+	f[0x3E] = f[0x3F] = 0xFF;
+	f[0x40] = 0x02;
+	f[0x41] = 0x18;
+	f[0x42] = 0x0C;
+	f[0x43] = 0x01;
+	memset(f + 0x146, 0xB4, 14);
+	memset(f + 0x154, 0x10, 14);
+	f[0x162] = 0x1A;
+	f[0x163] = 0xFF;
+	putCrc(f + 0x2A, crc16From(0, f + 0x2C, 0x138));
+	// Three access points, none set up ("DS Firmware Wifi Internet Access Points").
+	for (uint32_t at = 0x3FA00; at < 0x3FD00; at += 0x100) {
+		memset(f + at, 0, 0x100);
+		f[at + 0xE7] = 0xFF;
+		putCrc(f + at + 0xFE, crc16From(0, f + at, 0xFE));
+	}
+	// The user settings, twice, the second newer: a new owner's (version 5, favorite color blue, born
+	// on January 1st, "Player"), the touchscreen calibrated at (32, 32) and (224, 160), English with
+	// the backlight at its brightest and every "settings okay" flag set.
+	for (int copy = 0; copy < 2; ++copy) {
+		uint8_t* u = f + 0x3FE00 + copy * 0x100;
+		memset(u, 0, 0x74);
+		u[0x00] = 5;
+		u[0x02] = 11;
+		u[0x03] = 1;
+		u[0x04] = 1;
+		static const char name[] = "Player";
+		for (int c = 0; name[c]; ++c) {
+			u[0x06 + c * 2] = (uint8_t) name[c];
+		}
+		u[0x1A] = sizeof(name) - 1;
+		static const uint8_t calibration[12] = { 0x00, 0x02, 0x00, 0x02, 0x20, 0x20, 0x00, 0x0E, 0x00, 0x08, 0xE0, 0xA0 };
+		memcpy(u + 0x58, calibration, sizeof(calibration));
+		u[0x64] = 0x31;
+		u[0x65] = 0xEC;
+		memset(u + 0x6C, 0xFF, 4);
+		u[0x70] = (uint8_t) copy;
 		putCrc(u + 0x72, crc16(u, 0x70));
 	}
 }
