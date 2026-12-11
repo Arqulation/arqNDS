@@ -899,13 +899,17 @@ bool retro_unserialize(const void* data, size_t size) {
 	return true;
 }
 
+// Action Replay DS codes (cheats.c); those it can't read are logged and left out.
 void retro_cheat_reset(void) {
+	if (nds) {
+		ndsCheatsClear(nds);
+	}
 }
 
 void retro_cheat_set(unsigned index, bool enabled, const char* code) {
-	(void) index;
-	(void) enabled;
-	(void) code;
+	if (nds && !ndsCheatSet(nds, index, enabled, code) && log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqNDS: cheat %u isn't Action Replay DS codes (lines of two 8-digit hex words)\n", index);
+	}
 }
 
 // The game's save is in files of the core's own (above); main RAM is there for achievements.

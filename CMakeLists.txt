@@ -23,6 +23,7 @@ add_library(arq_nds STATIC
 	src/arm9.c
 	src/camera.c
 	src/cart.c
+	src/cheats.c
 	src/crypto.c
 	src/dsi.c
 	src/dsiboot.c

@@ -122,6 +122,7 @@ static void clearNds(uint8_t* at) {
 	CLEAR(at, struct NDS, jitUntil);
 	CLEAR(at, struct NDS, jitExit);
 	CLEAR(at, struct NDS, codePages);
+	CLEAR(at, struct NDS, cheats);
 }
 
 // Fast mode: the blocks compiled from code a load changes go, word by word, as writes there would
@@ -343,6 +344,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	nds->fastSlice = live->fastSlice;
 	nds->language = live->language;
 	nds->rumblePak = live->rumblePak;
+	nds->cheats = live->cheats;
 	memcpy(nds->userSettings, live->userSettings, sizeof(nds->userSettings));
 	nds->jitUntil = 0;
 	nds->jitExit = false;

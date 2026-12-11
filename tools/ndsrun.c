@@ -41,6 +41,7 @@
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
+//   --cheat "CODES"        an Action Replay DS cheat (lines of two hex words), given again for more
 //   --time                 how long each frame took to run: the mean, median, 95th percentile and worst
 //   --time-from F          the same, counting only frames from F on (past a game's start)
 //                          Both also give the processor time per frame: this thread's (the CPUs and
@@ -220,6 +221,8 @@ int main(int argc, char** argv) {
 	const char* gpuName = NULL;
 	int scale = 1;
 	int language = NDS_LANGUAGE_AUTO;
+	const char* cheats[64];
+	int cheatCount = 0;
 	const char* nandOut = NULL;
 	const char* savePaths[2] = { NULL, NULL };
 	const char* cameraPaths[2] = { NULL, NULL };
@@ -287,6 +290,8 @@ int main(int argc, char** argv) {
 			language = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--rumble")) {
 			rumble = true;
+		} else if (!strcmp(argv[i], "--cheat") && i + 1 < argc && cheatCount < 64) {
+			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
 			timing = true;
 		} else if (!strcmp(argv[i], "--time-from") && i + 1 < argc) {
@@ -311,6 +316,12 @@ int main(int argc, char** argv) {
 	if (!ndsLoadGame(nds, rom, nr)) {
 		fprintf(stderr, "can't load the game: its header doesn't fit the file\n");
 		return 1;
+	}
+	for (int i = 0; i < cheatCount; ++i) {
+		if (!ndsCheatSet(nds, (unsigned) i, true, cheats[i])) {
+			fprintf(stderr, "--cheat %d isn't Action Replay DS codes\n", i + 1);
+			return 1;
+		}
 	}
 #if defined(ARQ_NDS_GPU)
 	GfxDevice* device = NULL;

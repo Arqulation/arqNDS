@@ -92,6 +92,7 @@ void ndsDestroy(struct NDS* nds) {
 		free(nds->dsi->cameraImage[1]);
 		free(nds->dsi);
 	}
+	ndsCheatsClear(nds);
 	free(nds->decoded9);
 	free(nds->decoded7);
 	free(nds->main);
@@ -272,6 +273,7 @@ void ndsReset(struct NDS* nds) {
 	int fastSlice = nds->fastSlice;
 	int language = nds->language;
 	bool rumblePak = nds->rumblePak;
+	struct Cheats* cheats = nds->cheats;
 	uint8_t settings[sizeof(nds->userSettings)];
 	memcpy(settings, nds->userSettings, sizeof(settings));
 	uint8_t bios9[SIZE_BIOS9];
@@ -302,6 +304,7 @@ void ndsReset(struct NDS* nds) {
 	nds->fastSlice = fastSlice;
 	nds->language = language;
 	nds->rumblePak = rumblePak;
+	nds->cheats = cheats;
 	memcpy(nds->userSettings, settings, sizeof(settings));
 	if (nds->fast && !nds->jit) {
 		jitCreate(nds);
@@ -461,6 +464,9 @@ static void lineStart(struct NDS* nds, int64_t when) {
 		nds->frame++;
 	}
 	if (line == 192) {
+		if (nds->cheats) {
+			cheatsRun(nds);
+		}
 		nds->dispstat9 |= 1;
 		nds->dispstat7 |= 1;
 		if (nds->dispstat9 & 8) {

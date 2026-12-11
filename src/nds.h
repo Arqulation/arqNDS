@@ -210,6 +210,10 @@ struct Wifi {
 	int64_t txWhen;
 };
 
+// C5 cheat codes whose counters states keep (cheats.c).
+enum { NDS_CHEAT_COUNTERS = 128 };
+struct Cheats;
+
 struct NDS {
 	struct ArmCpu arm9;
 	struct ArmCpu arm7;
@@ -379,6 +383,10 @@ struct NDS {
 	bool rumblePak;
 	uint8_t rumbleLatch;
 	uint32_t rumbleSwitches;
+	// Cheats (cheats.c): the frontend's codes, kept across resets and state loads, and their C5
+	// counters, which states keep.
+	struct Cheats* cheats;
+	uint16_t cheatCounter[NDS_CHEAT_COUNTERS];
 
 	struct Gpu3D* gpu3d;
 	struct Spu* spu;
@@ -517,6 +525,13 @@ void ndsSetLanguage(struct NDS*, int language);
 // rumbles while the count moves.
 void ndsSetRumblePak(struct NDS*, bool inserted);
 uint32_t ndsRumble(const struct NDS*);
+
+// Cheats: Action Replay DS codes as text, hex words in eights (spaces, '+' or new lines between),
+// cheat `index` added or replaced; run once a frame as the VBlank starts (cheats.c says how). False
+// for text that isn't whole lines of hex words (encrypted CodeBreaker codes aren't read).
+bool ndsCheatSet(struct NDS*, unsigned index, bool enabled, const char* code);
+void ndsCheatsClear(struct NDS*);
+void cheatsRun(struct NDS*);
 // A halfword the CPU owning the GBA slot writes to its ROM area (arm9.c, arm7.c).
 void ndsGbaSlotWrite(struct NDS*, uint32_t value);
 // A halfword read from the GBA slot's ROM area with no cartridge in it. What comes back depends on

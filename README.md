@@ -113,6 +113,13 @@ region's language. Frame skipping leaves frames undrawn (Auto when the sound is 
 one to three after each frame drawn) and nothing else: the game runs exactly as it would, and the frames
 drawn are the same.
 
+Cheats are Action Replay DS codes, as RetroArch's cheat files and the app's cheat menu give them:
+lines of two 8-digit hex words (encrypted CodeBreaker codes aren't read). They run once a frame as
+the VBlank starts, through the ARM7's view of memory as the cartridge's own hook does, so a run with
+cheats is as repeatable as one without, and states, run-ahead and netplay keep their counters.
+`src/cheats.c` says how the codes GBATEK leaves open are taken. A cheat file's "Must Be On" code is
+the cartridge's hook into the game, not a cheat: leave it off.
+
 ## Sources
 
 The machine is written from GBATEK (Martin Korth's documentation of the DS and DSi hardware) and from
