@@ -128,6 +128,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video",
 		{ { "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }, { NULL, NULL } },
 		"2x" },
+	{ "arq_nds_texture_upscaling", "Texture Upscaling", NULL,
+		"Makes the 3D's textures larger for the Vulkan and OpenGL renderers, with Scale2x (4x is Scale2x twice), "
+		"so that at a higher resolution their diagonal edges stay sharp instead of stepped. Nothing is blended. "
+		"Off keeps them as the console has them. Each step costs some speed (on a Snapdragon 865, about a tenth "
+		"for 2x and a third for 4x in a 3D-heavy game). Applies when a game next starts.",
+		NULL, "video", { { "off", "Off" }, { "2x", NULL }, { "4x", NULL }, { NULL, NULL } }, "off" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them. The inset "
 		"layouts show one screen at twice the size with the other in its lower right corner, and L2 swaps them. "
@@ -423,6 +429,12 @@ static void gpuStart(GfxDevice* made, const char* error) {
 		}
 		device = NULL;
 		return;
+	}
+	// Texture Upscaling, read when the game starts as the resolution is.
+	const char* const up = optionValue(environ_cb, "arq_nds_texture_upscaling");
+	int const factor = up && !strcmp(up, "4x") ? 4 : up && !strcmp(up, "2x") ? 2 : 1;
+	if (!gpuSetTextureScale(gpu, factor) && log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqNDS: no room on the GPU for upscaled textures, so they're drawn as they are\n");
 	}
 	if (log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqNDS: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);

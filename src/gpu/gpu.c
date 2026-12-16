@@ -62,6 +62,8 @@ struct SceneConstants {
 	int32_t scale;
 	// Where the list of lines starts, in units of four words.
 	uint32_t lines;
+	// How many times their size the textures are in the atlas (gpuSetTextureScale).
+	int32_t texScale;
 };
 
 struct RearConstants {
@@ -140,6 +142,12 @@ struct Gpu {
 	struct Shelf shelves[SHELVES];
 	int shelfCount, shelfTop;
 	uint8_t* texels;
+	// Texture upscaling (gpuSetTextureScale): the factor (1, 2 or 4), the atlas's side, and the
+	// upscaled texels.
+	int texScale;
+	int atlasSize;
+	uint8_t* upTexels;
+	size_t upCapacity;
 	uint8_t fogSent[0x8000];
 	bool fogValid;
 	uint32_t* bitmapWords;
@@ -188,14 +196,14 @@ static void atlasClear(struct Gpu* G) {
 static bool place(struct Gpu* G, int width, int height, int* x, int* y) {
 	for (int i = 0; i < G->shelfCount; ++i) {
 		struct Shelf* s = &G->shelves[i];
-		if (s->height == height && s->x + width <= ATLAS) {
+		if (s->height == height && s->x + width <= G->atlasSize) {
 			*x = s->x;
 			*y = s->y;
 			s->x += width;
 			return true;
 		}
 	}
-	if (G->shelfTop + height > ATLAS || G->shelfCount == SHELVES) {
+	if (G->shelfTop + height > G->atlasSize || G->shelfCount == SHELVES) {
 		return false;
 	}
 	G->shelves[G->shelfCount++] = (struct Shelf) { G->shelfTop, height, width };
@@ -205,10 +213,62 @@ static bool place(struct Gpu* G, int width, int height, int* x, int* y) {
 	return true;
 }
 
+// Scale2x (Andrea Mazzoleni's AdvMAME2x rule): each texel becomes four, each taking the colour of the
+// two neighbours beside its corner where they agree and the others don't, so diagonal edges stay sharp
+// and nothing is blended. Neighbours past the edge wrap where the texture repeats without flipping,
+// and are the edge's own otherwise.
+static void scale2x(const uint32_t* in, int width, int height, bool wrapS, bool wrapT, uint32_t* out) {
+	for (int y = 0; y < height; ++y) {
+		int const up = y > 0 ? y - 1 : wrapT ? height - 1 : 0;
+		int const down = y + 1 < height ? y + 1 : wrapT ? 0 : y;
+		for (int x = 0; x < width; ++x) {
+			int const left = x > 0 ? x - 1 : wrapS ? width - 1 : 0;
+			int const right = x + 1 < width ? x + 1 : wrapS ? 0 : x;
+			uint32_t const p = in[y * width + x];
+			uint32_t const a = in[up * width + x], d = in[down * width + x];
+			uint32_t const c = in[y * width + left], b = in[y * width + right];
+			uint32_t* o = out + (size_t) (2 * y) * (size_t) (2 * width) + (size_t) (2 * x);
+			bool const differ = c != b && a != d;
+			o[0] = differ && c == a ? a : p;
+			o[1] = differ && a == b ? b : p;
+			o[2 * width] = differ && d == c ? c : p;
+			o[2 * width + 1] = differ && b == d ? d : p;
+		}
+	}
+}
+
 static void upload(struct Gpu* G, struct NDS* nds, const struct Slot* s, uint32_t param) {
-	int const width = 8 << ((param >> 20) & 7), height = 8 << ((param >> 23) & 7);
+	int width = 8 << ((param >> 20) & 7), height = 8 << ((param >> 23) & 7);
 	gpu3dTexels(nds, param, s->palette, G->texels);
-	gfxUploadTexture(G->device, G->atlas, s->x, s->y, width, height, G->texels, 0);
+	const uint8_t* sent = G->texels;
+	if (G->texScale > 1) {
+		// Repeat without flip (bits 16-19) wraps the neighbours.
+		bool const wrapS = (param & (1u << 16)) && !(param & (1u << 18));
+		bool const wrapT = (param & (1u << 17)) && !(param & (1u << 19));
+		size_t const need = (size_t) width * (size_t) height * 4 * (size_t) G->texScale * (size_t) G->texScale * 2;
+		if (need > G->upCapacity) {
+			uint8_t* more = realloc(G->upTexels, need);
+			if (!more) {
+				return;
+			}
+			G->upTexels = more;
+			G->upCapacity = need;
+		}
+		// 2x into the first half; 4x is 2x again, into the second.
+		uint32_t* const first = (uint32_t*) G->upTexels;
+		scale2x((const uint32_t*) G->texels, width, height, wrapS, wrapT, first);
+		width *= 2;
+		height *= 2;
+		sent = G->upTexels;
+		if (G->texScale == 4) {
+			uint32_t* const second = first + (size_t) width * (size_t) height;
+			scale2x(first, width, height, wrapS, wrapT, second);
+			width *= 2;
+			height *= 2;
+			sent = (const uint8_t*) second;
+		}
+	}
+	gfxUploadTexture(G->device, G->atlas, s->x, s->y, width, height, sent, 0);
 }
 
 // Where a polygon's texture is in the atlas (x | y << 16), decoded and sent if it isn't there as it is
@@ -224,7 +284,7 @@ static bool textureAt(struct Gpu* G, struct NDS* nds, uint32_t param, uint32_t p
 		}
 		if (!s->used) {
 			int x, y;
-			int const width = 8 << ((param >> 20) & 7), height = 8 << ((param >> 23) & 7);
+			int const width = (8 << ((param >> 20) & 7)) * G->texScale, height = (8 << ((param >> 23) & 7)) * G->texScale;
 			if (G->slotCount >= SLOTS / 2 || !place(G, width, height, &x, &y)) {
 				return false;
 			}
@@ -428,7 +488,7 @@ static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* s
 	gfxBindTexture(D, 1, G->bitmap, (struct GfxSampler) { 0 });
 	gfxDraw(D, 3, 0);
 	bool fetching = false;
-	struct SceneConstants sk = { .disp3dcnt = d3, .alphaRef = r->alphaRef, .scale = G->scale, .lines = linesAt };
+	struct SceneConstants sk = { .disp3dcnt = d3, .alphaRef = r->alphaRef, .scale = G->scale, .lines = linesAt, .texScale = G->texScale };
 	G->lineCount += (uint64_t) count;
 	G->polygonCount += (uint64_t) scene->count;
 	memcpy(sk.toon, r->toonTable, sizeof(sk.toon));
@@ -544,10 +604,32 @@ int gpuScale(const struct Gpu* G) {
 	return G->scale;
 }
 
+
 // ---- Setup
 
 static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage) {
 	return gfxCreateTexture(G->device, &(struct GfxTextureInfo) { width, height, format, usage, 1 });
+}
+
+bool gpuSetTextureScale(struct Gpu* G, int factor) {
+	factor = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
+	if (factor == G->texScale) {
+		return true;
+	}
+	// A bigger atlas for bigger textures: twice the side (four times the texels) when upscaling.
+	int const size = factor > 1 ? ATLAS * 2 : ATLAS;
+	GfxTexture* atlas = size == G->atlasSize ? G->atlas : texture(G, size, size, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
+	if (!atlas) {
+		return false;
+	}
+	if (atlas != G->atlas) {
+		gfxDestroyTexture(G->device, G->atlas);
+		G->atlas = atlas;
+		G->atlasSize = size;
+	}
+	G->texScale = factor;
+	atlasClear(G);
+	return true;
 }
 
 struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSize) {
@@ -593,6 +675,8 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	G->layout = texture(G, GPU_LAYOUT_MAX_W, GPU_LAYOUT_MAX_H, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->info = texture(G, 256, 193, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->atlas = texture(G, ATLAS, ATLAS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
+	G->atlasSize = ATLAS;
+	G->texScale = 1;
 	G->fog = texture(G, 256, 128, GFX_FORMAT_R8, GFX_TEXTURE_SAMPLED);
 	G->bitmap = texture(G, 256, 256, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->readback = gfxCreateReadback(device, WIDTH * HEIGHT * sizeof(uint32_t));
@@ -644,6 +728,7 @@ void gpuDestroy(struct Gpu* G) {
 		gfxDestroyReadback(D, G->readback);
 	}
 	free(G->texels);
+	free(G->upTexels);
 	free(G->bitmapWords);
 	free(G->bitmapColors);
 	free(G->bitmapDepths);

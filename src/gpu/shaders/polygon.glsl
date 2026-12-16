@@ -24,6 +24,7 @@ layout(push_constant) uniform Constants {
 	uint alphaRef;
 	int scale;
 	uint lines;
+	int texScale;
 } k;
 
 // scene.vert's polygon, edges and values on them, and the polygon's attributes, texture parameters,
@@ -106,9 +107,11 @@ void main() {
 	                 truncated((vLeftB.x + (vRightB.x - vLeftB.x) * f) / iw));
 	ivec4 t = ivec4(63, 63, 63, 31);
 	if (textured) {
-		int width = 8 << int((param >> 20) & 7u), height = 8 << int((param >> 23) & 7u);
-		int ts = truncated((vLeftB.y + (vRightB.y - vLeftB.y) * f) / iw) >> 4;
-		int tt = truncated((vLeftB.z + (vRightB.z - vLeftB.z) * f) / iw) >> 4;
+		// With texture upscaling the atlas holds texScale texels for each of the console's, which the
+		// coordinates' fraction picks among.
+		int width = (8 << int((param >> 20) & 7u)) * k.texScale, height = (8 << int((param >> 23) & 7u)) * k.texScale;
+		int ts = (truncated((vLeftB.y + (vRightB.y - vLeftB.y) * f) / iw) * k.texScale) >> 4;
+		int tt = (truncated((vLeftB.z + (vRightB.z - vLeftB.z) * f) / iw) * k.texScale) >> 4;
 		int s = 0, u = 0;
 		if ((param & (1u << 16)) != 0u) {
 			s = ts & (width - 1);

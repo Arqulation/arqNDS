@@ -62,6 +62,7 @@
 //                          are the real frames'; --hash and --ppm-every show the seen frame, N ahead
 //   --gpu vulkan|gl        draws the 3D frames on the GPU (src/gpu), with Vulkan or GL (a GLES 3.0
 //                          context of EGL's own, with no window), at --scale N times the resolution
+//   --texture-scale N      with --gpu, the textures upscaled 2 or 4 times (Scale2x)
 
 static double clockMilliseconds(clockid_t clock) {
 	struct timespec t;
@@ -209,6 +210,7 @@ static const char* addToList(const char* list, const char* more) {
 }
 
 int main(int argc, char** argv) {
+	int textureScale = 1;
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
@@ -308,6 +310,8 @@ int main(int argc, char** argv) {
 			runahead = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) {
 			gpuName = argv[++i];
+		} else if (!strcmp(argv[i], "--texture-scale") && i + 1 < argc) {
+			textureScale = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
 			scale = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
@@ -416,6 +420,9 @@ int main(int argc, char** argv) {
 		if (!gpu) {
 			fprintf(stderr, "GPU renderer: %s\n", error);
 			return 1;
+		}
+		if (textureScale > 1 && !gpuSetTextureScale(gpu, textureScale)) {
+			fprintf(stderr, "no room for upscaled textures\n");
 		}
 		fprintf(stderr, "GPU renderer on %s, at %dx\n", gfxCaps(device)->renderer, scale);
 		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);

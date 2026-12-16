@@ -14,13 +14,15 @@
 // then the list of lines (the polygon from bit 8 and the 1x line, four to a word): words of four, as
 // two texels each, 1024 words a row.
 layout(set = 0, binding = 2) uniform usampler2D data;
-// The toon table, DISP3DCNT, the alpha test's reference, the scale and where the lines start.
+// The toon table, DISP3DCNT, the alpha test's reference, the scale, where the lines start and the
+// textures' scale (polygon.glsl's).
 layout(push_constant) uniform Constants {
 	uvec4 toon[4];
 	uint disp3dcnt;
 	uint alphaRef;
 	int scale;
 	uint lines;
+	int texScale;
 } k;
 
 // The polygon, the left and right edges' x, and whether the line is the polygon's top or bottom (bit
