@@ -146,7 +146,8 @@ run short, or one to three after each frame drawn) and nothing else: the game ru
 and the frames drawn are the same.
 
 The layouts put the screens one over the other, side by side, one alone, or one at twice the size with
-the other in its lower right corner (L2 swaps them). Picture Shape adds black space around them to make
+the other in its lower right corner, or Hybrid: one at twice the size with both beside it at the
+console's (L2 swaps them). Picture Shape adds black space around them to make
 the picture 4:3, 16:9, 3:2 or 1:1, for frontends that stretch the picture to fill a display of that
 shape.
 

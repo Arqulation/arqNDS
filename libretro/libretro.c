@@ -113,11 +113,14 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"2x" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them. The inset "
-		"layouts show one screen at twice the size with the other in its lower right corner, and L2 swaps them.",
+		"layouts show one screen at twice the size with the other in its lower right corner, and L2 swaps them. "
+		"Hybrid shows one screen at twice the size with both beside it at the console's, and L2 swaps which "
+		"is large.",
 		NULL, "video",
 		{ { "top-bottom", "Top over Bottom" }, { "bottom-top", "Bottom over Top" }, { "left-right", "Side by Side, Top on the Left" },
 			{ "right-left", "Side by Side, Top on the Right" }, { "top", "Top Only" }, { "bottom", "Bottom Only" },
-			{ "top-inset", "Top, Bottom Inset" }, { "bottom-inset", "Bottom, Top Inset" }, { NULL, NULL } },
+			{ "top-inset", "Top, Bottom Inset" }, { "bottom-inset", "Bottom, Top Inset" },
+			{ "top-hybrid", "Hybrid, Top Large" }, { "bottom-hybrid", "Hybrid, Bottom Large" }, { NULL, NULL } },
 		"top-bottom" },
 	{ "arq_nds_gap", "Screen Gap", NULL,
 		"Black space between the screens, in the console's pixels. 90 is about the gap on the console itself.",
@@ -526,10 +529,10 @@ static void askRenderer(void) {
 
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
 
-// The largest picture: the stacked layout with the widest gap, made 16:9 (843 wide), or side by side made
-// square (602 high).
-enum { GAP_MAX = 90, OUT_MAX_W = 864, OUT_MAX_H = 608 };
-enum { L_TOP_BOTTOM, L_BOTTOM_TOP, L_LEFT_RIGHT, L_RIGHT_LEFT, L_TOP, L_BOTTOM, L_TOP_INSET, L_BOTTOM_INSET };
+// The largest picture: the stacked layout with the widest gap, made 16:9 (843 wide), or a hybrid one
+// made square (768 high).
+enum { GAP_MAX = 90, OUT_MAX_W = 864, OUT_MAX_H = 768 };
+enum { L_TOP_BOTTOM, L_BOTTOM_TOP, L_LEFT_RIGHT, L_RIGHT_LEFT, L_TOP, L_BOTTOM, L_TOP_INSET, L_BOTTOM_INSET, L_TOP_HYBRID, L_BOTTOM_HYBRID };
 
 // A screen's place: its top left in the picture and how many of the picture's pixels a console pixel
 // is (2 for the large screen of an inset layout).
@@ -549,12 +552,16 @@ static bool lidClosed, lidCombo, lidComboHeld;
 static const uint32_t closedScreen[NDS_WIDTH * NDS_HEIGHT];
 static bool swapped, swapHeld;
 static struct Place topAt, bottomAt;
+// The hybrid layouts' second, small showing of the large screen (the top one, or with copyIsTop false,
+// the bottom one); not shown otherwise.
+static struct Place copyAt;
+static bool copyIsTop;
 
 static void readLayout(void) {
 	static const struct OptionChoice layouts[] = {
 		{ "top-bottom", L_TOP_BOTTOM }, { "bottom-top", L_BOTTOM_TOP }, { "left-right", L_LEFT_RIGHT },
 		{ "right-left", L_RIGHT_LEFT }, { "top", L_TOP }, { "bottom", L_BOTTOM }, { "top-inset", L_TOP_INSET },
-		{ "bottom-inset", L_BOTTOM_INSET },
+		{ "bottom-inset", L_BOTTOM_INSET }, { "top-hybrid", L_TOP_HYBRID }, { "bottom-hybrid", L_BOTTOM_HYBRID },
 	};
 	layout = optionChoice(environ_cb, "arq_nds_layout", layouts, sizeof(layouts) / sizeof(layouts[0]), L_TOP_BOTTOM);
 	const char* g = optionValue(environ_cb, "arq_nds_gap");
@@ -572,7 +579,22 @@ static void arrange(void) {
 	struct Place* second = swapped ? &topAt : &bottomAt;
 	*first = (struct Place) { 0, 0, true, 1 };
 	*second = (struct Place) { 0, 0, true, 1 };
+	copyAt = (struct Place) { 0, 0, false, 1 };
 	switch (layout) {
+	case L_TOP_HYBRID:
+	case L_BOTTOM_HYBRID: {
+		// One screen at twice the size, and a column beside it with both at the console's.
+		struct Place* large = layout == L_TOP_HYBRID ? first : second;
+		struct Place* small = layout == L_TOP_HYBRID ? second : first;
+		bool const largeIsTop = large == &topAt;
+		large->zoom = 2;
+		*small = (struct Place) { 2 * NDS_WIDTH, largeIsTop ? NDS_HEIGHT : 0, true, 1 };
+		copyAt = (struct Place) { 2 * NDS_WIDTH, largeIsTop ? 0 : NDS_HEIGHT, true, 1 };
+		copyIsTop = largeIsTop;
+		outW = 3 * NDS_WIDTH;
+		outH = 2 * NDS_HEIGHT;
+		break;
+	}
 	case L_TOP_INSET:
 	case L_BOTTOM_INSET: {
 		// One screen at twice the size, the other at the console's in its lower right corner.
@@ -632,6 +654,8 @@ static void arrange(void) {
 		topAt.y += dy;
 		bottomAt.x += dx;
 		bottomAt.y += dy;
+		copyAt.x += dx;
+		copyAt.y += dy;
 		outW = w;
 		outH = h;
 	}
@@ -703,7 +727,7 @@ static void touch(bool* touching, int* x, int* y) {
 		int const ox = (int) (((long) px + 0x7FFF) * (long) outW / 0xFFFF);
 		int const oy = (int) (((long) py + 0x7FFF) * (long) outH / 0xFFFF);
 		int tx, ty;
-		if (onScreen(&bottomAt, &topAt, ox, oy, &tx, &ty)) {
+		if (onScreen(&bottomAt, &topAt, ox, oy, &tx, &ty) || (!copyIsTop && onScreen(&copyAt, &topAt, ox, oy, &tx, &ty))) {
 			*touching = true;
 			*x = tx;
 			*y = ty;
@@ -739,13 +763,26 @@ static void touch(bool* touching, int* x, int* y) {
 	}
 }
 
-// The cursor over the bottom screen in the picture: a small cross, white with a dark edge.
+// The cursor over the bottom screen in the picture: a small cross, white with a dark edge, on each
+// showing of it.
+static void drawCursorOn(const struct Place* at);
+
 static void drawCursor(void) {
-	if (!cursorShown || !bottomAt.shown) {
+	if (!cursorShown) {
 		return;
 	}
-	int const z = bottomAt.zoom;
-	int const cx = bottomAt.x + (cursorX >> 8) * z, cy = bottomAt.y + (cursorY >> 8) * z;
+	drawCursorOn(&bottomAt);
+	if (!copyIsTop) {
+		drawCursorOn(&copyAt);
+	}
+}
+
+static void drawCursorOn(const struct Place* at) {
+	if (!at->shown) {
+		return;
+	}
+	int const z = at->zoom;
+	int const cx = at->x + (cursorX >> 8) * z, cy = at->y + (cursorY >> 8) * z;
 	for (int pass = 0; pass < 2; ++pass) {
 		uint32_t const colour = pass ? 0xFFFFFF : 0x202020;
 		int const width = pass ? 0 : 1;
@@ -755,7 +792,7 @@ static void drawCursor(void) {
 				for (int p = 0; p < 2; ++p) {
 					int const x = points[p][0], y = points[p][1];
 					int sx, sy;
-					if (onScreen(&bottomAt, &topAt, x, y, &sx, &sy)) {
+					if (onScreen(at, &topAt, x, y, &sx, &sy)) {
 						out[y * outW + x] = colour;
 					}
 				}
@@ -779,7 +816,7 @@ static void present(void) {
 		} else {
 			memcpy(info, video2d3dInfo(), sizeof(info));
 		}
-		if (cursorShown && bottomAt.shown) {
+		if (cursorShown && (bottomAt.shown || (copyAt.shown && !copyIsTop))) {
 			int const cx = cursorX >> 8, cy = cursorY >> 8;
 			for (int y = cy - 6; y <= cy + 6; ++y) {
 				if (y < 0 || y >= NDS_HEIGHT || (info[192][y] & 0x400000u)) {
@@ -794,7 +831,8 @@ static void present(void) {
 		}
 		int const top[3] = { topAt.shown ? topAt.x : -1, topAt.y, topAt.zoom };
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
-		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, top, bottom);
+		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
+		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, top, bottom, copy);
 		pictureGiven(target);
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, outW * (unsigned) scale, outH * (unsigned) scale, 0);
 		return;
@@ -841,6 +879,12 @@ static void compose(void) {
 			for (int x = 0; x < NDS_WIDTH * at->zoom; ++x) {
 				to[x] = from[x / at->zoom];
 			}
+		}
+	}
+	if (copyAt.shown) {
+		const uint32_t* pixels = screens[copyIsTop ? 0 : 1].pixels;
+		for (int y = 0; y < NDS_HEIGHT; ++y) {
+			memcpy(out + (size_t) (copyAt.y + y) * outW + copyAt.x, pixels + y * NDS_WIDTH, NDS_WIDTH * sizeof(uint32_t));
 		}
 	}
 	drawCursor();

@@ -21,6 +21,10 @@ layout(push_constant) uniform Constants {
 	ivec2 bottom;
 	int scale;
 	int topZoom, bottomZoom;
+	// A second showing of one screen at the console's size (x below 0 for none): the top one, or the
+	// bottom one with copyIsTop 0
+	ivec2 copy;
+	int copyIsTop;
 } k;
 
 layout(location = 0) in vec2 at;
@@ -42,11 +46,16 @@ void main() {
 	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));
 	bool inBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192) * k.bottomZoom));
 	bool onTop = inTop && (!inBottom || k.topZoom <= k.bottomZoom);
-	if (!onTop && !inBottom) {
-		return;
-	}
 	ivec2 at = onTop ? k.top : k.bottom;
 	int zoom = onTop ? k.topZoom : k.bottomZoom;
+	if (!onTop && !inBottom) {
+		if (k.copy.x < 0 || any(lessThan(l, k.copy)) || any(greaterThanEqual(l, k.copy + ivec2(256, 192)))) {
+			return;
+		}
+		onTop = k.copyIsTop != 0;
+		at = k.copy;
+		zoom = 1;
+	}
 	ivec2 s = (l - at) / zoom;
 	uint line = texelFetch(info, ivec2(s.y, 192), 0).r;
 	// Engine A's graphics on this screen, on this line
