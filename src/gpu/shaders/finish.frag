@@ -1,9 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// The render's pixels at the console's resolution, as gpu3d.c's renderBand finishes them: edge marking
-// (an opaque polygon's edge next to a pixel of another ID further away, or at the screen's edges the
-// rear plane's), then fog by depth. Each pixel is the render's at the middle of its block, and comes out
-// as gpu3d.c's frame has it: RGB666 with alpha in bits 24-28.
+// The render's pixels as gpu3d.c's renderBand finishes them: edge marking (an opaque polygon's edge next
+// to a pixel of another ID further away, or at the screen's edges the rear plane's), then fog by depth.
+// They come out as gpu3d.c's frame has them, RGB666 with alpha in bits 24-28: at the console's resolution
+// (each pixel the render's at the middle of its block), or at the render's own (span is the scale), for
+// the picture.
 
 #include "ds.glsl"
 
@@ -18,6 +19,8 @@ layout(push_constant) uniform Constants {
 	uint rearDepth;
 	uint fogColor;
 	int scale;
+	// How many of the target's pixels a console pixel is: 1, or the scale at the render's resolution
+	int span;
 } k;
 
 layout(location = 0) out uvec4 o;
@@ -39,7 +42,7 @@ void main() {
 		for (int i = 0; i < 4 && !mark; ++i) {
 			ivec2 q = p + steps[i];
 			uint nid = (k.clearColor >> 24) & 63u, nd = k.rearDepth;
-			if (q.x >= 0 && q.x < 256 && q.y >= 0 && q.y < 192) {
+			if (q.x >= 0 && q.x < 256 * k.span && q.y >= 0 && q.y < 192 * k.span) {
 				uint w = at(q).y;
 				nid = (w >> 24) & 63u;
 				nd = w & 0xFFFFFFu;

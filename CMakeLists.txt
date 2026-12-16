@@ -81,7 +81,7 @@ endif()
 # The GPU renderer (src/gpu), on Arqulators' gfx: Vulkan, or GL and GLES 3.0. Its shaders are compiled to
 # SPIR-V, and to GLSL for GL, as it builds. gfx needs C++ for AMD's Vulkan Memory Allocator, so what links
 # it links as C++.
-option(ARQ_NDS_GPU "Build the GPU renderer" OFF)
+option(ARQ_NDS_GPU "Build the GPU renderer" ON)
 set(ARQ_NDS_LINKER_LANGUAGE C)
 if(ARQ_NDS_GPU)
 	enable_language(CXX)
@@ -93,7 +93,7 @@ if(ARQ_NDS_GPU)
 	target_compile_options(arq_nds_gpu PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 	target_compile_definitions(arq_nds_gpu PUBLIC ARQ_NDS_GPU)
 	arqulators_spirv(arq_nds_gpu src/gpu/shaders/scene.vert src/gpu/shaders/scene.frag src/gpu/shaders/opaque.frag src/gpu/shaders/full.vert
-		src/gpu/shaders/rear.frag src/gpu/shaders/finish.frag)
+		src/gpu/shaders/rear.frag src/gpu/shaders/finish.frag src/gpu/shaders/picture.vert src/gpu/shaders/picture.frag)
 	set(ARQ_NDS_LINKER_LANGUAGE CXX)
 endif()
 
@@ -107,14 +107,22 @@ set_target_properties(ndsrun PROPERTIES LINKER_LANGUAGE ${ARQ_NDS_LINKER_LANGUAG
 # The libretro core, with Arqulators' libretro pieces and its archive reading (games in a .zip or .7z).
 add_library(arq_nds_libretro SHARED libretro/libretro.c)
 target_link_libraries(arq_nds_libretro PRIVATE arq_nds arqulators-libretro arqulators-archive)
+if(ARQ_NDS_GPU)
+	target_link_libraries(arq_nds_libretro PRIVATE arq_nds_gpu)
+endif()
 target_compile_options(arq_nds_libretro PRIVATE -Wall -Wextra)
-set_target_properties(arq_nds_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden)
+set_target_properties(arq_nds_libretro PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden LINKER_LANGUAGE ${ARQ_NDS_LINKER_LANGUAGE})
 target_link_options(arq_nds_libretro PRIVATE -Wl,--version-script=${ARQULATORS_LINK_SCRIPT} -Wl,--no-undefined)
 
 # arq_nds, the standalone app: Arqulators' (arqulators/app) with the core linked in, named by app.cmake.
 option(ARQ_NDS_APP "Build arq_nds, the standalone SDL2 app" OFF)
 if(ARQ_NDS_APP)
+	set(APP_LIBS arq_nds)
+	if(ARQ_NDS_GPU)
+		list(APPEND APP_LIBS arq_nds_gpu)
+	endif()
 	arqulators_app(arq_nds-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
-		LIBS arq_nds ARCHIVE arqulators-archive)
+		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		LIBS ${APP_LIBS} ARCHIVE arqulators-archive VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
+	set_target_properties(arq_nds-app PROPERTIES LINKER_LANGUAGE ${ARQ_NDS_LINKER_LANGUAGE})
 endif()

@@ -13,14 +13,17 @@
 // mask, the polygon modes, alpha test, translucent IDs and blending. Textures are decoded as gpu3d.c's
 // texel() reads them into an atlas, and kept until what they're read from changes.
 //
-// For now the frame comes back at the console's resolution, each pixel the render's at the middle of its
-// block, into gpu3d.c's frame, for the 2D engines and display capture as before.
+// The frame comes back at the console's resolution, each pixel the render's at the middle of its block,
+// into gpu3d.c's frame, for the 2D engines and display capture as before. gpuPicture draws a frontend's
+// picture at the render's resolution: the 2D engines' screens at the console's, with the 3D at the
+// render's wherever it shows.
 //
-// Left for later: line polygons (no area), which the GPU leaves out; the GPU's own picture at its
-// resolution, composed with the 2D engines'; GPUs without framebuffer fetch.
+// Left for later: line polygons (no area), which the GPU leaves out; the 2D engines at the render's
+// resolution; GPUs without framebuffer fetch.
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "gfx.h"
 #include "gpu3d-scene.h"
@@ -33,5 +36,16 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 void gpuDestroy(struct Gpu* gpu);
 // What gpu3dSetRenderer takes to have the renderer draw the frames.
 struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu);
+int gpuScale(const struct Gpu* gpu);
+
+// The largest layout gpuPicture takes, at the console's resolution.
+enum { GPU_LAYOUT_MAX_W = 2 * 256 + 128, GPU_LAYOUT_MAX_H = 2 * 192 + 128 };
+
+// Draws the picture into target, scale times width by height: layout is the screens as laid out at the
+// console's resolution (0xFFRRGGBB, width a row), info video2d3dInfo's words (video.h), and top and bottom
+// where the screens are in it (x below 0 for one not shown). The 3D frames at the render's resolution are
+// drawn from the first call on, so the first picture has the console's.
+void gpuPicture(struct Gpu* gpu, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[2],
+                const int bottom[2]);
 
 #endif

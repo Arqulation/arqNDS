@@ -135,14 +135,24 @@ game is closed.
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
 and what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) under System, the owner's nickname, favorite
-color and birthday under System: Firmware, frame skipping under System: Performance, the screens'
-layout and the gap between them under Video, the stick's cursor and the microphone under Input, Shared
-Controls under Link. With the language on Auto, a DSi title made only for other regions gets its
+color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
+resolution, the screens' layout and the gap between them under Video, the stick's cursor and the
+microphone under Input, Shared Controls under Link. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
 run short, or one to three after each frame drawn) and nothing else: the game runs exactly as it would,
 and the frames drawn are the same.
+
+The Renderer is Software by default: the 3D drawn on the CPU at the console's resolution. Vulkan and
+OpenGL (or Auto, the frontend's own) draw the 3D on the GPU at 1 to 8 times that (Resolution), and the
+picture comes out at that size, with the 2D layers at the console's resolution and the 3D at the GPU's
+wherever it shows, blended and brightened as the console does. The GPU has to read back the pixels it
+draws over, in order (framebuffer fetch: on OpenGL the GL_EXT_shader_framebuffer_fetch extension, on
+Vulkan rasterization order); one that can't leaves the 3D to Software.
+Display capture and the 2D engines still see the 3D at the console's resolution, so a game runs the
+same, but the GPU's pixels can differ from Software's in a few places: netplay players should pick the
+same renderer.
 
 Cheats are Action Replay DS codes, as RetroArch's cheat files and the app's cheat menu give them:
 lines of two 8-digit hex words (encrypted CodeBreaker codes aren't read). They run once a frame as

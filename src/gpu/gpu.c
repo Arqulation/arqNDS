@@ -10,7 +10,11 @@
 #include <string.h>
 #include <time.h>
 
+#include "gpu3d.h"
+
 #include "finish.frag.h"
+#include "picture.frag.h"
+#include "picture.vert.h"
 #include "full.vert.h"
 #include "rear.frag.h"
 #include "opaque.frag.h"
@@ -41,7 +45,7 @@ struct Shape {
 	uint32_t depthBase, unused;
 };
 
-enum { S_TEXTURED = 1 << 4, S_SMALL = 1 << 5, S_LINE = 1 << 6 };
+enum { S_TEXTURED = 1 << 4, S_SMALL = 1 << 5, S_LINE = 1 << 6, S_WBUFFER = 1 << 7 };
 
 // A polygon's corner as scene.vert reads it: its position (x in the low 16 bits, y in the high), its
 // depth above its polygon's least, its 1/W, and its color and texture coordinates times 1/W.
@@ -75,6 +79,14 @@ struct FinishConstants {
 	uint32_t rearDepth;
 	uint32_t fogColor;
 	int32_t scale;
+	int32_t span;
+};
+
+struct PictureConstants {
+	int32_t size[2];
+	int32_t top[2];
+	int32_t bottom[2];
+	int32_t scale;
 };
 
 // A texture in the atlas: by its parameters but the repeat and flip bits, and its palette, with the
@@ -99,12 +111,20 @@ struct Gpu {
 	GfxProgram* opaque;
 	GfxProgram* rear;
 	GfxProgram* finish;
+	GfxProgram* picture;
 	struct GfxState sceneState, opaqueState, rearState;
 	// The render's pixels (ds.glsl's two words), at scale; the frame at 1x, and where it's read back.
 	GfxTexture* state;
 	// The render's depth, for the polygons drawn without reading the state (opaque.frag).
 	GfxTexture* depth;
 	GfxTexture* out;
+	// The finished frames at scale, for the picture: one for each of gpu3d.c's buffers (gpu3dBuffer).
+	// They're drawn once gpuPicture has been called.
+	GfxTexture* frame3d[2];
+	bool pictures;
+	// The picture's layout at the console's resolution, and video2d3dInfo's words.
+	GfxTexture* layout;
+	GfxTexture* info;
 	GfxReadback* readback;
 	GfxTexture* atlas;
 	GfxTexture* fog;
@@ -308,7 +328,7 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 		}
 		bool line, small;
 		kind(p, d3, &line, &small);
-		info |= (line ? S_LINE : 0) | (small ? S_SMALL : 0);
+		info |= (line ? S_LINE : 0) | (small ? S_SMALL : 0) | (p->wBuffer ? S_WBUFFER : 0);
 		uint32_t base = UINT32_MAX;
 		int minX = INT32_MAX, maxX = INT32_MIN;
 		for (int k = 0; k < n; ++k) {
@@ -424,13 +444,25 @@ static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* s
 	gfxEndPass(D);
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->out, GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
 	gfxUse(D, G->finish, &(struct GfxState) { 0 });
-	struct FinishConstants fk = { .disp3dcnt = d3, .clearColor = r->clearColor, .rearDepth = rearDepth, .fogColor = r->fogColor, .scale = G->scale };
+	struct FinishConstants fk = { .disp3dcnt = d3, .clearColor = r->clearColor, .rearDepth = rearDepth, .fogColor = r->fogColor, .scale = G->scale, .span = 1 };
 	memcpy(fk.edge, r->edgeColor, sizeof(fk.edge));
 	gfxConstants(D, &fk, sizeof(fk));
 	gfxBindTexture(D, 0, G->state, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
+	if (G->pictures) {
+		// The same at the render's resolution, for the picture, into the frame's buffer.
+		gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->frame3d[gpu3dBuffer(nds) & 1], GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
+		gfxUse(D, G->finish, &(struct GfxState) { 0 });
+		fk.scale = 1;
+		fk.span = G->scale;
+		gfxConstants(D, &fk, sizeof(fk));
+		gfxBindTexture(D, 0, G->state, (struct GfxSampler) { 0 });
+		gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
+		gfxDraw(D, 3, 0);
+		gfxEndPass(D);
+	}
 	// NDS_GPU_DUMP=frame: that frame's pixels (ds.glsl's two words each, at scale) into gpu-state.bin.
 	if (G->dumpFrame == (int64_t) r->frame) {
 		size_t const bytes = (size_t) WIDTH * HEIGHT * G->scale * G->scale * 8;
@@ -475,6 +507,37 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
 	return (struct Gpu3dRenderer) { draw, finish, gpu };
 }
 
+// ---- The picture
+
+void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[2],
+                const int bottom[2]) {
+	GfxDevice* D = G->device;
+	if (!G->pictures) {
+		// The frames are drawn from the next one on; until then there are none.
+		G->pictures = true;
+		gfxClearTexture(D, G->frame3d[0], (const float[4]) { 0, 0, 0, 0 });
+		gfxClearTexture(D, G->frame3d[1], (const float[4]) { 0, 0, 0, 0 });
+	}
+	width = width > GPU_LAYOUT_MAX_W ? GPU_LAYOUT_MAX_W : width;
+	height = height > GPU_LAYOUT_MAX_H ? GPU_LAYOUT_MAX_H : height;
+	gfxUploadTexture(D, G->layout, 0, 0, width, height, layout, (size_t) width * sizeof(uint32_t));
+	gfxUploadTexture(D, G->info, 0, 0, 256, 193, info, 0);
+	gfxBeginPass(D, &(struct GfxPass) { .colors = { { target, GFX_DISCARD, false, { 0, 0, 0, 1 } } } });
+	gfxUse(D, G->picture, &(struct GfxState) { 0 });
+	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale };
+	gfxConstants(D, &pk, sizeof(pk));
+	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 1, G->info, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 2, G->frame3d[0], (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 3, G->frame3d[1], (struct GfxSampler) { 0 });
+	gfxDraw(D, 3, 0);
+	gfxEndPass(D);
+}
+
+int gpuScale(const struct Gpu* G) {
+	return G->scale;
+}
+
 // ---- Setup
 
 static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage) {
@@ -511,10 +574,18 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	G->finish = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(finish_frag),
 	                                                             .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                             .constantBytes = sizeof(struct FinishConstants), .name = "arqNDS edges and fog" });
+	G->picture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(picture_vert), .fragment = GFX_CODE(picture_frag),
+	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                              .constantBytes = sizeof(struct PictureConstants), .name = "arqNDS picture" });
 	G->state = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RG32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | GFX_TEXTURE_FETCHED);
 	G->depth = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
 	G->data = texture(G, 2048, DATA_ROWS, GFX_FORMAT_RG32UI, GFX_TEXTURE_SAMPLED);
 	G->out = texture(G, WIDTH, HEIGHT, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET);
+	for (int i = 0; i < 2; ++i) {
+		G->frame3d[i] = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+	}
+	G->layout = texture(G, GPU_LAYOUT_MAX_W, GPU_LAYOUT_MAX_H, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+	G->info = texture(G, 256, 193, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->atlas = texture(G, ATLAS, ATLAS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
 	G->fog = texture(G, 256, 128, GFX_FORMAT_R8, GFX_TEXTURE_SAMPLED);
 	G->bitmap = texture(G, 256, 256, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
@@ -523,7 +594,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	G->bitmapWords = malloc(256 * 256 * sizeof(uint32_t));
 	G->bitmapColors = malloc(256 * 256 * sizeof(uint16_t));
 	G->bitmapDepths = malloc(256 * 256 * sizeof(uint16_t));
-	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
+	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->picture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
 	    !G->bitmapWords || !G->bitmapColors || !G->bitmapDepths) {
 		snprintf(error, errorSize, "%s", gfxError(device) ? gfxError(device) : "out of memory");
 		gpuDestroy(G);
@@ -551,13 +622,13 @@ void gpuDestroy(struct Gpu* G) {
 		        (double) G->drawTime / 1e6 / (double) G->frames, (double) G->waitTime / 1e6 / (double) G->frames,
 		        (double) G->polygonCount / (double) G->frames, (double) G->lineCount / (double) G->frames);
 	}
-	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap };
+	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info };
 	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
 		if (textures[i]) {
 			gfxDestroyTexture(D, textures[i]);
 		}
 	}
-	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish };
+	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish, G->picture };
 	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
 		if (programs[i]) {
 			gfxDestroyProgram(D, programs[i]);

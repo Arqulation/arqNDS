@@ -65,6 +65,13 @@ void main() {
 	float width = float(rightX - leftX);
 	float f = width > 0.0 ? clamp(float(x - leftX) / width, 0.0, 1.0) : 0.0;
 	uint depth = vShape.w + uint(max(truncated(vLeftA.x + (vRightA.x - vLeftA.x) * f), 0));
+	if ((vSpan.w & 4) != 0) {
+		// W-buffered: W itself, from the interpolated 1/W (gpu3d.c's wDepth), as W isn't linear across
+		// the span.
+		float iw = vLeftA.y + (vRightA.y - vLeftA.y) * f;
+		float w = iw > 0.0 ? 1.0 / iw : 16777215.0;
+		depth = uint(min(w, 16777215.0));
+	}
 #ifdef OPAQUE
 	uvec2 under = uvec2(0u);
 	bool pass = true;

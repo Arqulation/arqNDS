@@ -907,7 +907,25 @@ static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, u
 // One engine's graphics line, before master brightness.
 // l is the drawing thread's lines[b], given by the caller: worked out here, the compiler would
 // work out the thread-local's address again at each use, a call each time on 32-bit ARM.
-static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l) {
+// video2dKeep3dInfo's words.
+static uint32_t info3d[193][256];
+static bool keepInfo3d;
+
+void video2dKeep3dInfo(struct NDS* nds, bool on) {
+	video2dSync(nds);
+	if (on && !keepInfo3d) {
+		memset(info3d, 0, sizeof(info3d));
+		// Every line of engine A is drawn again, to fill them in.
+		nds->video2dGen[0]++;
+	}
+	keepInfo3d = on;
+}
+
+const uint32_t (*video2d3dInfo(void))[256] {
+	return (const uint32_t (*)[256]) info3d;
+}
+
+static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l, uint32_t* info) {
 	layers(nds, b, e, line, l);
 	uint32_t const dispcnt = e->dispcnt;
 	uint32_t const backdrop = PX_OPAQUE | paletteRgb(nds, b, false, 0);
@@ -1005,6 +1023,17 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 			color = pick(special, brighten4(top, evy, effect == 2), color);
 		}
 		store4(out + x, color);
+		if (info) {
+			// The 3D on top: how it goes, and what is below it.
+			u32x4 const on3d = anySet(top, (uint32_t) PX_3D);
+			u32x4 op = zero + 1;
+			if (effect >= 2) {
+				op = pick(special, zero + (effect == 2 ? 3u : 4u), op);
+			}
+			op = pick(blend3d, zero + 2, op);
+			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & on3d;
+			store4(info + x, word);
+		}
 	}
 }
 
@@ -1121,10 +1150,20 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		memcpy(vramLine, bank + at, first);
 		memcpy((uint8_t*) vramLine + first, bank, 512 - first);
 	}
+	bool const shown3d = keepInfo3d && displayMode == 1 && (job->powcnt1 & 2);
 	if ((displayMode == 1 || job->capturing) && (job->powcnt1 & 2)) {
-		compose(nds, false, &e, line, graphics, &lines[0]);
+		compose(nds, false, &e, line, graphics, &lines[0], shown3d ? info3d[line] : NULL);
 	} else {
 		fill4(graphics, 0x3FFFF);
+	}
+	if (keepInfo3d) {
+		if (!shown3d) {
+			memset(info3d[line], 0, sizeof(info3d[line]));
+		}
+		uint32_t const evy = (e.bldy & 0x1F) > 16 ? 16 : e.bldy & 0x1F;
+		uint32_t const bright = (e.masterBright & 0x1F) > 16 ? 16 : e.masterBright & 0x1F;
+		info3d[192][line] = evy | bright << 5 | (uint32_t) ((e.masterBright >> 14) & 3) << 10 | (uint32_t) (e.bghofs[0] & 511) << 12
+		                    | (uint32_t) (job->buffer3d & 1) << 21 | (swap ? 1u << 22 : 0) | (shown3d ? 1u << 23 : 0);
 	}
 	uint32_t a[256];
 	switch (displayMode) {
@@ -1160,7 +1199,7 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 	struct Engine2D e = job->b;
 	uint32_t bl[256];
 	if (((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200)) {
-		compose(nds, true, &e, line, bl, &lines[1]);
+		compose(nds, true, &e, line, bl, &lines[1], NULL);
 	} else {
 		fill4(bl, 0x3FFFF);
 	}

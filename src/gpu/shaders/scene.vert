@@ -183,7 +183,7 @@ void main() {
 	bool toRight = corner == 2 || corner == 4 || corner == 5, below = corner == 1 || corner == 2 || corner == 4;
 	vec2 at = vec2(toRight ? x1 : x0, below && x1 > x0 ? y + 1 : y);
 	gl_Position = vec4(at / vec2(128.0 * float(N), 96.0 * float(N)) - 1.0, 0.5, 1.0);
-	vSpan = ivec4(int(polygon), left.x, right.x, (y < minY * N + N || y >= maxY * N ? 1 : 0) | int(info & 16u) >> 3);
+	vSpan = ivec4(int(polygon), left.x, right.x, (y < minY * N + N || y >= maxY * N ? 1 : 0) | int(info & 16u) >> 3 | int(info & 128u) >> 5);
 	vShape = uvec4(shape.xyz, more.z);
 	vLeftA = vec4(left.depth, left.iw, left.r, left.g);
 	vLeftB = vec3(left.b, left.s, left.t);

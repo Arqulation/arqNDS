@@ -10,6 +10,14 @@
 #include "files.h"
 #include "libretro.h"
 #include "options.h"
+#include "video.h"
+
+#ifdef ARQ_NDS_GPU
+#include "gfx-gl.h"
+#include "gfx-vulkan.h"
+#include "gpu/gpu.h"
+#include "gpu3d-scene.h"
+#endif
 
 #include <file/archive_file.h>
 #include <lists/string_list.h>
@@ -18,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #ifndef ARQ_NDS_VERSION
@@ -88,6 +97,18 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"frame drawn. The game itself runs exactly the same, so netplay and replays are unaffected.",
 		NULL, "system_performance", { { "Off", NULL }, { "Auto", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { NULL, NULL } },
 		"Off" },
+	{ "arq_nds_renderer", "Renderer", NULL,
+		"Software draws the 3D on the CPU at the console's resolution. Vulkan and OpenGL draw it on the GPU at the "
+		"Resolution below, with the 2D at the console's; Auto picks whichever the frontend draws with. A GPU that "
+		"can't read back what it draws over leaves it to Software. Netplay players should all pick the same. "
+		"Applies when a game next starts.",
+		NULL, "video", { { "Software", NULL }, { "Auto", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }, { NULL, NULL } }, "Software" },
+	{ "arq_nds_resolution", "Resolution", NULL,
+		"How many times the console's resolution the Vulkan and OpenGL renderers draw the 3D at. Applies when a "
+		"game next starts.",
+		NULL, "video",
+		{ { "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }, { NULL, NULL } },
+		"2x" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them.",
 		NULL, "video",
@@ -288,6 +309,201 @@ static void feedMicrophone(bool blowing) {
 	ndsSetMicrophone(nds, samples, count);
 }
 
+// ---- The GPU renderer: Arqulators' gfx on the frontend's Vulkan device or OpenGL context, the 3D drawn
+// there (src/gpu) and the picture drawn straight into the frontend's, as arqDC does.
+
+// How many times the console's resolution the picture is (1 with the software renderer)
+static int scale = 1;
+#ifdef ARQ_NDS_GPU
+static struct retro_hw_render_callback hw;
+static const struct retro_hw_render_interface_vulkan* vulkan;
+static GfxDevice* device;
+static struct Gpu* gpu;
+// Compiled programs are kept in system/arqNDS/cache, so a game started again doesn't compile them again.
+static char cacheDir[4096];
+
+static void gfxSaid(void* user, const char* message) {
+	(void) user;
+	if (log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqNDS: gfx: %s\n", message);
+	}
+}
+
+static void* glProc(const char* name) {
+	return (void*) hw.get_proc_address(name);
+}
+
+static void gpuStop(void) {
+	if (nds) {
+		gpu3dSetRenderer(nds, NULL);
+		video2dKeep3dInfo(nds, false);
+	}
+	gpuDestroy(gpu);
+	gpu = NULL;
+	if (device) {
+		gfxDestroy(device);
+	}
+	device = NULL;
+}
+
+// The renderer on the device the frontend's context gave, or why there's none (the software renderer
+// draws then)
+static void gpuStart(GfxDevice* made, const char* error) {
+	char why[256] = "";
+	device = made;
+	gpu = made ? gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	if (!gpu) {
+		if (log_cb) {
+			log_cb(RETRO_LOG_ERROR, "arqNDS: GPU renderer: %s; the software renderer draws\n", made ? why : error);
+		}
+		if (made) {
+			gfxDestroy(made);
+		}
+		device = NULL;
+		return;
+	}
+	if (log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqNDS: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
+	}
+	if (nds) {
+		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);
+		gpu3dSetRenderer(nds, &renderer);
+		video2dKeep3dInfo(nds, true);
+	}
+}
+
+static void glReset(void) {
+	char error[256] = "";
+	gpuStop();
+	const struct GfxGlOptions glOptions = { .getProcAddress = glProc, .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	gpuStart(gfxGlCreate(&glOptions, error, sizeof(error)), error);
+}
+
+static void vulkanReset(void) {
+	char error[256] = "the frontend's Vulkan interface is missing or of another version";
+	gpuStop();
+	vulkan = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, (void*) &vulkan) || !vulkan ||
+	    vulkan->interface_type != RETRO_HW_RENDER_INTERFACE_VULKAN || vulkan->interface_version != RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION) {
+		vulkan = NULL;
+		gpuStart(NULL, error);
+		return;
+	}
+	const struct GfxVkOptions vkOptions = { .log = gfxSaid, .cacheDirectory = cacheDir[0] ? cacheDir : NULL };
+	gpuStart(gfxVkCreateLibretro(vulkan, &vkOptions, error, sizeof(error)), error);
+}
+
+static void contextDestroy(void) {
+	gpuStop();
+	vulkan = NULL;
+}
+
+static void cacheFolder(void) {
+	const char* system = NULL;
+	cacheDir[0] = 0;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqNDS", system);
+		mkdir(cacheDir, 0755);
+		snprintf(cacheDir, sizeof(cacheDir), "%s/arqNDS/cache", system);
+		mkdir(cacheDir, 0755);
+	}
+}
+
+// A context like the frontend's: GLES 3.0, or a 3.3 core profile (both run gfx's GLSL)
+static bool askContext(void) {
+	cacheFolder();
+	unsigned preferred = RETRO_HW_CONTEXT_NONE;
+	environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
+	bool const core = preferred == RETRO_HW_CONTEXT_OPENGL_CORE || preferred == RETRO_HW_CONTEXT_OPENGL;
+	hw = (struct retro_hw_render_callback) { 0 };
+	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGL_CORE : RETRO_HW_CONTEXT_OPENGLES3;
+	hw.version_major = 3;
+	hw.version_minor = core ? 3 : 0;
+	hw.context_reset = glReset;
+	hw.context_destroy = contextDestroy;
+	hw.bottom_left_origin = true;
+	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		return true;
+	}
+	hw.context_type = core ? RETRO_HW_CONTEXT_OPENGLES3 : RETRO_HW_CONTEXT_OPENGL_CORE;
+	hw.version_minor = core ? 0 : 3;
+	if (environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		return true;
+	}
+	hw.context_type = RETRO_HW_CONTEXT_NONE;
+	return false;
+}
+
+// The frontend's Vulkan device. Where the frontend lets the core have a say in making it, gfx asks for
+// what it draws better with.
+static bool askVulkan(void) {
+	cacheFolder();
+	hw = (struct retro_hw_render_callback) { 0 };
+	hw.context_type = RETRO_HW_CONTEXT_VULKAN;
+	hw.version_major = VK_API_VERSION_1_0;
+	hw.context_reset = vulkanReset;
+	hw.context_destroy = contextDestroy;
+	if (!environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw)) {
+		hw.context_type = RETRO_HW_CONTEXT_NONE;
+		return false;
+	}
+	struct retro_hw_render_context_negotiation_interface support = { RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN, 0 };
+	if (environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT, &support) && support.interface_version >= 2) {
+		static const VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "arqNDS", 1, "arqNDS", 1, VK_API_VERSION_1_1 };
+		environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE, (void*) gfxVkNegotiation(&app));
+	}
+	return true;
+}
+
+// The frontend's picture for this frame, w by h: with GL its frame buffer, drawn bottom row first as GL
+// shows it; with Vulkan the image set_image hands over (pictureGiven)
+static GfxTexture* pictureTarget(int w, int h) {
+	if (!gpu) {
+		return NULL;
+	}
+	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
+		return gfxVkPicture(device, w, h, GFX_FORMAT_RGBA8);
+	}
+	return gfxGlScreen(device, (unsigned) hw.get_current_framebuffer(), w, h);
+}
+
+static void pictureGiven(GfxTexture* picture) {
+	if (hw.context_type == RETRO_HW_CONTEXT_VULKAN) {
+		gfxVkShow(device, picture);
+	} else {
+		gfxGlPresent(device);
+	}
+}
+
+// The renderer the options ask for, at its resolution, if the frontend gives it a context
+static void askRenderer(void) {
+	scale = 1;
+	hw.context_type = RETRO_HW_CONTEXT_NONE;
+	bool wantVulkan = optionIs(environ_cb, "arq_nds_renderer", "Vulkan"), wantGl = optionIs(environ_cb, "arq_nds_renderer", "OpenGL");
+	if (optionIs(environ_cb, "arq_nds_renderer", "Auto")) {
+		unsigned preferred = RETRO_HW_CONTEXT_NONE;
+		environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
+		wantVulkan = preferred == RETRO_HW_CONTEXT_VULKAN;
+		wantGl = !wantVulkan;
+	}
+	if (!wantVulkan && !wantGl) {
+		return;
+	}
+	const char* resolution = optionValue(environ_cb, "arq_nds_resolution");
+	int asked = resolution ? atoi(resolution) : 2;
+	asked = asked < 1 ? 1 : asked > 8 ? 8 : asked;
+	if ((wantVulkan && askVulkan()) || (wantGl && askContext()) || (wantVulkan && askContext())) {
+		scale = asked;
+	} else if (log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqNDS: the frontend gives no %s context; the software renderer draws\n", wantVulkan ? "Vulkan" : "OpenGL");
+	}
+}
+#else
+static void askRenderer(void) {
+	scale = 1;
+}
+#endif
+
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
 
 enum { GAP_MAX = 90, OUT_MAX_W = 2 * NDS_WIDTH + GAP_MAX, OUT_MAX_H = 2 * NDS_HEIGHT + GAP_MAX };
@@ -357,10 +573,10 @@ static void arrange(void) {
 }
 
 static void geometry(struct retro_game_geometry* g) {
-	g->base_width = outW;
-	g->base_height = outH;
-	g->max_width = OUT_MAX_W;
-	g->max_height = OUT_MAX_H;
+	g->base_width = outW * (unsigned) scale;
+	g->base_height = outH * (unsigned) scale;
+	g->max_width = OUT_MAX_W * (unsigned) scale;
+	g->max_height = OUT_MAX_H * (unsigned) scale;
 	g->aspect_ratio = (float) outW / (float) outH;
 }
 
@@ -465,6 +681,41 @@ static void drawCursor(void) {
 			}
 		}
 	}
+}
+
+static void compose(void);
+
+// The picture to the frontend: on the GPU at the renderer's resolution, or the layout as it is.
+static void present(void) {
+#ifdef ARQ_NDS_GPU
+	GfxTexture* target = gpu ? pictureTarget((int) outW * scale, (int) outH * scale) : NULL;
+	if (target) {
+		// The cursor goes over the 3D too: where engine A is on the bottom screen (row 192 says which
+		// screen it's on, line by line), the 3D is left out under the cursor's cross.
+		static uint32_t info[193][256];
+		memcpy(info, video2d3dInfo(), sizeof(info));
+		if (cursorShown && bottomAt.shown) {
+			int const cx = cursorX >> 8, cy = cursorY >> 8;
+			for (int y = cy - 6; y <= cy + 6; ++y) {
+				if (y < 0 || y >= NDS_HEIGHT || (info[192][y] & 0x400000u)) {
+					continue;
+				}
+				for (int x = cx - 6; x <= cx + 6; ++x) {
+					if (x >= 0 && x < NDS_WIDTH && (abs(x - cx) <= 1 || abs(y - cy) <= 1)) {
+						info[y][x] = 0;
+					}
+				}
+			}
+		}
+		int const top[2] = { topAt.shown ? topAt.x : -1, topAt.y };
+		int const bottom[2] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y };
+		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, top, bottom);
+		pictureGiven(target);
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, outW * (unsigned) scale, outH * (unsigned) scale, 0);
+		return;
+	}
+#endif
+	video_cb(out, outW, outH, outW * sizeof(uint32_t));
 }
 
 static void compose(void) {
@@ -738,6 +989,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	bool dupe = false;
 	canDupe = environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &dupe) && dupe;
+	askRenderer();
 	size_t n9 = 0, n7 = 0, nf = 0, nr = 0;
 	uint8_t* bios9 = systemFile("bios9.bin", &n9);
 	uint8_t* bios7 = systemFile("bios7.bin", &n7);
@@ -840,6 +1092,14 @@ bool retro_load_game(const struct retro_game_info* game) {
 		uint64_t quirks = RETRO_SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE;
 		environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &quirks);
 	}
+#ifdef ARQ_NDS_GPU
+	// A context the frontend made before the machine was there.
+	if (gpu) {
+		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);
+		gpu3dSetRenderer(nds, &renderer);
+		video2dKeep3dInfo(nds, true);
+	}
+#endif
 	if (log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqNDS: %s, %s\n", nds->dsiMode ? "DSi mode" : "DS mode", nds->fast ? "Fast" : "Exact");
 	}
@@ -872,6 +1132,10 @@ void retro_unload_game(void) {
 	}
 	frameSkip = skipRun = 0;
 	lastHidden = false;
+#ifdef ARQ_NDS_GPU
+	gpu3dSetRenderer(nds, NULL);
+	video2dKeep3dInfo(nds, false);
+#endif
 	ndsDestroy(nds);
 	nds = NULL;
 }
@@ -969,10 +1233,10 @@ void retro_run(void) {
 	ndsRunFrame(nds);
 	updateRumble();
 	if (skip && canDupe && outW == oldW && outH == oldH) {
-		video_cb(NULL, outW, outH, outW * sizeof(uint32_t));
+		video_cb(NULL, outW * (unsigned) scale, outH * (unsigned) scale, 0);
 	} else {
 		compose();
-		video_cb(out, outW, outH, outW * sizeof(uint32_t));
+		present();
 	}
 	if (nds->audioCount && (shown & 2)) {
 		audio_batch_cb(nds->audio, (size_t) nds->audioCount);
