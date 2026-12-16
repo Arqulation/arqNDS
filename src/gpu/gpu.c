@@ -87,6 +87,7 @@ struct PictureConstants {
 	int32_t top[2];
 	int32_t bottom[2];
 	int32_t scale;
+	int32_t topZoom, bottomZoom;
 };
 
 // A texture in the atlas: by its parameters but the repeat and flip bits, and its palette, with the
@@ -509,8 +510,8 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
 
 // ---- The picture
 
-void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[2],
-                const int bottom[2]) {
+void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[3],
+                const int bottom[3]) {
 	GfxDevice* D = G->device;
 	if (!G->pictures) {
 		// The frames are drawn from the next one on; until then there are none.
@@ -524,7 +525,7 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 	gfxUploadTexture(D, G->info, 0, 0, 256, 193, info, 0);
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { target, GFX_DISCARD, false, { 0, 0, 0, 1 } } } });
 	gfxUse(D, G->picture, &(struct GfxState) { 0 });
-	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale };
+	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2] };
 	gfxConstants(D, &pk, sizeof(pk));
 	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 1, G->info, (struct GfxSampler) { 0 });

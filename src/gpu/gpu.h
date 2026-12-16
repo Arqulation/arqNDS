@@ -39,13 +39,14 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu);
 int gpuScale(const struct Gpu* gpu);
 
 // The largest layout gpuPicture takes, at the console's resolution.
-enum { GPU_LAYOUT_MAX_W = 2 * 256 + 128, GPU_LAYOUT_MAX_H = 2 * 192 + 128 };
+enum { GPU_LAYOUT_MAX_W = 864, GPU_LAYOUT_MAX_H = 608 };
 
 // Draws the picture into target, scale times width by height: layout is the screens as laid out at the
 // console's resolution (0xFFRRGGBB, width a row), info video2d3dInfo's words (video.h), and top and bottom
-// where the screens are in it (x below 0 for one not shown). The 3D frames at the render's resolution are
+// where the screens are in it and how many of its pixels a console pixel is (x below 0 for one not shown;
+// where they overlap, the one with fewer is on top). The 3D frames at the render's resolution are
 // drawn from the first call on, so the first picture has the console's.
-void gpuPicture(struct Gpu* gpu, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[2],
-                const int bottom[2]);
+void gpuPicture(struct Gpu* gpu, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[3],
+                const int bottom[3]);
 
 #endif

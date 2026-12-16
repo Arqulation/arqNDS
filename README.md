@@ -136,13 +136,18 @@ game is closed.
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
 and what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
-resolution, the screens' layout and the gap between them under Video, the stick's cursor and the
+resolution, the screens' layout, the gap between them and the picture's shape under Video, the stick's cursor and the
 microphone under Input, Shared Controls under Link. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
 run short, or one to three after each frame drawn) and nothing else: the game runs exactly as it would,
 and the frames drawn are the same.
+
+The layouts put the screens one over the other, side by side, one alone, or one at twice the size with
+the other in its lower right corner (L2 swaps them). Picture Shape adds black space around them to make
+the picture 4:3, 16:9, 3:2 or 1:1, for frontends that stretch the picture to fill a display of that
+shape.
 
 The Renderer is Software by default: the 3D drawn on the CPU at the console's resolution. Vulkan and
 OpenGL (or Auto, the frontend's own) draw the 3D on the GPU at 1 to 8 times that (Resolution), and the

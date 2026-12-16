@@ -15,10 +15,12 @@ layout(set = 0, binding = 3) uniform usampler2D frame1;
 layout(push_constant) uniform Constants {
 	// The layout's size at the console's resolution
 	ivec2 size;
-	// Where the top and bottom screens are in it (x below 0 for a screen not shown)
+	// Where the top and bottom screens are in it (x below 0 for a screen not shown), and how many of its
+	// pixels a console pixel is on each (where they overlap, the one with fewer is on top)
 	ivec2 top;
 	ivec2 bottom;
 	int scale;
+	int topZoom, bottomZoom;
 } k;
 
 layout(location = 0) in vec2 at;
@@ -37,12 +39,15 @@ void main() {
 	ivec2 p = min(ivec2(at * vec2(k.size * k.scale)), k.size * k.scale - 1);
 	ivec2 l = p / k.scale;
 	o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
-	bool onTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192)));
-	bool onBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192)));
-	if (!onTop && !onBottom) {
+	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));
+	bool inBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192) * k.bottomZoom));
+	bool onTop = inTop && (!inBottom || k.topZoom <= k.bottomZoom);
+	if (!onTop && !inBottom) {
 		return;
 	}
-	ivec2 s = l - (onTop ? k.top : k.bottom);
+	ivec2 at = onTop ? k.top : k.bottom;
+	int zoom = onTop ? k.topZoom : k.bottomZoom;
+	ivec2 s = (l - at) / zoom;
 	uint line = texelFetch(info, ivec2(s.y, 192), 0).r;
 	// Engine A's graphics on this screen, on this line
 	if ((line & 0x800000u) == 0u || ((line & 0x400000u) != 0u) != onTop) {
@@ -53,11 +58,12 @@ void main() {
 	if (op == 0u) {
 		return;
 	}
-	ivec2 sub = p - l * k.scale;
-	int x = (s.x * k.scale + sub.x + int((line >> 12) & 511u) * k.scale) % (512 * k.scale);
+	// The pixel's place on the 3D frame, at the render's resolution.
+	ivec2 h = (p - at * k.scale) / zoom;
+	int x = (h.x + int((line >> 12) & 511u) * k.scale) % (512 * k.scale);
 	uvec3 c = rgb(word);
 	if (x < 256 * k.scale) {
-		ivec2 q = ivec2(x, s.y * k.scale + sub.y);
+		ivec2 q = ivec2(x, h.y);
 		uint px = (line & 0x200000u) != 0u ? texelFetch(frame1, q, 0).r : texelFetch(frame0, q, 0).r;
 		uint a = (px >> 24) & 31u;
 		if (a != 0u) {
