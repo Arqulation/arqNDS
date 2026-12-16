@@ -493,6 +493,9 @@ void ndsRunFrame(struct NDS*);
 // either way; a guess that turns out wrong only costs time.
 void ndsSkipFrame(struct NDS*, bool skip, bool skipNext);
 void ndsSetKeys(struct NDS*, uint16_t keys, uint16_t extKeys);
+// The lid: closed shows in EXTKEYIN bit 7, and opening it raises the ARM7's hinge IRQ, which wakes a
+// game that went to sleep when it closed.
+void ndsSetLid(struct NDS*, bool closed);
 void ndsSetTouch(struct NDS*, bool touching, int x, int y);
 // What the microphone hears during the next frame: mono signed 16-bit samples at NDS_MIC_RATE, given
 // before each ndsRunFrame (about 548 a frame; none, or too few, is quiet for the rest of it).

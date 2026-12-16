@@ -634,8 +634,11 @@ static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* l
 		v += s->bias & 0x3FF;
 		outs[side] = v < 0 ? 0 : v > 0x3FF ? 0x3FF : v;
 	}
-	int32_t left16 = (int32_t) (outs[0] - 0x200) << 6;
-	int32_t right16 = (int32_t) (outs[1] - 0x200) << 6;
+	// Less the bias, as the speaker and headphones are AC-coupled: games lower it to 0 before they sleep
+	// (so the speaker doesn't click) and raise it when they wake, which is silence either way.
+	int64_t const bias = s->bias & 0x3FF;
+	int32_t left16 = (int32_t) (outs[0] - bias) << 6;
+	int32_t right16 = (int32_t) (outs[1] - bias) << 6;
 	// On the DSi, SNDEXCNT mixes this sound with the DSP's (not emulated) in eighths, and mutes or
 	// stops the output ("DSi Microphone and SoundExt").
 	if (nds->dsiMode) {

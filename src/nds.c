@@ -467,6 +467,14 @@ void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {
 	}
 }
 
+void ndsSetLid(struct NDS* nds, bool closed) {
+	bool const wasClosed = nds->extKeys & 0x80;
+	nds->extKeys = closed ? (nds->extKeys | 0x80) : (nds->extKeys & ~0x80);
+	if (wasClosed && !closed) {
+		ndsRequestIrq7(nds, IRQ_HINGE);
+	}
+}
+
 void ndsSetTouch(struct NDS* nds, bool touching, int x, int y) {
 	nds->touching = touching;
 	nds->touchX = (uint16_t) (x < 0 ? 0 : x > 255 ? 255 : x);

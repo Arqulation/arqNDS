@@ -134,6 +134,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What the console's microphone hears. Holding L3 blows into it, for games that ask for a breath. Host "
 		"Microphone also passes on the frontend's microphone, for games that listen for words or sounds.",
 		NULL, "input", { { "button", "L3 Only" }, { "host", "Host Microphone" }, { NULL, NULL } }, "button" },
+	{ "arq_nds_lid", "Lid Button Combo (L3+R3)", NULL,
+		"Press L3 and R3 together to close the console's lid, and again to open it, or hold them to keep it "
+		"closed. Most games sleep while it's closed and wake when it opens; the screens are black meanwhile.",
+		NULL, "input", { { "toggle", "Toggle" }, { "hold", "Hold" }, { "off", "Off" }, { NULL, NULL } }, "toggle" },
 	{ "arq_nds_shared_controls", "Shared Controls", NULL,
 		"How several players share the one console, as in netplay: Everyone's buttons, sticks and touches all "
 		"count, or Off plays player 1's alone.",
@@ -529,6 +533,11 @@ struct Place {
 static uint32_t out[OUT_MAX_W * OUT_MAX_H];
 static unsigned outW = NDS_WIDTH, outH = 2 * NDS_HEIGHT;
 static int layout, gap, shapeW, shapeH;
+
+// The lid, closed by L3 and R3 together (lidCombo while they're held); the screens are black while it's
+// closed.
+static bool lidClosed, lidCombo, lidComboHeld;
+static const uint32_t closedScreen[NDS_WIDTH * NDS_HEIGHT];
 static bool swapped, swapHeld;
 static struct Place topAt, bottomAt;
 
@@ -703,7 +712,7 @@ static void touch(bool* touching, int* x, int* y) {
 		dx += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X));
 		dy += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y));
 	}
-	bool const pressed = (!guitar && held(RETRO_DEVICE_ID_JOYPAD_R2)) || held(RETRO_DEVICE_ID_JOYPAD_R3);
+	bool const pressed = (!guitar && held(RETRO_DEVICE_ID_JOYPAD_R2)) || (held(RETRO_DEVICE_ID_JOYPAD_R3) && !lidCombo);
 	if (dx || dy || pressed) {
 		// Shown for three seconds after it last moved or touched.
 		cursorShown = 180;
@@ -756,7 +765,11 @@ static void present(void) {
 		// The cursor goes over the 3D too: where engine A is on the bottom screen (row 192 says which
 		// screen it's on, line by line), the 3D is left out under the cursor's cross.
 		static uint32_t info[193][256];
-		memcpy(info, video2d3dInfo(), sizeof(info));
+		if (lidClosed) {
+			memset(info, 0, sizeof(info));
+		} else {
+			memcpy(info, video2d3dInfo(), sizeof(info));
+		}
 		if (cursorShown && bottomAt.shown) {
 			int const cx = cursorX >> 8, cy = cursorY >> 8;
 			for (int y = cy - 6; y <= cy + 6; ++y) {
@@ -798,7 +811,7 @@ static void compose(void) {
 	const struct {
 		const struct Place* at;
 		const uint32_t* pixels;
-	} screens[2] = { { &topAt, nds->screenTop }, { &bottomAt, nds->screenBottom } };
+	} screens[2] = { { &topAt, lidClosed ? closedScreen : nds->screenTop }, { &bottomAt, lidClosed ? closedScreen : nds->screenBottom } };
 	// The large screen first, so an inset goes over it.
 	int const firstDrawn = topAt.zoom >= bottomAt.zoom ? 0 : 1;
 	for (int k = 0; k < 2; ++k) {
@@ -1162,6 +1175,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	saveQuiet = 0;
 	readLayout();
 	swapped = false;
+	lidClosed = lidComboHeld = false;
 	arrange();
 	describeInput();
 	describeMemory();
@@ -1282,13 +1296,24 @@ void retro_run(void) {
 	if (held(RETRO_DEVICE_ID_JOYPAD_Y)) {
 		ext &= ~2u;
 	}
+	// The lid: L3 and R3 together, which then neither blow nor touch.
+	static const struct OptionChoice lids[] = { { "toggle", 1 }, { "hold", 2 }, { "off", 0 } };
+	int const lidMode = optionChoice(environ_cb, "arq_nds_lid", lids, sizeof(lids) / sizeof(lids[0]), 1);
+	lidCombo = lidMode && held(RETRO_DEVICE_ID_JOYPAD_L3) && held(RETRO_DEVICE_ID_JOYPAD_R3);
+	if (lidMode == 1 && lidCombo && !lidComboHeld) {
+		lidClosed = !lidClosed;
+	} else if (lidMode != 1) {
+		lidClosed = lidCombo;
+	}
+	lidComboHeld = lidCombo;
 	bool touching;
 	int tx = 0, ty = 0;
 	touch(&touching, &tx, &ty);
 	ndsSetKeys(nds, keys, ext);
+	ndsSetLid(nds, lidClosed);
 	ndsSetTouch(nds, touching, tx, ty);
 	micOpen();
-	feedMicrophone(held(RETRO_DEVICE_ID_JOYPAD_L3));
+	feedMicrophone(held(RETRO_DEVICE_ID_JOYPAD_L3) && !lidCombo);
 	// Frames the frontend shows no one (bit 0 of GET_AUDIO_VIDEO_ENABLE off: run-ahead's, netplay's
 	// replays) are left undrawn like Frame Skip's. Their sound goes only where the frontend wants it.
 	int shown = 3;
@@ -1370,6 +1395,8 @@ bool retro_unserialize(const void* data, size_t size) {
 			cursorShown = cursor.shown;
 		}
 	}
+	// The lid as the state has it, so loading doesn't open or close it.
+	lidClosed = nds->extKeys & 0x80;
 	// The motor's count comes from the state: no rumble for the jump.
 	rumbleSeen = ndsRumble(nds);
 	return true;
