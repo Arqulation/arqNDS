@@ -942,6 +942,22 @@ static void present(void) {
 	video_cb(out, outW, outH, outW * sizeof(uint32_t));
 }
 
+// For the standalone app on a device with two displays: where the screen shown first (the top one,
+// or the bottom one while L2 has swapped them) and the other are in the picture, as fractions of its
+// width and height. Only for the layouts that show both screens at the console's size, unturned.
+bool arqNdsScreenParts(float firstPart[4], float secondPart[4]) {
+	if (rotation != 0 || !topAt.shown || !bottomAt.shown || topAt.zoom != 1 || bottomAt.zoom != 1 || copyAt.shown || outW == 0 || outH == 0) {
+		return false;
+	}
+	const struct Place* const first = swapped ? &bottomAt : &topAt;
+	const struct Place* const second = swapped ? &topAt : &bottomAt;
+	firstPart[0] = (float) first->x / outW, firstPart[1] = (float) first->y / outH;
+	secondPart[0] = (float) second->x / outW, secondPart[1] = (float) second->y / outH;
+	firstPart[2] = secondPart[2] = (float) NDS_WIDTH / outW;
+	firstPart[3] = secondPart[3] = (float) NDS_HEIGHT / outH;
+	return true;
+}
+
 static void compose(void) {
 	// The gap is cleared when the layout changes; the screens cover the rest each frame.
 	static unsigned clearedW, clearedH;

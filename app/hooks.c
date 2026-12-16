@@ -14,6 +14,10 @@ static uint32_t cheevosConsole(const uint8_t* data, size_t size) {
 	return RC_CONSOLE_NINTENDO_DS;
 }
 
+// In libretro.c: where the two screens are in the picture, for a second display.
+bool arqNdsScreenParts(float firstPart[4], float secondPart[4]);
+
 const struct AppHooks appHooks = {
 	.cheevosConsole = cheevosConsole,
+	.secondScreen = arqNdsScreenParts,
 };
