@@ -85,6 +85,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"on 1 January 2000, so every run sees the same dates and times (for replays and comparing runs). "
 		"Either way it then runs with the game, and a game or the console's settings can set it.",
 		NULL, "system", { { "host", "Host's Time" }, { "fixed", "Fixed" }, { NULL, NULL } }, "host" },
+	{ "arq_nds_start", "Start From", NULL,
+		"Game starts the game straight away. Console Menu powers the console on as it is, so its health and "
+		"safety screen and menu come first, and the game starts from the menu: this needs the console's "
+		"bios7.bin, bios9.bin and firmware.bin, and DSi titles and homebrew always start straight away. "
+		"Applies on Restart.",
+		NULL, "system", { { "game", "Game" }, { "menu", "Console Menu" }, { NULL, NULL } }, "game" },
 	{ "arq_nds_nickname", "Nickname", NULL,
 		"The owner's name in the console's settings, which some games greet you by or show to other players. "
 		"Frontend's takes the frontend's username (in RetroArch, User: Username). Applies on Restart.",
@@ -1177,6 +1183,19 @@ static void describeMemory(void) {
 
 // The console's clock starts at the frontend's local time, or with Clock Start on Fixed, at midnight
 // on 1 January 2000 for every run alike.
+// Starts the console: the game directly, or through the console's menu (Start From).
+static void start(void) {
+	if (optionIs(environ_cb, "arq_nds_start", "menu")) {
+		if (ndsPowerOn(nds)) {
+			return;
+		}
+		if (log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: the console menu needs bios7.bin, bios9.bin and firmware.bin, and isn't for DSi titles or homebrew, so the game starts directly\n");
+		}
+	}
+	ndsReset(nds);
+}
+
 static int64_t localNow(void) {
 	if (optionIs(environ_cb, "arq_nds_clock", "fixed")) {
 		return 946684800;
@@ -1318,7 +1337,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (ndsHasDldi(nds) && !ndsInsertSd(nds, sdPath) && log_cb) {
 		log_cb(RETRO_LOG_WARN, "arqNDS: can't open or make the SD card %s\n", sdPath);
 	}
-	ndsReset(nds);
+	start();
 	saveSeen = saveWritten = ndsSaveWrites(nds);
 	saveQuiet = 0;
 	readLayout();
@@ -1391,7 +1410,7 @@ void retro_reset(void) {
 		insertSlot2();
 		describeInput();
 		nds->rtcBase = localNow();
-		ndsReset(nds);
+		start();
 		rumbleSeen = 0;
 		saveSeen = saveWritten = ndsSaveWrites(nds);
 	}

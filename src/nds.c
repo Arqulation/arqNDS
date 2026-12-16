@@ -253,15 +253,18 @@ void ndsRequestIrq7Ext(struct NDS* nds, uint32_t flags2) {
 	wake(nds);
 }
 
-// The firmware's user settings, with the language asked for, and at 27FFC80h the newer of the two
-// copies by update counter ("DS Firmware User Settings").
-static void userSettings(struct NDS* nds) {
+// The firmware's user settings, with the language and owner asked for, and for a direct boot at
+// 27FFC80h the newer of the two copies by update counter ("DS Firmware User Settings").
+static void userSettings(struct NDS* nds, bool toMemory) {
 	uint8_t* const a = firmwareUserSettings(nds->firmware, SIZE_FIRMWARE);
 	memcpy(a, nds->userSettings, sizeof(nds->userSettings));
 	if (nds->language != NDS_LANGUAGE_AUTO) {
 		firmwareSetLanguage(a, nds->language);
 	}
 	firmwareSetOwner(a, &nds->owner);
+	if (!toMemory) {
+		return;
+	}
 	const uint8_t* b = a + 0x100;
 	uint16_t ca = a[0x70] | a[0x71] << 8;
 	uint16_t cb = b[0x70] | b[0x71] << 8;
@@ -274,7 +277,20 @@ static void userSettings(struct NDS* nds) {
 	}
 }
 
+static void reset(struct NDS* nds, bool powerOn);
+
 void ndsReset(struct NDS* nds) {
+	reset(nds, false);
+}
+
+bool ndsPowerOn(struct NDS* nds) {
+	bool const can = memcmp(nds->bios7, ndsOpenBios7, SIZE_BIOS7) && memcmp(nds->bios9, ndsOpenBios9, SIZE_BIOS9) && !dsiTitle(nds)
+	                 && (!nds->cart || cartMenuCanStart(nds));
+	reset(nds, can);
+	return can;
+}
+
+static void reset(struct NDS* nds, bool powerOn) {
 	struct Cart* cart = nds->cart;
 	nds->cart = NULL;
 	uint8_t* main = nds->main;
@@ -352,7 +368,7 @@ void ndsReset(struct NDS* nds) {
 	memset(nds->main, 0, SIZE_DSI_MAIN);
 	nds->mainMask = SIZE_MAIN - 1;
 	// DSi titles (unit code 03h) run in DSi mode when the DSi files are there.
-	nds->dsiMode = nds->dsi && nds->cart && nds->cart->rom[0x12] == 3;
+	nds->dsiMode = !powerOn && nds->dsi && nds->cart && nds->cart->rom[0x12] == 3;
 	if (nds->dsi) {
 		dsiReset(nds);
 	}
@@ -370,38 +386,52 @@ void ndsReset(struct NDS* nds) {
 	vramRemap(nds);
 	video2dReset(nds);
 
-	// The state the firmware hands the game ("BIOS RAM Usage"): POSTFLG set, all shared WRAM with
-	// the ARM7, the slots with the ARM9, both engines and the LCDs powered, the speakers on.
-	nds->io9.postFlag = 1;
-	nds->io7.postFlag = 1;
-	nds->wramControl = 3;
-	nds->io9.exmem = 0x6000;
-	nds->io7.exmem = 0x6000;
-	nds->powcnt1 = 0x820F;
-	nds->powcnt2 = 1;
-	nds->wifiWait = 0x30;
-	wifiReset(nds);
-	nds->biosProtect = 0x1204;
-	nds->spiControl = 0;
-	nds->pmRegs[0] = 0x0D;
-	nds->rtcStatus1 = 0x02;
-
-	uint32_t entry9 = 0, entry7 = 0;
-	if (nds->cart) {
-		const uint8_t* h = nds->cart->rom;
-		entry9 = h[0x24] | h[0x25] << 8 | h[0x26] << 16 | (uint32_t) h[0x27] << 24;
-		entry7 = h[0x34] | h[0x35] << 8 | h[0x36] << 16 | (uint32_t) h[0x37] << 24;
-		if (nds->dsiMode) {
-			dsiDirectBoot(nds);
-		} else {
-			cartDirectBoot(nds);
+	if (powerOn) {
+		wifiReset(nds);
+		nds->pmRegs[0] = 0x0D;
+		nds->rtcStatus1 = 0x02;
+		// Power-on: the BIOS and the firmware set the rest up. The card starts in its raw mode.
+		cp15PowerOn(nds);
+		userSettings(nds, false);
+		if (nds->cart) {
+			cartPowerOn(nds);
 		}
+		arm9PowerOn(nds);
+		arm7PowerOn(nds);
+	} else {
+		// The state the firmware hands the game ("BIOS RAM Usage"): POSTFLG set, all shared WRAM with
+		// the ARM7, the slots with the ARM9, both engines and the LCDs powered, the speakers on.
+		nds->io9.postFlag = 1;
+		nds->io7.postFlag = 1;
+		nds->wramControl = 3;
+		nds->io9.exmem = 0x6000;
+		nds->io7.exmem = 0x6000;
+		nds->powcnt1 = 0x820F;
+		nds->powcnt2 = 1;
+		nds->wifiWait = 0x30;
+		wifiReset(nds);
+		nds->biosProtect = 0x1204;
+		nds->spiControl = 0;
+		nds->pmRegs[0] = 0x0D;
+		nds->rtcStatus1 = 0x02;
+
+		uint32_t entry9 = 0, entry7 = 0;
+		if (nds->cart) {
+			const uint8_t* h = nds->cart->rom;
+			entry9 = h[0x24] | h[0x25] << 8 | h[0x26] << 16 | (uint32_t) h[0x27] << 24;
+			entry7 = h[0x34] | h[0x35] << 8 | h[0x36] << 16 | (uint32_t) h[0x37] << 24;
+			if (nds->dsiMode) {
+				dsiDirectBoot(nds);
+			} else {
+				cartDirectBoot(nds);
+			}
+		}
+		if (!nds->dsiMode) {
+			userSettings(nds, true);
+		}
+		arm9Reset(nds, entry9);
+		arm7Reset(nds, entry7);
 	}
-	if (!nds->dsiMode) {
-		userSettings(nds);
-	}
-	arm9Reset(nds, entry9);
-	arm7Reset(nds, entry7);
 
 	nds->vcount = 0;
 	ndsSchedule(nds, EV_LINE, NDS_CYCLES_PER_LINE);

@@ -486,6 +486,11 @@ bool ndsLoadGame(struct NDS*, const uint8_t* rom, size_t size);
 bool ndsNeedsBios7(const uint8_t* rom, size_t size);
 // Starts the game as the firmware would have left it (direct boot).
 void ndsReset(struct NDS*);
+// Powers the console on instead: both CPUs at their BIOS reset vectors, so the BIOS starts the
+// firmware, whose menu starts the card. It needs the console's BIOS and firmware dumps; with the
+// built-in BIOS, a DSi title, or homebrew the menu can't start (no secure area), it is ndsReset.
+// Whether it powered on is returned.
+bool ndsPowerOn(struct NDS*);
 void ndsRunFrame(struct NDS*);
 // Frame skipping, set before each ndsRunFrame: whether this frame's screens are left as they were
 // (a display capture's lines are drawn anyway), and whether the next one is likely to be too, so that
@@ -657,6 +662,9 @@ static inline void ndsStepHook(struct NDS* nds, const struct ArmCpu* cpu, int wh
 	}
 }
 
+void cp15PowerOn(struct NDS*);
+void arm9PowerOn(struct NDS*);
+void arm7PowerOn(struct NDS*);
 void arm9Reset(struct NDS*, uint32_t entry);
 void arm7Reset(struct NDS*, uint32_t entry);
 // The two instructions ahead of the one running, read again from memory (after a state from Fast

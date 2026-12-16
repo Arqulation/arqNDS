@@ -109,6 +109,15 @@ void cp15Reset(struct NDS* nds) {
 	cp15Update(nds);
 }
 
+// As the ARM946E-S leaves reset on the DS: MPU, caches and both TCMs off, vectors high (VINITHI).
+void cp15PowerOn(struct NDS* nds) {
+	struct Cp15* c = &nds->cp15;
+	c->control = 0x00002078;
+	c->dtcmSetting = 0;
+	c->itcmSetting = 0;
+	cp15Update(nds);
+}
+
 static void invalidateCode(struct Cp15* c) {
 	memset(c->icacheTag, 0xFF, sizeof(c->icacheTag));
 }
@@ -686,6 +695,17 @@ void arm9Reset(struct NDS* nds, uint32_t entry) {
 		cpu->cpsr |= 0x20;
 	}
 	cpu->r[15] = entry & ~1u;
+	arm9_stepReload(nds);
+}
+
+// Out of reset: supervisor mode with IRQ and FIQ off, every register zero, at the reset vector.
+void arm9PowerOn(struct NDS* nds) {
+	struct ArmCpu* cpu = &nds->arm9;
+	memset(cpu, 0, sizeof(*cpu));
+	cpu->time = nds->now;
+	cpu->mode = MODE_SUPERVISOR;
+	cpu->cpsr = MODE_SUPERVISOR | 0xC0;
+	cpu->r[15] = 0xFFFF0000;
 	arm9_stepReload(nds);
 }
 

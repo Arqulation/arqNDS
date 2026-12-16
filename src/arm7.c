@@ -333,6 +333,17 @@ void arm7Reset(struct NDS* nds, uint32_t entry) {
 	arm7_stepReload(nds);
 }
 
+// Out of reset: supervisor mode with IRQ and FIQ off, every register zero, at the reset vector.
+void arm7PowerOn(struct NDS* nds) {
+	struct ArmCpu* cpu = &nds->arm7;
+	memset(cpu, 0, sizeof(*cpu));
+	cpu->time = nds->now;
+	cpu->mode = MODE_SUPERVISOR;
+	cpu->cpsr = MODE_SUPERVISOR | 0xC0;
+	cpu->r[15] = 0;
+	arm7_stepReload(nds);
+}
+
 void arm7Run(struct NDS* nds, int64_t until) {
 	if (nds->jit) {
 		jitRun(nds, 7, until);

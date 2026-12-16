@@ -26,6 +26,8 @@ enum {
 	CART_NAND_ID,
 	CART_SD_READ,
 	CART_SD_WRITE,
+	CART_HEADER,
+	CART_SECURE,
 };
 
 static uint32_t read32(const uint8_t* p) {
@@ -155,6 +157,117 @@ bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* are
 		write32(area + i * 4, words[i]);
 	}
 	return good;
+}
+
+// The secure area as the card holds it, for a dump that has it decrypted: "encryObj" back in its first
+// 8 bytes, and the KEY1 encryption cartDecryptSecureArea undoes, applied in reverse.
+static void encryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area) {
+	if (read32(area) != 0xE7FFDEFF || read32(area + 4) != 0xE7FFDEFF) {
+		return;
+	}
+	memcpy(area, "encryObj", 8);
+	struct Key1 k;
+	uint32_t words[0x800 / 4];
+	for (int i = 0; i < 0x800 / 4; ++i) {
+		words[i] = read32(area + i * 4);
+	}
+	key1Init(&k, bios7, gameCode, 3, 8);
+	for (int i = 0; i < 0x800 / 4; i += 2) {
+		key1Encrypt(&k, &words[i]);
+	}
+	key1Init(&k, bios7, gameCode, 2, 8);
+	key1Encrypt(&k, words);
+	for (int i = 0; i < 0x800 / 4; ++i) {
+		write32(area + i * 4, words[i]);
+	}
+}
+
+bool cartMenuCanStart(const struct NDS* nds) {
+	const struct Cart* cart = nds->cart;
+	if (read32(cart->rom + 0x20) != 0x4000 || cart->size < 0x8000) {
+		return false;
+	}
+	// The firmware also refuses a header whose CRC16 (15Eh, over 0-15Dh) doesn't match, as a changed
+	// game's may not.
+	uint16_t crc = 0xFFFF;
+	for (int i = 0; i < 0x15E; ++i) {
+		crc ^= cart->rom[i];
+		for (int bit = 0; bit < 8; ++bit) {
+			crc = (crc & 1) ? (uint16_t) ((crc >> 1) ^ 0xA001) : (uint16_t) (crc >> 1);
+		}
+	}
+	if (crc != (cart->rom[0x15E] | cart->rom[0x15F] << 8)) {
+		return false;
+	}
+	uint8_t area[0x800];
+	memcpy(area, cart->rom + 0x4000, sizeof(area));
+	return cartDecryptSecureArea(nds->bios7, read32(cart->rom + 0xC), area);
+}
+
+void cartPowerOn(struct NDS* nds) {
+	struct Cart* cart = nds->cart;
+	cart->protocol = CART_PROTOCOL_RAW;
+	cart->romControl = 0;
+	cart->auxSpiControl = 0;
+	// The firmware reads the secure area encrypted, as the card has it: the emulator's copy of a
+	// decrypted dump gets it back (direct boot decrypts either).
+	if (read32(cart->rom + 0x20) == 0x4000 && cart->size >= 0x4800) {
+		encryptSecureArea(nds->bios7, read32(cart->rom + 0xC), cart->rom + 0x4000);
+	}
+}
+
+// Before the data mode ("DS Cartridge Protocol"): the raw mode's commands, and the KEY1 mode's,
+// which come encrypted with KEY1 at level 2. False for a command of the data mode.
+static bool earlyCommand(struct NDS* nds, struct Cart* cart) {
+	if (cart->protocol == CART_PROTOCOL_DATA) {
+		return false;
+	}
+	uint8_t c[8];
+	memcpy(c, cart->command, 8);
+	if (cart->protocol == CART_PROTOCOL_KEY1) {
+		// The eight command bytes, the first the most significant, as two words for Blowfish.
+		uint32_t w[2] = { (uint32_t) c[4] << 24 | c[5] << 16 | c[6] << 8 | c[7], (uint32_t) c[0] << 24 | c[1] << 16 | c[2] << 8 | c[3] };
+		struct Key1 k;
+		key1Init(&k, nds->bios7, read32(cart->rom + 0xC), 2, 8);
+		key1Decrypt(&k, w);
+		for (int i = 0; i < 4; ++i) {
+			c[i] = (uint8_t) (w[1] >> (24 - 8 * i));
+			c[4 + i] = (uint8_t) (w[0] >> (24 - 8 * i));
+		}
+	}
+	if (ndsDebug.cartLog) {
+		fprintf(stderr, "cart %s cmd %02x%02x%02x%02x%02x%02x%02x%02x len %x\n", cart->protocol == CART_PROTOCOL_KEY1 ? "key1" : "raw", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], cart->left);
+	}
+	cart->kind = CART_CONSTANT;
+	cart->word = 0xFFFFFFFF;
+	if (cart->protocol == CART_PROTOCOL_RAW) {
+		switch (c[0]) {
+		case 0x00:
+			cart->kind = CART_HEADER;
+			break;
+		case 0x90:
+			cart->kind = CART_CHIP_ID;
+			break;
+		case 0x3C:
+			cart->protocol = CART_PROTOCOL_KEY1;
+			break;
+		}
+	} else {
+		switch (c[0] >> 4) {
+		case 0x1:
+			cart->kind = CART_CHIP_ID;
+			break;
+		case 0x2:
+			// A 4K block of the secure area, numbered by the next four nibbles.
+			cart->kind = CART_SECURE;
+			cart->address = (uint32_t) ((c[0] & 0xF) << 12 | c[1] << 4 | c[2] >> 4) << 12;
+			break;
+		case 0xA:
+			cart->protocol = CART_PROTOCOL_DATA;
+			break;
+		}
+	}
+	return true;
 }
 
 // What the header says that boot follows fits the image ("DS Cartridge Header"): the ARM9 and ARM7
@@ -326,6 +439,7 @@ void cartBootInfo(struct NDS* nds, uint32_t base) {
 	// The card is left in its main data mode, at the header's data transfer setting.
 	cart->romControl = (read32(h + 0x60) & ~0x80800000u) | 0x20000000;
 	cart->auxSpiControl = 0;
+	cart->protocol = CART_PROTOCOL_DATA;
 }
 
 bool cartDsiWare(const struct Cart* cart) {
@@ -354,7 +468,9 @@ static void startTransfer(struct NDS* nds, struct Cart* cart) {
 	cart->moved = 0;
 	cart->romControl &= ~(1u << 23);
 	cart->address = (uint32_t) cart->command[1] << 24 | cart->command[2] << 16 | cart->command[3] << 8 | cart->command[4];
-	switch (cart->command[0]) {
+	switch (earlyCommand(nds, cart) ? 0x100 : cart->command[0]) {
+	case 0x100:
+		break;
 	case 0xB7:
 		cart->kind = CART_DATA;
 		if (cart->isNand && cart->nandRwMode) {
@@ -480,6 +596,16 @@ void cartEvent(struct NDS* nds) {
 		cart->word = romWord(cart, at);
 		break;
 	}
+	case CART_SECURE: {
+		// A block of the secure area, as it is, without the data mode's redirect below 8000h.
+		uint32_t at = cart->address | ((cart->moved) & 0xFFF);
+		cart->word = read32(cart->rom + (at & cart->mirrorMask & ~3u));
+		break;
+	}
+	case CART_HEADER:
+		// The header, repeated every 1000h bytes.
+		cart->word = read32(cart->rom + (cart->moved & 0xFFC));
+		break;
 	case CART_CHIP_ID:
 		cart->word = cart->chipId;
 		break;

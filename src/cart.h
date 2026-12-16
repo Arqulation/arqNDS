@@ -59,6 +59,10 @@ struct Cart {
 	bool selected;
 	uint8_t saveCommand;
 	uint8_t saveStatus;
+	// The card's command protocol (CART_PROTOCOL_...): its main data mode unless the console was
+	// powered on (ndsPowerOn), when the firmware takes it from raw through KEY1. In padding, so a
+	// state's layout is as before; states made before it have 0, the data mode.
+	uint8_t protocol;
 	uint32_t saveAddress;
 	int saveStep;
 	// Detection: the PC that sent the command, and how many bytes it has sent since chip select.
@@ -99,6 +103,12 @@ bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);
 void cartUnload(struct NDS*);
 // Copies the boot code into memory and sets up what the BIOS and firmware leave behind.
 void cartDirectBoot(struct NDS*);
+// The card as the console's power-on finds it: in its raw mode, for the firmware to start.
+enum { CART_PROTOCOL_DATA, CART_PROTOCOL_RAW, CART_PROTOCOL_KEY1 };
+void cartPowerOn(struct NDS*);
+// Whether the console's menu can start the card: a secure area at 4000h that decrypts, which
+// homebrew made to be started directly hasn't, and a header that passes its CRC.
+bool cartMenuCanStart(const struct NDS*);
 // What the firmware or the DSi launcher leaves about a card it started, at base + 800h-887h and
 // base + C00h-C41h (base 27FF000h on the DS, 2FFF000h in DSi mode), and the card in its data mode.
 void cartBootInfo(struct NDS*, uint32_t base);

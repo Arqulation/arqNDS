@@ -207,6 +207,7 @@ static const char* addToList(const char* list, const char* more) {
 }
 
 int main(int argc, char** argv) {
+	bool powerOn = false;
 	if (argc < 4) {
 		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast]\n", argv[0]);
 		return 1;
@@ -289,6 +290,8 @@ int main(int argc, char** argv) {
 			loadAfter = atol(argv[++i]);
 		} else if (!strcmp(argv[i], "--status")) {
 			status = true;
+		} else if (!strcmp(argv[i], "--power-on")) {
+			powerOn = true;
 		} else if (!strcmp(argv[i], "--fast")) {
 			fast = true;
 		} else if (!strcmp(argv[i], "--interpolation") && i + 1 < argc) {
@@ -455,7 +458,13 @@ int main(int argc, char** argv) {
 		}
 		free(save);
 	}
-	ndsReset(nds);
+	if (powerOn) {
+		if (!ndsPowerOn(nds)) {
+			fprintf(stderr, "--power-on needs the console's BIOS and firmware; started the game directly\n");
+		}
+	} else {
+		ndsReset(nds);
+	}
 	long first = 0;
 	if (stateIn) {
 		for (long f = 0; f < loadAfter; ++f) {
