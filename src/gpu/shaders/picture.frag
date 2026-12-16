@@ -25,6 +25,8 @@ layout(push_constant) uniform Constants {
 	// bottom one with copyIsTop 0
 	ivec2 copy;
 	int copyIsTop;
+	// Quarter turns clockwise of the picture as shown
+	int turns;
 } k;
 
 layout(location = 0) in vec2 at;
@@ -40,7 +42,9 @@ uvec3 brighten(uvec3 c, uint y, bool up) {
 }
 
 void main() {
-	ivec2 p = min(ivec2(at * vec2(k.size * k.scale)), k.size * k.scale - 1);
+	// Where on the layout, before it turns, this pixel of the shown picture is.
+	vec2 a = k.turns == 1 ? vec2(at.y, 1.0 - at.x) : k.turns == 2 ? 1.0 - at : k.turns == 3 ? vec2(1.0 - at.y, at.x) : at;
+	ivec2 p = clamp(ivec2(a * vec2(k.size * k.scale)), ivec2(0), k.size * k.scale - 1);
 	ivec2 l = p / k.scale;
 	o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
 	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));

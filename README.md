@@ -137,7 +137,7 @@ game is closed.
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
 and what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
-resolution, the screens' layout, the gap between them and the picture's shape under Video, Sound Interpolation under Audio, the stick's cursor, the
+resolution, the screens' layout, the gap between them, the picture's shape and its rotation under Video, Sound Interpolation under Audio, the stick's cursor, the
 microphone and the lid under Input, Shared Controls under Link. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
@@ -149,7 +149,8 @@ The layouts put the screens one over the other, side by side, one alone, or one 
 the other in its lower right corner, or Hybrid: one at twice the size with both beside it at the
 console's (L2 swaps them). Picture Shape adds black space around them to make
 the picture 4:3, 16:9, 3:2 or 1:1, for frontends that stretch the picture to fill a display of that
-shape.
+shape. Screen Rotation turns the whole picture a quarter either way or upside down, for games held
+sideways like a book; touches and the stick's cursor turn with it.
 
 The Renderer is Software by default: the 3D drawn on the CPU at the console's resolution. Vulkan and
 OpenGL (or Auto, the frontend's own) draw the 3D on the GPU at 1 to 8 times that (Resolution), and the

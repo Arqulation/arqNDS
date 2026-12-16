@@ -131,6 +131,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"with it doesn't stretch them: 4:3 for most handhelds, 1:1 for square displays. Free leaves the picture "
 		"the shape of the layout.",
 		NULL, "video", { { "free", "Free" }, { "4:3", NULL }, { "16:9", NULL }, { "3:2", NULL }, { "1:1", NULL }, { NULL, NULL } }, "free" },
+	{ "arq_nds_rotation", "Screen Rotation", NULL,
+		"Turns the whole picture, for games held sideways like a book, or a display on its side: Left puts the "
+		"top of the layout on the left, Right on the right. Touches and the stick's cursor turn with it; the "
+		"buttons stay the console's.",
+		NULL, "video", { { "0", "None" }, { "left", "Left" }, { "right", "Right" }, { "180", "Upside Down" }, { NULL, NULL } }, "0" },
 	{ "arq_nds_interpolation", "Sound Interpolation", NULL,
 		"How sampled sounds are smoothed between their samples. None plays them as the console does, which "
 		"can sound gritty at low sample rates; Linear and Cosine soften that, Cubic softens it and keeps more "
@@ -529,9 +534,9 @@ static void askRenderer(void) {
 
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
 
-// The largest picture: the stacked layout with the widest gap, made 16:9 (843 wide), or a hybrid one
-// made square (768 high).
-enum { GAP_MAX = 90, OUT_MAX_W = 864, OUT_MAX_H = 768 };
+// The largest layout: the stacked one with the widest gap, made 16:9 (843 wide), or a hybrid one turned
+// a quarter and made 16:9 (1366 high).
+enum { GAP_MAX = 90, OUT_MAX_W = 864, OUT_MAX_H = 1368 };
 enum { L_TOP_BOTTOM, L_BOTTOM_TOP, L_LEFT_RIGHT, L_RIGHT_LEFT, L_TOP, L_BOTTOM, L_TOP_INSET, L_BOTTOM_INSET, L_TOP_HYBRID, L_BOTTOM_HYBRID };
 
 // A screen's place: its top left in the picture and how many of the picture's pixels a console pixel
@@ -545,6 +550,8 @@ struct Place {
 static uint32_t out[OUT_MAX_W * OUT_MAX_H];
 static unsigned outW = NDS_WIDTH, outH = 2 * NDS_HEIGHT;
 static int layout, gap, shapeW, shapeH;
+// Screen Rotation: quarter turns clockwise of the whole picture, which is shownW by shownH.
+static int rotation;
 
 // The lid, closed by L3 and R3 together (lidCombo while they're held); the screens are black while it's
 // closed.
@@ -571,6 +578,32 @@ static void readLayout(void) {
 	int const shape = optionChoice(environ_cb, "arq_nds_shape", shapes, sizeof(shapes) / sizeof(shapes[0]), 0);
 	shapeW = shape == 43 ? 4 : shape == 169 ? 16 : shape == 32 ? 3 : shape == 11 ? 1 : 0;
 	shapeH = shape == 43 ? 3 : shape == 169 ? 9 : shape == 32 ? 2 : shape == 11 ? 1 : 0;
+	static const struct OptionChoice turns[] = { { "0", 0 }, { "right", 1 }, { "180", 2 }, { "left", 3 } };
+	rotation = optionChoice(environ_cb, "arq_nds_rotation", turns, sizeof(turns) / sizeof(turns[0]), 0);
+}
+
+static unsigned shownW(void) {
+	return rotation & 1 ? outH : outW;
+}
+
+static unsigned shownH(void) {
+	return rotation & 1 ? outW : outH;
+}
+
+// A point on the shown picture, each coordinate 0 to 65534, to the same on the layout before it turns.
+static void unturn(long* x, long* y) {
+	long const u = *x, v = *y;
+	switch (rotation) {
+	case 1:
+		*x = v, *y = 65534 - u;
+		break;
+	case 2:
+		*x = 65534 - u, *y = 65534 - v;
+		break;
+	case 3:
+		*x = 65534 - v, *y = u;
+		break;
+	}
 }
 
 // Where each screen goes, for the layout, the gap and whether L2 has swapped them.
@@ -640,12 +673,14 @@ static void arrange(void) {
 		break;
 	}
 	// The Picture Shape: black space on two sides, the screens in the middle.
+	// The shape is the turned picture's, so the layout's is the other way round when it turns a quarter.
 	if (shapeW) {
+		unsigned const sw = (unsigned) (rotation & 1 ? shapeH : shapeW), sh = (unsigned) (rotation & 1 ? shapeW : shapeH);
 		unsigned w = outW, h = outH;
-		if (outW * (unsigned) shapeH < outH * (unsigned) shapeW) {
-			w = (outH * (unsigned) shapeW + (unsigned) shapeH - 1) / (unsigned) shapeH;
+		if (outW * sh < outH * sw) {
+			w = (outH * sw + sh - 1) / sh;
 		} else {
-			h = (outW * (unsigned) shapeH + (unsigned) shapeW - 1) / (unsigned) shapeW;
+			h = (outW * sh + sw - 1) / sw;
 		}
 		w = w > OUT_MAX_W ? OUT_MAX_W : w;
 		h = h > OUT_MAX_H ? OUT_MAX_H : h;
@@ -676,11 +711,12 @@ static bool onScreen(const struct Place* at, const struct Place* other, int x, i
 }
 
 static void geometry(struct retro_game_geometry* g) {
-	g->base_width = outW * (unsigned) scale;
-	g->base_height = outH * (unsigned) scale;
-	g->max_width = OUT_MAX_W * (unsigned) scale;
+	g->base_width = shownW() * (unsigned) scale;
+	g->base_height = shownH() * (unsigned) scale;
+	// Either way round, for Screen Rotation.
+	g->max_width = OUT_MAX_H * (unsigned) scale;
 	g->max_height = OUT_MAX_H * (unsigned) scale;
-	g->aspect_ratio = (float) outW / (float) outH;
+	g->aspect_ratio = (float) shownW() / (float) shownH();
 }
 
 // ---- Players: with Shared Controls Everyone, every player's buttons, sticks and touches play the one
@@ -724,8 +760,10 @@ static void touch(bool* touching, int* x, int* y) {
 		}
 		int const px = input_state_cb(port, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X);
 		int const py = input_state_cb(port, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y);
-		int const ox = (int) (((long) px + 0x7FFF) * (long) outW / 0xFFFF);
-		int const oy = (int) (((long) py + 0x7FFF) * (long) outH / 0xFFFF);
+		long qx = (long) px + 0x7FFF, qy = (long) py + 0x7FFF;
+		unturn(&qx, &qy);
+		int const ox = (int) (qx * (long) outW / 0xFFFF);
+		int const oy = (int) (qy * (long) outH / 0xFFFF);
 		int tx, ty;
 		if (onScreen(&bottomAt, &topAt, ox, oy, &tx, &ty) || (!copyIsTop && onScreen(&copyAt, &topAt, ox, oy, &tx, &ty))) {
 			*touching = true;
@@ -752,8 +790,10 @@ static void touch(bool* touching, int* x, int* y) {
 	} else if (cursorShown) {
 		cursorShown--;
 	}
-	cursorX += dx;
-	cursorY += dy;
+	// The stick moves the cursor as the picture shows it, turned or not.
+	int const turnedX[4] = { dx, dy, -dx, -dy }, turnedY[4] = { dy, -dx, -dy, dx };
+	cursorX += turnedX[rotation];
+	cursorY += turnedY[rotation];
 	cursorX = cursorX < 0 ? 0 : cursorX > (NDS_WIDTH - 1) << 8 ? (NDS_WIDTH - 1) << 8 : cursorX;
 	cursorY = cursorY < 0 ? 0 : cursorY > (NDS_HEIGHT - 1) << 8 ? (NDS_HEIGHT - 1) << 8 : cursorY;
 	if (pressed) {
@@ -806,7 +846,7 @@ static void compose(void);
 // The picture to the frontend: on the GPU at the renderer's resolution, or the layout as it is.
 static void present(void) {
 #ifdef ARQ_NDS_GPU
-	GfxTexture* target = gpu ? pictureTarget((int) outW * scale, (int) outH * scale) : NULL;
+	GfxTexture* target = gpu ? pictureTarget((int) shownW() * scale, (int) shownH() * scale) : NULL;
 	if (target) {
 		// The cursor goes over the 3D too: where engine A is on the bottom screen (row 192 says which
 		// screen it's on, line by line), the 3D is left out under the cursor's cross.
@@ -832,12 +872,27 @@ static void present(void) {
 		int const top[3] = { topAt.shown ? topAt.x : -1, topAt.y, topAt.zoom };
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
 		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
-		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, top, bottom, copy);
+		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, top, bottom, copy, rotation);
 		pictureGiven(target);
-		video_cb(RETRO_HW_FRAME_BUFFER_VALID, outW * (unsigned) scale, outH * (unsigned) scale, 0);
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, shownW() * (unsigned) scale, shownH() * (unsigned) scale, 0);
 		return;
 	}
 #endif
+	if (rotation) {
+		// Screen Rotation: each shown pixel (u, v) from the layout's.
+		static uint32_t turned[OUT_MAX_W * OUT_MAX_H];
+		unsigned const w = shownW(), h = shownH();
+		for (unsigned v = 0; v < h; ++v) {
+			uint32_t* to = turned + (size_t) v * w;
+			for (unsigned u = 0; u < w; ++u) {
+				unsigned const x = rotation == 1 ? v : rotation == 2 ? outW - 1 - u : outW - 1 - v;
+				unsigned const y = rotation == 1 ? outH - 1 - u : rotation == 2 ? outH - 1 - v : u;
+				to[u] = out[(size_t) y * outW + x];
+			}
+		}
+		video_cb(turned, w, h, w * sizeof(uint32_t));
+		return;
+	}
 	video_cb(out, outW, outH, outW * sizeof(uint32_t));
 }
 
@@ -1313,8 +1368,8 @@ void retro_run(void) {
 		ndsSwitchFast(nds, fast);
 	}
 	input_poll_cb();
-	unsigned const oldW = outW, oldH = outH;
 	readLayout();
+	unsigned const oldW = shownW(), oldH = shownH();
 	static const struct OptionChoice smoothing[] = { { "none", SPU_INTERPOLATE_NONE }, { "linear", SPU_INTERPOLATE_LINEAR },
 		{ "cosine", SPU_INTERPOLATE_COSINE }, { "cubic", SPU_INTERPOLATE_CUBIC }, { "gaussian", SPU_INTERPOLATE_GAUSSIAN } };
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
@@ -1325,7 +1380,7 @@ void retro_run(void) {
 	}
 	swapHeld = swap;
 	arrange();
-	if (outW != oldW || outH != oldH) {
+	if (shownW() != oldW || shownH() != oldH) {
 		struct retro_game_geometry g;
 		geometry(&g);
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
@@ -1391,8 +1446,8 @@ void retro_run(void) {
 	ndsSkipFrame(nds, skip, skipNext);
 	ndsRunFrame(nds);
 	updateRumble();
-	if (skip && canDupe && outW == oldW && outH == oldH) {
-		video_cb(NULL, outW * (unsigned) scale, outH * (unsigned) scale, 0);
+	if (skip && canDupe && shownW() == oldW && shownH() == oldH) {
+		video_cb(NULL, shownW() * (unsigned) scale, shownH() * (unsigned) scale, 0);
 	} else {
 		compose();
 		present();
