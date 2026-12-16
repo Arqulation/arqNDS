@@ -24,7 +24,7 @@ plainly.
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, or a picture the frontend gives), the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: the DSi's DSP (a few DSi titles wait on it), the DSi's own microphone registers, the
+Not there yet: the DSi's own microphone registers, the
 3D engine's anti-aliasing, wifi with other consoles (local play between two emulators, or the
 internet) and the DSi's newer wifi.
 

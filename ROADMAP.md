@@ -16,10 +16,12 @@ at the console's resolution around it (Renderer and Resolution under Video). Sti
 layers at the GPU's resolution too, line polygons on the GPU, and the GPU's 3D through display
 capture (it reads the console-resolution frame).
 
-## 9. DSi DSP: not started
+## 9. DSi DSP: done
 
-A few DSi titles wait on it. Needs the DSP's processor plus its registers and its link to the
-ARM9.
+The DSi's Teak DSP runs: its processor (checked against recorded hardware results), its registers,
+its link to the ARM9, DMA and its sound. The titles in the test sets that waited on it run, and
+one card's sound effects play through it. Waits are skipped, so it costs 2-6 ms a frame on a
+handheld's big core.
 
 ## 10. Local wireless between two running copies: not started
 
