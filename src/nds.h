@@ -578,6 +578,9 @@ void ndsSetOwner(struct NDS*, const struct NdsOwner*);
 // Pak's motor turns while the game keeps switching it: ndsRumble counts the switches, and a frontend
 // rumbles while the count moves. The Guitar Grip's frets are given before each frame.
 void ndsSetSlot2(struct NDS*, int device);
+// The sunlight on a GBA cartridge's solar sensor, 0 (none) to 10 (full sun), for the carts that
+// have one; a game in the DS slot can read it too. Given before each frame, like the buttons.
+void ndsSetSunlight(struct NDS*, int level);
 bool ndsSetGbaCart(struct NDS*, const uint8_t* rom, size_t size, const uint8_t* save, size_t saveSize);
 void ndsSetGuitarFrets(struct NDS*, unsigned frets);
 uint32_t ndsRumble(const struct NDS*);
@@ -587,6 +590,11 @@ void slot2Write(struct NDS*, uint32_t address, uint32_t value, int size);
 void slot2Reset(struct NDS*);
 void slot2Eject(struct NDS*);
 size_t slot2StateBytes(void);
+// The solar sensor's port and counter, a state section of their own (after the struct, so states
+// made before it keep their layout and load with the port as a reset leaves it).
+size_t slot2SensorBytes(void);
+void slot2SensorSave(const struct NDS*, uint8_t* out);
+void slot2SensorLoad(struct NDS*, const uint8_t* in);
 
 // The homebrew SD card (sd.c). Homebrew with a DLDI stub, made for flashcards' SD cards, gets
 // arqNDS's DLDI driver in it as it loads (ndsHasDldi); ndsInsertSd opens the card's image file for

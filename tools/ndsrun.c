@@ -44,6 +44,7 @@
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
 //   --sd FILE              the SD card for homebrew with a DLDI stub, made blank if there is none
+//   --sunlight N           the light (0-10) on the solar sensor of a GBA cartridge (--gba) that has one
 //   --guitar FRETS         the Guitar Grip in the GBA slot, its frets (bits 0-3 green, red, yellow, blue) held
 //   --gba FILE             a GBA cartridge in the GBA slot, with FILE.sav as its save if there is one
 //   --cheat "CODES"        an Action Replay DS cheat (lines of two hex words), given again for more
@@ -230,6 +231,7 @@ int main(int argc, char** argv) {
 	const char* gbaFile = NULL;
 	const char* sdFile = NULL;
 	int guitarFrets = -1;
+	int sunlight = 0;
 	long timeFrom = 0;
 	int frameSkip = 0;
 	int runahead = 0;
@@ -316,6 +318,8 @@ int main(int argc, char** argv) {
 			sdFile = argv[++i];
 		} else if (!strcmp(argv[i], "--gba") && i + 1 < argc) {
 			gbaFile = argv[++i];
+		} else if (!strcmp(argv[i], "--sunlight") && i + 1 < argc) {
+			sunlight = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--guitar") && i + 1 < argc) {
 			guitarFrets = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--owner") && i + 1 < argc) {
@@ -371,6 +375,7 @@ int main(int argc, char** argv) {
 			}
 			free(gba);
 			free(gbaSave);
+			ndsSetSunlight(nds, sunlight);
 		}
 	}
 	if (!nds || !ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf)) {

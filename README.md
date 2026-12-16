@@ -139,7 +139,7 @@ The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, 
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, the gap between them, the picture's shape and its rotation under Video, Sound Interpolation under Audio, the stick's cursor, the
-microphone and the lid under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
+microphone, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to

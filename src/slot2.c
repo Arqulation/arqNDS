@@ -7,6 +7,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The pins written (data low nibble, direction high), the port's control (bit 0: readable), the
+// sensor's counter, and the sunlight the frontend gives (ndsSetSunlight), kept after the cartridge.
+struct Solar {
+	uint8_t gpio;
+	uint8_t gpioControl;
+	uint8_t solarCounter;
+	uint8_t sunlight;
+};
+
+struct GbaWithSolar {
+	struct GbaCart cart;
+	struct Solar solar;
+};
+
+static struct Solar* solarOf(const struct GbaCart* gba) {
+	return &((struct GbaWithSolar*) gba)->solar;
+}
+
 // The GBA slot in DS mode ("DS Cartridge GBA Slot"): ROM at 8000000h-9FFFFFFh, 16 bits wide, and the
 // cartridge's own memory at A000000h-A00FFFFh, 8 bits wide. What answers there:
 //
@@ -54,7 +72,7 @@ bool ndsSetGbaCart(struct NDS* nds, const uint8_t* rom, size_t size, const uint8
 	if (!rom || size < 0xC0 || size > 0x2000000) {
 		return false;
 	}
-	struct GbaCart* gba = calloc(1, sizeof(*gba));
+	struct GbaCart* gba = calloc(1, sizeof(struct GbaWithSolar));
 	uint8_t* copy = malloc(size);
 	if (!gba || !copy) {
 		free(gba);
@@ -102,6 +120,66 @@ void ndsSetGuitarFrets(struct NDS* nds, unsigned frets) {
 	nds->guitarFrets = (uint8_t) (frets & 0xF);
 }
 
+// The solar sensor ("GBA Cart Solar Sensor"), on the GPIO port at 80000C4h-80000C9h of the carts
+// that have it: the ones whose game code is U3I, U32 or U33 (and A3I, a sample). Pin 0 clocks a
+// counter, pin 1 resets it, and pin 3 reads 1 once the counter reaches the light's level: about
+// E8h in the dark, down to about 50h in full sun.
+static bool hasSensor(const struct GbaCart* gba) {
+	const uint8_t* c = gba->rom + 0xAC;
+	return (c[0] == 'U' && c[1] == '3' && (c[2] == 'I' || c[2] == '2' || c[2] == '3')) || (c[0] == 'A' && c[1] == '3' && c[2] == 'I');
+}
+
+static uint8_t solarThreshold(const struct Solar* gba) {
+	int const level = gba->sunlight > 10 ? 10 : gba->sunlight;
+	return (uint8_t) (0xE8 - level * (0xE8 - 0x50) / 10);
+}
+
+static uint16_t gpioRead(const struct GbaCart* cart, uint32_t offset) {
+	const struct Solar* gba = solarOf(cart);
+	switch (offset) {
+	case 0xC4: {
+		uint8_t const dir = gba->gpio >> 4;
+		uint8_t const flag = gba->solarCounter >= solarThreshold(gba) ? 8 : 0;
+		// Output pins read what was written; input pins what drives them.
+		return (uint16_t) ((gba->gpio & dir & 0xF) | (flag & ~dir & 8));
+	}
+	case 0xC6:
+		return gba->gpio >> 4;
+	default:
+		return gba->gpioControl & 1;
+	}
+}
+
+static void gpioWrite(struct GbaCart* cart, uint32_t offset, uint16_t value) {
+	struct Solar* gba = solarOf(cart);
+	switch (offset) {
+	case 0xC4: {
+		uint8_t const dir = gba->gpio >> 4;
+		uint8_t const was = gba->gpio & 0xF;
+		uint8_t const pins = (uint8_t) ((was & ~dir) | (value & dir)) & 0xF;
+		gba->gpio = (uint8_t) ((gba->gpio & 0xF0) | pins);
+		if (pins & 2) {
+			gba->solarCounter = 0;
+		} else if ((pins & 1) && !(was & 1) && gba->solarCounter < 0xFF) {
+			gba->solarCounter++;
+		}
+		break;
+	}
+	case 0xC6:
+		gba->gpio = (uint8_t) ((gba->gpio & 0x0F) | (value & 0xF) << 4);
+		break;
+	case 0xC8:
+		gba->gpioControl = (uint8_t) (value & 1);
+		break;
+	}
+}
+
+void ndsSetSunlight(struct NDS* nds, int level) {
+	if (nds->gba) {
+		solarOf(nds->gba)->sunlight = (uint8_t) (level < 0 ? 0 : level > 10 ? 10 : level);
+	}
+}
+
 // The GBA cartridge's backup as a reset finds it: no command under way, the first bank.
 void slot2Reset(struct NDS* nds) {
 	struct GbaCart* gba = nds->gba;
@@ -109,6 +187,10 @@ void slot2Reset(struct NDS* nds) {
 		gba->flashStep = 0;
 		gba->flashMode = 0;
 		gba->bank = 0;
+		struct Solar* const solar = solarOf(gba);
+		solar->gpio = 0;
+		solar->gpioControl = 0;
+		solar->solarCounter = 0;
 	}
 }
 
@@ -147,6 +229,9 @@ static uint16_t romHalf(const struct NDS* nds, uint32_t address, uint16_t exmem)
 	case NDS_SLOT2_GBA: {
 		const struct GbaCart* gba = nds->gba;
 		uint32_t const offset = address & 0x1FFFFFE;
+		if (gba && offset >= 0xC4 && offset <= 0xC8 && (solarOf(gba)->gpioControl & 1) && hasSensor(gba)) {
+			return gpioRead(gba, offset);
+		}
 		if (gba && offset + 1 < gba->romSize) {
 			return (uint16_t) (gba->rom[offset] | gba->rom[offset + 1] << 8);
 		}
@@ -230,6 +315,15 @@ static void flashWrite(struct GbaCart* gba, uint32_t offset, uint8_t value) {
 
 void slot2Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	if ((address >> 24) < 0x0A) {
+		struct GbaCart* const cart = nds->gba;
+		uint32_t const offset = address & 0x1FFFFFE;
+		if (nds->slot2 == NDS_SLOT2_GBA && cart && offset >= 0xC4 && offset <= 0xC8 && hasSensor(cart)) {
+			gpioWrite(cart, offset, (uint16_t) (size == 1 && (address & 1) ? value >> 8 : value));
+			if (size == 4 && offset + 2 <= 0xC8) {
+				gpioWrite(cart, offset + 2, (uint16_t) (value >> 16));
+			}
+			return;
+		}
 		if (size > 1) {
 			ndsGbaSlotWrite(nds, value);
 			if (size == 4) {
@@ -258,4 +352,24 @@ void slot2Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 
 size_t slot2StateBytes(void) {
 	return sizeof(struct GbaCart) - offsetof(struct GbaCart, save);
+}
+
+size_t slot2SensorBytes(void) {
+	return sizeof(struct Solar);
+}
+
+void slot2SensorSave(const struct NDS* nds, uint8_t* out) {
+	memcpy(out, solarOf(nds->gba), sizeof(struct Solar));
+}
+
+void slot2SensorLoad(struct NDS* nds, const uint8_t* in) {
+	struct Solar* const solar = solarOf(nds->gba);
+	uint8_t const sunlight = solar->sunlight;
+	if (in) {
+		memcpy(solar, in, sizeof(struct Solar));
+	} else {
+		memset(solar, 0, sizeof(struct Solar));
+	}
+	// The sunlight is the frontend's, as the buttons are.
+	solar->sunlight = sunlight;
 }

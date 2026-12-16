@@ -172,6 +172,13 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Press L3 and R3 together to close the console's lid, and again to open it, or hold them to keep it "
 		"closed. Most games sleep while it's closed and wake when it opens; the screens are black meanwhile.",
 		NULL, "input", { { "toggle", "Toggle" }, { "hold", "Hold" }, { "off", "Off" }, { NULL, NULL } }, "toggle" },
+	{ "arq_nds_sunlight", "Sunlight (Solar Sensor)", NULL,
+		"The light on the solar sensor of a GBA cartridge that has one, in the GBA slot: the games that read it "
+		"(on the DS or the GBA cartridge) count it as sunshine. From 0, dark, to 10, full sun.",
+		NULL, "input",
+		{ { "0", "0 (Dark)" }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { "4", NULL }, { "5", NULL }, { "6", NULL },
+			{ "7", NULL }, { "8", NULL }, { "9", NULL }, { "10", "10 (Full Sun)" }, { NULL, NULL } },
+		"0" },
 	{ "arq_nds_shared_controls", "Shared Controls", NULL,
 		"How several players share the one console, as in netplay: Everyone's buttons, sticks and touches all "
 		"count, or Off plays player 1's alone.",
@@ -1487,6 +1494,8 @@ void retro_run(void) {
 	int tx = 0, ty = 0;
 	touch(&touching, &tx, &ty);
 	ndsSetKeys(nds, keys, ext);
+	const char* const sun = optionValue(environ_cb, "arq_nds_sunlight");
+	ndsSetSunlight(nds, sun ? atoi(sun) : 0);
 	ndsSetLid(nds, lidClosed);
 	ndsSetTouch(nds, touching, tx, ty);
 	micOpen();
