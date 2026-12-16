@@ -6,6 +6,7 @@
 
 #include "cart.h"
 #include "dsi.h"
+#include "dsidsp.h"
 #include "gpu3d.h"
 #include "spu.h"
 
@@ -50,11 +51,12 @@ struct StateHeader {
 	// With a GBA cartridge in the slot: its backup and FLASH state follow.
 	uint8_t gbaCart;
 	// Sections at the end: bit 0, the sound's history for interpolation (spuHistorySave); bit 1, with
-	// a GBA cartridge, its solar sensor (slot2SensorSave).
+	// a GBA cartridge, its solar sensor (slot2SensorSave); bit 2, in DSi mode once a title has used
+	// it, the DSP (dsiDspStateSave).
 	uint8_t extras;
 };
 
-enum { EXTRA_SOUND_HISTORY = 1, EXTRA_SOLAR = 2 };
+enum { EXTRA_SOUND_HISTORY = 1, EXTRA_SOLAR = 2, EXTRA_DSP = 4 };
 
 static uint32_t layout(void) {
 	// FNV-1a over the sizes and places of what is copied as it is.
@@ -177,6 +179,9 @@ static uint64_t bodySize(const struct StateHeader* h, bool cart) {
 	if (h->extras & EXTRA_SOLAR) {
 		size += slot2SensorBytes();
 	}
+	if (h->extras & EXTRA_DSP) {
+		size += sizeof(struct DsiDsp);
+	}
 	return size;
 }
 
@@ -193,7 +198,7 @@ static void header(struct NDS* nds, struct StateHeader* h) {
 	h->dsiMode = nds->dsiMode;
 	h->fast = nds->jit != NULL;
 	h->gbaCart = nds->gba != NULL;
-	h->extras = EXTRA_SOUND_HISTORY | (nds->gba ? EXTRA_SOLAR : 0);
+	h->extras = EXTRA_SOUND_HISTORY | (nds->gba ? EXTRA_SOLAR : 0) | (nds->dsiMode && dsiDspStateSize(nds) ? EXTRA_DSP : 0);
 	h->size = sizeof(*h) + bodySize(h, nds->cart != NULL);
 }
 
@@ -217,6 +222,8 @@ size_t ndsStateRoom(struct NDS* nds) {
 	// A DSi title's eMMC sectors: room for 2048 more to be written.
 	if (h.dsiMode) {
 		h.sectors += 2048;
+		// And the DSP, which a title can start using at any time.
+		h.extras |= EXTRA_DSP;
 	}
 	return sizeof(h) + (size_t) bodySize(&h, cart != NULL);
 }
@@ -282,6 +289,10 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 		slot2SensorSave(nds, at);
 		at += slot2SensorBytes();
 	}
+	if (h.extras & EXTRA_DSP) {
+		dsiDspStateSave(nds, at);
+		at += sizeof(struct DsiDsp);
+	}
 	gpu3dStateSave(nds, gpu3dAt);
 	return true;
 }
@@ -313,8 +324,8 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (memcmp(h.magic, "arqNDS", 7) || h.version != STATE_VERSION || h.layout != layout() || h.size > size
 	    || h.size != sizeof(h) + bodySize(&h, cart != NULL) || h.gameCode != now.gameCode || h.headerCrc != now.headerCrc
 	    || h.romSize != now.romSize || h.dsiMode != nds->dsiMode || h.nandCardSize != nandCardBytes(cart)
-	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~(EXTRA_SOUND_HISTORY | EXTRA_SOLAR))
-	    || ((h.extras & EXTRA_SOLAR) && !h.gbaCart)) {
+	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~(EXTRA_SOUND_HISTORY | EXTRA_SOLAR | EXTRA_DSP))
+	    || ((h.extras & EXTRA_SOLAR) && !h.gbaCart) || ((h.extras & EXTRA_DSP) && !h.dsiMode)) {
 		return false;
 	}
 	const uint8_t* const body = state + sizeof(h);
@@ -325,6 +336,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	const uint8_t* const gbaAt = dsiAt + (h.dsiMode ? dsiBytes() + (size_t) h.sectors * (4 + SECTOR) : 0);
 	const uint8_t* const historyAt = gbaAt + (h.gbaCart ? slot2StateBytes() : 0);
 	const uint8_t* const solarAt = historyAt + ((h.extras & EXTRA_SOUND_HISTORY) ? spuHistorySize() : 0);
+	const uint8_t* const dspAt = solarAt + ((h.extras & EXTRA_SOLAR) ? slot2SensorBytes() : 0);
 	if (h.dsiMode) {
 		uint32_t const sectors = nds->dsi->nandSize / SECTOR;
 		for (uint32_t i = 0; i < h.sectors; ++i) {
@@ -424,6 +436,9 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	spuHistoryLoad(nds, (h.extras & EXTRA_SOUND_HISTORY) ? historyAt : NULL);
 	if (nds->gba) {
 		slot2SensorLoad(nds, (h.extras & EXTRA_SOLAR) ? solarAt : NULL);
+	}
+	if (nds->dsiMode) {
+		dsiDspStateLoad(nds, (h.extras & EXTRA_DSP) ? dspAt : NULL);
 	}
 	if (cart) {
 		uint8_t* rom = cart->rom;

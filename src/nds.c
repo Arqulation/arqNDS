@@ -12,6 +12,7 @@
 
 #include "cart.h"
 #include "dsi.h"
+#include "dsidsp.h"
 #include "gpu3d.h"
 #include "spu.h"
 
@@ -86,6 +87,7 @@ void ndsDestroy(struct NDS* nds) {
 	ndsEjectSd(nds);
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
+	dsiDspDestroy(nds);
 	if (nds->dsi) {
 		free(nds->dsi->nand);
 		free(nds->dsi->nandOldSlot);
@@ -372,6 +374,7 @@ static void reset(struct NDS* nds, bool powerOn) {
 	nds->dsiMode = !powerOn && nds->dsi && nds->cart && (nds->cart->rom[0x12] == 3 || nds->cart->rom[0x12] == 2);
 	if (nds->dsi) {
 		dsiReset(nds);
+		dsiDspDestroy(nds);
 	}
 	memset(nds->vram, 0, SIZE_VRAM);
 	for (int i = 0; i < EV_COUNT; ++i) {
@@ -699,6 +702,9 @@ void ndsRunFrame(struct NDS* nds) {
 		}
 		arm9Run(nds, target);
 		arm7Run(nds, target);
+		if (nds->dsiMode) {
+			dsiDspRun(nds, target);
+		}
 		nds->now = target;
 		runEvents(nds);
 	}

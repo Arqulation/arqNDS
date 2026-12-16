@@ -4,6 +4,8 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "dsi.h"
 
+#include "dsidsp.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -519,6 +521,10 @@ bool dsiIo9Read(struct NDS* nds, uint32_t address, int size, uint32_t* value) {
 		*value = (dsi->scfgExt9 & (1u << 17)) ? cameraRead(nds, a, size) : 0;
 		return true;
 	}
+	if (a >= 0x300 && a < 0x340) {
+		*value = dsiDspRead(nds, address, size);
+		return true;
+	}
 	*value = 0;
 	return true;
 }
@@ -544,6 +550,10 @@ bool dsiIo9Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		if (dsi->scfgExt9 & (1u << 17)) {
 			cameraWrite(nds, a, value, size);
 		}
+		return true;
+	}
+	if (a >= 0x300 && a < 0x340) {
+		dsiDspWrite(nds, address, value, size);
 		return true;
 	}
 	return true;

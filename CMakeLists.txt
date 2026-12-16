@@ -28,6 +28,8 @@ add_library(arq_nds STATIC
 	src/crypto.c
 	src/dsi.c
 	src/dsiboot.c
+	src/dsidsp.c
+	src/dsp/teak.c
 	src/gpu3d.c
 	src/io.c
 	src/ndma.c
@@ -103,6 +105,10 @@ if(ARQ_NDS_GPU)
 	target_link_libraries(ndsrun arq_nds_gpu)
 endif()
 set_target_properties(ndsrun PROPERTIES LINKER_LANGUAGE ${ARQ_NDS_LINKER_LANGUAGE})
+
+# The DSP core's check against instruction results recorded on hardware (tools/teaktest.c).
+add_executable(teaktest tools/teaktest.c)
+target_link_libraries(teaktest arq_nds)
 
 # The libretro core, with Arqulators' libretro pieces and its archive reading (games in a .zip or .7z).
 add_library(arq_nds_libretro SHARED libretro/libretro.c)

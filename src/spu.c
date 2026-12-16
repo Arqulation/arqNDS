@@ -4,6 +4,7 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "spu.h"
 #include "dsi.h"
+#include "dsidsp.h"
 
 #include "nds.h"
 
@@ -828,16 +829,20 @@ static void output(struct NDS* nds, int64_t mixL, int64_t mixR, const int64_t* l
 	int64_t const bias = s->bias & 0x3FF;
 	int32_t left16 = (int32_t) (outs[0] - bias) << 6;
 	int32_t right16 = (int32_t) (outs[1] - bias) << 6;
-	// On the DSi, SNDEXCNT mixes this sound with the DSP's (not emulated) in eighths, and mutes or
-	// stops the output ("DSi Microphone and SoundExt").
+	// On the DSi, SNDEXCNT mixes this sound with the DSP's in eighths, and mutes or stops the output
+	// ("DSi Microphone and SoundExt").
 	if (nds->dsiMode) {
 		uint16_t const ext = nds->dsi->soundExt;
-		int32_t ratio = (ext & 0xF) > 8 ? 8 : ext & 0xF;
+		int32_t const ratio = (ext & 0xF) > 8 ? 8 : ext & 0xF;
+		int32_t dspLeft, dspRight;
+		dsiDspSample(nds, &dspLeft, &dspRight);
 		if (!(ext & 0x8000) || (ext & 0x4000)) {
-			ratio = 0;
+			left16 = right16 = 0;
+		} else {
+			int32_t const l = (left16 * ratio + dspLeft * (8 - ratio)) / 8, r = (right16 * ratio + dspRight * (8 - ratio)) / 8;
+			left16 = l < -32768 ? -32768 : l > 32767 ? 32767 : l;
+			right16 = r < -32768 ? -32768 : r > 32767 ? 32767 : r;
 		}
-		left16 = left16 * ratio / 8;
-		right16 = right16 * ratio / 8;
 	}
 	if (nds->audioCount < nds->audioCapacity) {
 		nds->audio[nds->audioCount * 2] = (int16_t) left16;
