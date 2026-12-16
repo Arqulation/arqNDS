@@ -79,6 +79,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "system",
 		{ { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { "gba", "GBA Cartridge" }, { "guitar", "Guitar Grip" }, { NULL, NULL } },
 		"empty" },
+	{ "arq_nds_clock", "Clock Start", NULL,
+		"Where the console's clock starts when a game loads or restarts: the Host's Time, or Fixed at midnight "
+		"on 1 January 2000, so every run sees the same dates and times (for replays and comparing runs). "
+		"Either way it then runs with the game, and a game or the console's settings can set it.",
+		NULL, "system", { { "host", "Host's Time" }, { "fixed", "Fixed" }, { NULL, NULL } }, "host" },
 	{ "arq_nds_nickname", "Nickname", NULL,
 		"The owner's name in the console's settings, which some games greet you by or show to other players. "
 		"Frontend's takes the frontend's username (in RetroArch, User: Username). Applies on Restart.",
@@ -1159,8 +1164,12 @@ static void describeMemory(void) {
 	environ_cb(RETRO_ENVIRONMENT_SET_MEMORY_MAPS, &map);
 }
 
-// The console's clock starts at the frontend's local time.
+// The console's clock starts at the frontend's local time, or with Clock Start on Fixed, at midnight
+// on 1 January 2000 for every run alike.
 static int64_t localNow(void) {
+	if (optionIs(environ_cb, "arq_nds_clock", "fixed")) {
+		return 946684800;
+	}
 	time_t const now = time(NULL);
 	struct tm local, utc;
 #ifdef _WIN32
@@ -1350,6 +1359,7 @@ void retro_reset(void) {
 		ndsSetOwner(nds, &o);
 		insertSlot2();
 		describeInput();
+		nds->rtcBase = localNow();
 		ndsReset(nds);
 		rumbleSeen = 0;
 		saveSeen = saveWritten = ndsSaveWrites(nds);

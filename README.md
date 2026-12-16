@@ -134,8 +134,8 @@ game is closed.
 | L3 and R3 together | Closes the lid, and opens it again |
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
-The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language
-and what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) under System, the owner's nickname, favorite
+The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
+what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, the gap between them, the picture's shape and its rotation under Video, Sound Interpolation under Audio, the stick's cursor, the
 microphone and the lid under Input, Shared Controls under Link. With the language on Auto, a DSi title made only for other regions gets its

@@ -8,7 +8,8 @@
 
 // The real-time clock, a Seiko S-35180 on three wires at 4000138h ("DS Real-Time Clock (RTC)"):
 // bits go LSB first, latched on the rising clock edge, a command byte then its parameter bytes.
-// The time is nds->rtcBase (seconds since 1970) plus the emulated time since reset.
+// The time is nds->rtcBase (seconds since 1970) plus the emulated time since reset; setting the clock
+// moves rtcBase, so the time read back runs on from what was set.
 
 static uint8_t bcd(int value) {
 	return (uint8_t) ((value / 10) << 4 | (value % 10));
@@ -32,6 +33,41 @@ static void currentTime(struct NDS* nds, uint8_t out[7]) {
 	out[4] = hourByte;
 	out[5] = bcd(tm.tm_min);
 	out[6] = bcd(tm.tm_sec);
+}
+
+static int fromBcd(uint8_t value) {
+	return (value >> 4) * 10 + (value & 15);
+}
+
+// Days from 1 January 1970 to a date of the Gregorian calendar.
+static int64_t daysFromCivil(int64_t year, int month, int day) {
+	year -= month <= 2;
+	int64_t const era = (year >= 0 ? year : year - 399) / 400;
+	int64_t const yearOfEra = year - era * 400;
+	int64_t const dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+	int64_t const dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+	return era * 146097 + dayOfEra - 719468;
+}
+
+// The clock set to the date and time in bytes (as command 2 writes them, the day of the week left
+// out: it follows from the date), or the time alone (command 6) on today's date.
+static void setTime(struct NDS* nds, const uint8_t* bytes, bool dateToo) {
+	uint8_t now[7];
+	currentTime(nds, now);
+	const uint8_t* const date = dateToo ? bytes : now;
+	const uint8_t* const time = dateToo ? bytes + 4 : bytes;
+	int month = fromBcd(date[1] & 0x1F), day = fromBcd(date[2] & 0x3F);
+	month = month < 1 ? 1 : month > 12 ? 12 : month;
+	day = day < 1 ? 1 : day > 31 ? 31 : day;
+	int hour = fromBcd(time[0] & 0x3F);
+	// In 12-hour mode bit 6 is PM; in 24-hour mode it follows the hour and says nothing more.
+	if (!(nds->rtcStatus1 & 2) && (time[0] & 0x40)) {
+		hour += 12;
+	}
+	hour = hour > 23 ? 23 : hour;
+	int const minute = fromBcd(time[1] & 0x7F) % 60, second = fromBcd(time[2] & 0x7F) % 60;
+	int64_t const seconds = daysFromCivil(2000 + fromBcd(date[0]), month, day) * 86400 + hour * 3600 + minute * 60 + second;
+	nds->rtcBase = seconds - nds->now / (2 * (int64_t) NDS_BUS_HZ);
 }
 
 // The command's parameter bytes: for reads they are prepared when the command arrives.
@@ -130,8 +166,11 @@ static void writeParameter(struct NDS* nds, uint8_t byte) {
 		break;
 	case 2:
 	case 6:
-		// Setting the clock: kept as the date and time the game reads back.
-		(void) index;
+		// Setting the clock, once the last byte is in.
+		nds->rtcData[index] = byte;
+		if (index == parameterCount(nds->rtcCommand) - 1) {
+			setTime(nds, nds->rtcData, nds->rtcCommand == 2);
+		}
 		break;
 	case 1:
 		if (nds->rtcStatus2 & 4) {
