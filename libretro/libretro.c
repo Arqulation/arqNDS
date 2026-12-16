@@ -85,6 +85,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"on 1 January 2000, so every run sees the same dates and times (for replays and comparing runs). "
 		"Either way it then runs with the game, and a game or the console's settings can set it.",
 		NULL, "system", { { "host", "Host's Time" }, { "fixed", "Fixed" }, { NULL, NULL } }, "host" },
+	{ "arq_nds_console", "Console for DSi-Enhanced Games", NULL,
+		"The console a game made for both the DS and the DSi runs on. DS runs it as on a DS. DSi runs it as on "
+		"a DSi, with what the game adds there (its cameras, for one); this needs dsi_bios9.bin, dsi_bios7.bin, "
+		"dsi_firmware.bin and dsi_nand.bin. DSi-only titles are always on a DSi. Applies when a game loads.",
+		NULL, "system", { { "ds", "DS" }, { "dsi", "DSi" }, { NULL, NULL } }, "ds" },
 	{ "arq_nds_start", "Start From", NULL,
 		"Game starts the game straight away. Console Menu powers the console on as it is, so its health and "
 		"safety screen and menu come first, and the game starts from the menu: this needs the console's "
@@ -1245,7 +1250,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 		arqLoadError(environ_cb, log_cb, "arqNDS", "the game couldn't be read");
 		return false;
 	}
-	dsiTitle = rom[0x12] == 3;
+	// A DSi title, or a DSi-enhanced game the Console option puts on a DSi.
+	dsiTitle = rom[0x12] == 3 || (rom[0x12] == 2 && optionIs(environ_cb, "arq_nds_console", "dsi"));
 	nds = ndsCreate();
 	if (nds) {
 		ndsSetFast(nds, fastMode());
@@ -1296,7 +1302,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		if (!ok) {
 			ndsDestroy(nds);
 			nds = NULL;
-			arqLoadError(environ_cb, log_cb, "arqNDS", "a DSi title needs dsi_bios9.bin and dsi_bios7.bin (64 KB each), dsi_firmware.bin and dsi_nand.bin in the system folder");
+			arqLoadError(environ_cb, log_cb, "arqNDS", "a DSi title, or a game on the DSi console, needs dsi_bios9.bin and dsi_bios7.bin (64 KB each), dsi_firmware.bin and dsi_nand.bin in the system folder");
 			return false;
 		}
 	}

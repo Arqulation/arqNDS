@@ -32,6 +32,7 @@
 //   --save-private FILE    a DSi title's private.sav, the same way
 //   --save-nand FILE       the DSi eMMC image as the run left it (without no$gba's footer)
 //   --camera N FILE        what DSi camera N (0 internal, 1 external) sees, a binary PPM
+//   --dsi                  a DSi-enhanced game runs on a DSi (DSi titles always do)
 //   --dump9 ADDR LEN FILE  the ARM9's view of memory at the end
 //   --dump7 ADDR LEN FILE  the ARM7's view of memory at the end
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
@@ -207,6 +208,7 @@ static const char* addToList(const char* list, const char* more) {
 }
 
 int main(int argc, char** argv) {
+	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
 		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast]\n", argv[0]);
@@ -276,6 +278,8 @@ int main(int argc, char** argv) {
 			savePaths[NDS_SAVE_GAME] = argv[++i];
 		} else if (!strcmp(argv[i], "--save-private") && i + 1 < argc) {
 			savePaths[NDS_SAVE_PRIVATE] = argv[++i];
+		} else if (!strcmp(argv[i], "--dsi")) {
+			dsiConsole = true;
 		} else if (!strcmp(argv[i], "--camera") && i + 2 < argc) {
 			int const camera = atoi(argv[++i]) ? 1 : 0;
 			cameraPaths[camera] = argv[++i];
@@ -421,13 +425,14 @@ int main(int argc, char** argv) {
 	free(bios9);
 	free(bios7);
 	free(firmware);
-	// DSi titles run in DSi mode with the DSi files from the same folder.
+	// DSi titles run in DSi mode with the DSi files from the same folder, and with --dsi DSi-enhanced
+	// games too.
 	size_t d9, d7, df, dn;
 	uint8_t* dsi9 = systemFile(argv[1], "dsi_bios9.bin", &d9);
 	uint8_t* dsi7 = systemFile(argv[1], "dsi_bios7.bin", &d7);
 	uint8_t* dsiFirmware = systemFile(argv[1], "dsi_firmware.bin", &df);
 	uint8_t* dsiNand = systemFile(argv[1], "dsi_nand.bin", &dn);
-	if (dsi9 && dsi7 && dsiFirmware && dsiNand) {
+	if (dsi9 && dsi7 && dsiFirmware && dsiNand && (nds->cart->rom[0x12] == 3 || dsiConsole)) {
 		if (!dsiLoadSystem(nds, dsi9, d9, dsi7, d7, dsiFirmware, df, dsiNand, dn)) {
 			fprintf(stderr, "the DSi files didn't load\n");
 		}

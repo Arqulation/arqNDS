@@ -42,6 +42,7 @@ changing.
 |---|---|---|
 | DS game cards, a fixed sample of the set | 150, 1500 frames each | 133 running; 12 on a menu waiting for input the schedule doesn't give; 3 still on their opening screens at the end (they run when given longer or other input); 2 quit when their wireless mode started, and now host or search as they should |
 | DSi game cards (DSi only) | 13 | 11 running, 2 waiting on the DSP |
+| DSi-enhanced game cards on the DSi console (Console for DSi-Enhanced Games) | 7 | 6 running, 1 waiting on the DSP |
 | DSiware | 24 | 20 running (two of them sit on their first question, whether the clock is right); 1 waiting on the DSP; 2 Korean titles look for fonts only a Korean console's eMMC has; 1 is system data, not a program |
 | Without the console's files (built-in BIOS and firmware) | the 150 cards, 3000 frames each | 148 running: 126 end on the very picture they show with the console's BIOS and firmware, and 22 take another path through their menus, as the owner's settings and the BIOS's timing differ; 2 prototype dumps whose secure area is still encrypted are refused, asking for `bios7.bin`. With the console's files, every picture and sound is as it was |
 | Save states | 22 | A run continued from a state matches the unbroken run picture for picture and sample for sample: 6 DS games, 2 DSi cards and 3 DSiware titles, each in both modes |
@@ -92,9 +93,9 @@ with its TMD; the core picks the content the TMD names first. The system folder 
 |---|---|
 | `bios9.bin`, `bios7.bin` | The DS's BIOSes (4 KB and 16 KB). Optional |
 | `firmware.bin` | The DS's firmware (256 KB). Optional |
-| `dsi_bios9.bin`, `dsi_bios7.bin` | The DSi's BIOSes (64 KB each). Needed for DSi titles |
-| `dsi_firmware.bin` | The DSi's SPI FLASH (128 KB). Needed for DSi titles |
-| `dsi_nand.bin` | The DSi's eMMC image, with no$gba's footer. Needed for DSi titles; never written to |
+| `dsi_bios9.bin`, `dsi_bios7.bin` | The DSi's BIOSes (64 KB each). Needed for DSi titles, and DSi-enhanced games on the DSi console |
+| `dsi_firmware.bin` | The DSi's SPI FLASH (128 KB). Needed for DSi titles, and DSi-enhanced games on the DSi console |
+| `dsi_nand.bin` | The DSi's eMMC image, with no$gba's footer. Needed for DSi titles, and DSi-enhanced games on the DSi console; never written to |
 
 Without the DS's files, DS games run on a BIOS of arqNDS's own (`bios/`) and a firmware made for
 them: a new owner, "Player", in English unless the options say otherwise. The built-in BIOS does
@@ -135,7 +136,7 @@ game is closed.
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
-what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
+what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, the gap between them, the picture's shape and its rotation under Video, Sound Interpolation under Audio, the stick's cursor, the
 microphone and the lid under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its

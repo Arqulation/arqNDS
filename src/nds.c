@@ -367,8 +367,9 @@ static void reset(struct NDS* nds, bool powerOn) {
 	}
 	memset(nds->main, 0, SIZE_DSI_MAIN);
 	nds->mainMask = SIZE_MAIN - 1;
-	// DSi titles (unit code 03h) run in DSi mode when the DSi files are there.
-	nds->dsiMode = !powerOn && nds->dsi && nds->cart && nds->cart->rom[0x12] == 3;
+	// DSi titles (unit code 03h), and DSi-enhanced games (02h), run in DSi mode when the DSi files
+	// are there: a frontend gives them to a DSi-enhanced game only when it is to run as on a DSi.
+	nds->dsiMode = !powerOn && nds->dsi && nds->cart && (nds->cart->rom[0x12] == 3 || nds->cart->rom[0x12] == 2);
 	if (nds->dsi) {
 		dsiReset(nds);
 	}
