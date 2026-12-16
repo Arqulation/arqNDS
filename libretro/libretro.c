@@ -10,6 +10,7 @@
 #include "files.h"
 #include "libretro.h"
 #include "options.h"
+#include "spu.h"
 #include "video.h"
 
 #ifdef ARQ_NDS_GPU
@@ -50,6 +51,7 @@ static struct retro_core_option_v2_category optionCategories[] = {
 	{ "system_firmware", "System: Firmware", "The owner's details in the console's settings." },
 	{ "system_performance", "System: Performance", "Leaving frames undrawn to keep up." },
 	{ "video", "Video", "Where the two screens go." },
+	{ "audio", "Audio", "How the sound is smoothed." },
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
 	{ "link", "Link", "Several players sharing one console." },
 	{ NULL, NULL, NULL },
@@ -126,6 +128,13 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"with it doesn't stretch them: 4:3 for most handhelds, 1:1 for square displays. Free leaves the picture "
 		"the shape of the layout.",
 		NULL, "video", { { "free", "Free" }, { "4:3", NULL }, { "16:9", NULL }, { "3:2", NULL }, { "1:1", NULL }, { NULL, NULL } }, "free" },
+	{ "arq_nds_interpolation", "Sound Interpolation", NULL,
+		"How sampled sounds are smoothed between their samples. None plays them as the console does, which "
+		"can sound gritty at low sample rates; Linear and Cosine soften that, Cubic softens it and keeps more "
+		"of the highs, Gaussian is the softest. Square waves and noise stay as they are. Only what is heard "
+		"changes; the game plays on the same, so netplay, run-ahead and states aren't affected.",
+		NULL, "audio", { { "none", "None" }, { "linear", "Linear" }, { "cosine", "Cosine" }, { "cubic", "Cubic" },
+			{ "gaussian", "Gaussian" }, { NULL, NULL } }, "none" },
 	{ "arq_nds_cursor", "Stick Cursor", NULL,
 		"The right stick moves a cursor over the bottom screen, and R2 or R3 touches where it points. A mouse or "
 		"a touchscreen touches too, whatever this is.",
@@ -1262,6 +1271,9 @@ void retro_run(void) {
 	input_poll_cb();
 	unsigned const oldW = outW, oldH = outH;
 	readLayout();
+	static const struct OptionChoice smoothing[] = { { "none", SPU_INTERPOLATE_NONE }, { "linear", SPU_INTERPOLATE_LINEAR },
+		{ "cosine", SPU_INTERPOLATE_COSINE }, { "cubic", SPU_INTERPOLATE_CUBIC }, { "gaussian", SPU_INTERPOLATE_GAUSSIAN } };
+	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
 	bool const swap = !guitar && held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {

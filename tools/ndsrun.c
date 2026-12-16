@@ -7,6 +7,7 @@
 #include "dsi.h"
 
 #include "cart.h"
+#include "spu.h"
 #include "gpu3d-scene.h"
 
 #if defined(ARQ_NDS_GPU)
@@ -51,6 +52,8 @@
 //   --time-from F          the same, counting only frames from F on (past a game's start)
 //                          Both also give the processor time per frame: this thread's (the CPUs and
 //                          what runs with them) and the whole program's (with the drawing threads).
+//   --interpolation N      smooths what is heard (spu.h's SPU_INTERPOLATE_ order: 0 none, 1 linear,
+//                          2 cosine, 3 cubic, 4 gaussian)
 //   --frame-skip N         draws one frame in N + 1: --hash and --ppm-every give only frames drawn
 //   --runahead N           runs ahead as a frontend does: each frame unseen, a state saved, N frames
 //                          more (the last one seen), and the state loaded again. --wav and the states
@@ -220,6 +223,7 @@ int main(int argc, char** argv) {
 	const char* touch = NULL;
 	const char* blow = NULL;
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
+	int interpolation = 0;
 	const char* gbaFile = NULL;
 	const char* sdFile = NULL;
 	int guitarFrets = -1;
@@ -287,6 +291,8 @@ int main(int argc, char** argv) {
 			status = true;
 		} else if (!strcmp(argv[i], "--fast")) {
 			fast = true;
+		} else if (!strcmp(argv[i], "--interpolation") && i + 1 < argc) {
+			interpolation = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--frame-skip") && i + 1 < argc) {
 			frameSkip = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--runahead") && i + 1 < argc) {
@@ -339,6 +345,7 @@ int main(int argc, char** argv) {
 	struct NDS* nds = ndsCreate();
 	if (nds) {
 		ndsSetFast(nds, fast);
+		spuSetInterpolation(nds, interpolation);
 		ndsSetLanguage(nds, language);
 		ndsSetOwner(nds, &owner);
 		ndsSetSlot2(nds, rumble ? NDS_SLOT2_RUMBLE : guitarFrets >= 0 ? NDS_SLOT2_GUITAR : NDS_SLOT2_EMPTY);

@@ -16,7 +16,9 @@
 // lays them out the same way can load it: the header's layout check), then its memories:
 //   struct NDS; main RAM (4MB, or 16MB in DSi mode); VRAM; the 3D engine; the sound unit; the card,
 //   its backup chip and a NAND card's read/write region; in DSi mode, the DSi's registers and
-//   memories, then each eMMC sector written since the title started (its number, its 512 bytes).
+//   memories, then each eMMC sector written since the title started (its number, its 512 bytes); the
+//   GBA cartridge's backup; then the sections the header's extras name (states made before a section
+//   was added load without it).
 // What points somewhere, the loaded BIOSes and files, and the frontend's choices (Fast mode) stay as
 // the running machine has them. States are taken between frames, with the drawing threads done.
 //
@@ -47,8 +49,11 @@ struct StateHeader {
 	uint8_t fast;
 	// With a GBA cartridge in the slot: its backup and FLASH state follow.
 	uint8_t gbaCart;
-	uint8_t pad;
+	// Sections at the end: bit 0, the sound's history for interpolation (spuHistorySave).
+	uint8_t extras;
 };
+
+enum { EXTRA_SOUND_HISTORY = 1 };
 
 static uint32_t layout(void) {
 	// FNV-1a over the sizes and places of what is copied as it is.
@@ -165,6 +170,9 @@ static uint64_t bodySize(const struct StateHeader* h, bool cart) {
 	if (h->gbaCart) {
 		size += slot2StateBytes();
 	}
+	if (h->extras & EXTRA_SOUND_HISTORY) {
+		size += spuHistorySize();
+	}
 	return size;
 }
 
@@ -181,6 +189,7 @@ static void header(struct NDS* nds, struct StateHeader* h) {
 	h->dsiMode = nds->dsiMode;
 	h->fast = nds->jit != NULL;
 	h->gbaCart = nds->gba != NULL;
+	h->extras = EXTRA_SOUND_HISTORY;
 	h->size = sizeof(*h) + bodySize(h, nds->cart != NULL);
 }
 
@@ -263,6 +272,8 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 		memcpy(at, nds->gba->save, slot2StateBytes());
 		at += slot2StateBytes();
 	}
+	spuHistorySave(nds, at);
+	at += spuHistorySize();
 	gpu3dStateSave(nds, gpu3dAt);
 	return true;
 }
@@ -294,7 +305,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (memcmp(h.magic, "arqNDS", 7) || h.version != STATE_VERSION || h.layout != layout() || h.size > size
 	    || h.size != sizeof(h) + bodySize(&h, cart != NULL) || h.gameCode != now.gameCode || h.headerCrc != now.headerCrc
 	    || h.romSize != now.romSize || h.dsiMode != nds->dsiMode || h.nandCardSize != nandCardBytes(cart)
-	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL)) {
+	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~EXTRA_SOUND_HISTORY)) {
 		return false;
 	}
 	const uint8_t* const body = state + sizeof(h);
@@ -303,6 +314,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	const uint8_t* const cartAt = spuAt + spuStateSize();
 	const uint8_t* const dsiAt = cartAt + (cart ? sizeof(struct Cart) + h.saveSize + h.nandCardSize : 0);
 	const uint8_t* const gbaAt = dsiAt + (h.dsiMode ? dsiBytes() + (size_t) h.sectors * (4 + SECTOR) : 0);
+	const uint8_t* const historyAt = gbaAt + (h.gbaCart ? slot2StateBytes() : 0);
 	if (h.dsiMode) {
 		uint32_t const sectors = nds->dsi->nandSize / SECTOR;
 		for (uint32_t i = 0; i < h.sectors; ++i) {
@@ -399,6 +411,7 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 		}
 	}
 	spuStateLoad(nds, spuAt);
+	spuHistoryLoad(nds, (h.extras & EXTRA_SOUND_HISTORY) ? historyAt : NULL);
 	if (cart) {
 		uint8_t* rom = cart->rom;
 		uint8_t* nand = cart->nand;
