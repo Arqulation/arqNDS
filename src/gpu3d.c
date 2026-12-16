@@ -2253,7 +2253,8 @@ static const uint32_t* texDecoded(struct NDS* nds, uint32_t param, uint32_t pale
 }
 
 // A point on an edge for one line: position, and what is interpolated, divided by w for
-// perspective (depth is linear in screen space).
+// perspective. Z-buffered depth (Z/W) is linear in screen space; W-buffered depth is W itself, which
+// isn't, so the span takes it from the interpolated 1/W.
 struct Span {
 	int32_t x;
 	bool vertical;
@@ -2391,6 +2392,11 @@ static void edgeEnd(const struct Vertex* v, struct EdgeEnd* e) {
 	e->b = v->b * e->iw;
 	e->s = v->s * e->iw;
 	e->t = v->t * e->iw;
+}
+
+// A W-buffered depth from W, as the 24-bit depth buffer holds it.
+static inline int32_t wDepth(double w) {
+	return w > 0xFFFFFF ? 0xFFFFFF : (int32_t) w;
 }
 
 static void edgeAt(const struct Vertex* a, const struct Vertex* b, const struct EdgeEnd* ea, const struct EdgeEnd* eb, int y, struct Span* out) {
@@ -2566,6 +2572,8 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		// would go through memory.
 		{
 			double const dLeft = left.depth, dStep = right.depth - left.depth;
+			double const iwL = left.iw, iwS = right.iw - left.iw;
+			bool const wBuffered = p->wBuffer;
 			int const along = x0 - left.x;
 			double next0 = width > 0 ? (double) along / width : 0, next1 = width > 0 ? (double) (along + 1) / width : 0;
 			// The positions and the width are integers of 9 bits and a sign, where the corrected
@@ -2583,13 +2591,18 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				f1 = f1 > 1 ? 1 : f1;
 				fs[x] = f0;
 				fs[x + 1] = f1;
-				depthInts[x] = (int32_t) (dLeft + dStep * f0);
-				depthInts[x + 1] = (int32_t) (dLeft + dStep * f1);
+				if (wBuffered) {
+					depthInts[x] = wDepth(1.0 / (iwL + iwS * f0));
+					depthInts[x + 1] = wDepth(1.0 / (iwL + iwS * f1));
+				} else {
+					depthInts[x] = (int32_t) (dLeft + dStep * f0);
+					depthInts[x + 1] = (int32_t) (dLeft + dStep * f1);
+				}
 			}
 		}
 #else
 		{
-			f64x2 const w2 = { width, width }, two = { 2, 2 }, one = { 1, 1 };
+			f64x2 const w2 = { width, width }, two = { 2, 2 }, one = { 1, 1 }, top = { 0xFFFFFF, 0xFFFFFF };
 			f64x2 const dLeft = { left.depth, left.depth }, dStep = { right.depth - left.depth, right.depth - left.depth };
 			// Each pair's division starts a pair ahead, so an in-order core works on while it runs.
 			f64x2 along = { (double) (x0 - left.x), (double) (x0 + 1 - left.x) };
@@ -2605,7 +2618,11 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				}
 				f = pick2(f < zero, zero, f);
 				f = pick2(f > one, one, f);
-				f64x2 const d = dLeft + dStep * f;
+				f64x2 d = dLeft + dStep * f;
+				if (p->wBuffer) {
+					f64x2 const w = one / (iwLeft + iwStep * f);
+					d = pick2(w > top, top, w);
+				}
 				memcpy(&fs[x], &f, sizeof(f));
 				// Depths are below 2^24, so the signed conversion is the unsigned one.
 				i32x2 const di = toInt2(d);
