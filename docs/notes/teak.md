@@ -52,6 +52,12 @@ makes 1,678 cases fail, so the checker does catch faults.
   timer, audio sample or ARM9 access to its registers, or until NWRAM is mapped anew. The
   detector's state is part of struct DsiDsp, so states stay exact. On one title this took the DSP
   from 2.5 billion steps to 85 million over 1200 frames, with the same pictures.
+- Behaviour Nintendo's audio firmware relies on, checked against Teakra's and melonDS's handling:
+  a DMA transfer starts when its channel's 1DEh is written with the start bit (bit 14; the
+  firmware writes 40C0h), not when 184h's enable bits rise; the audio port's FIFO-empty interrupt
+  goes to the interrupt unit whether or not its own TIR bit is set; and writing PCFG with the read
+  start flag clear stops a read (a free-running one included) and empties the read FIFO, which
+  the ARM9 side waits for before its next transfer.
 - `ARQ_DSPTRACE` set in the environment prints the ARM9's DSP register traffic, the DSP's MMIO writes
   and a periodic line with its PC, for debugging only.
 - The DSP is created the first time a title touches 4004300h-400433Fh. It lives beside the machine,

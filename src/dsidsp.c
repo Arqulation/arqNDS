@@ -126,7 +126,7 @@ static bool tracing(void) {
 	return traceOn;
 }
 static unsigned traceReads[16], traceMmio;
-static uint64_t traceSteps, traceSpins, traceFrames, traceLoud;
+static uint64_t traceSteps, traceSpins, traceFrames, traceLoud, traceFifo, traceFifoLoud;
 
 static void spinStop(struct DsiDsp* d) {
 	d->spinning = 0;
@@ -159,7 +159,7 @@ static uint16_t dataRead(void* user, uint16_t address) {
 static void dataWrite(void* user, uint16_t address, uint16_t value) {
 	uint16_t const offset = (uint16_t) (address - busDsp->mmioBase);
 	if (offset < 0x800) {
-		if (tracing() && offset != 0x2C6 && traceMmio < 400) {
+		if (tracing() && (offset != 0x2C6 || traceFifo < 40) && traceMmio < 5000) {
 			++traceMmio;
 			fprintf(stderr, "dsp: mmio W %03X = %04X pc %05X\n", offset, value, busDsp->core.pc);
 		}
@@ -345,7 +345,9 @@ static void btdmpSample(struct DsiDsp* d) {
 		if (d->txCount > 0) {
 			frame[i] = (int16_t) d->txFifo[d->txHead];
 			d->txHead = (d->txHead + 1) & 15;
-			if (--d->txCount == 0 && (d->btdmpTransmit[0] & 0x200)) {
+			if (--d->txCount == 0) {
+				// Emptied: the interrupt unit decides whether it's taken. Nintendo's firmware leaves
+				// the port's own IRQ bit (TIR, 2A0h bit 9) clear and still waits for this.
 				icuSignal(d, DSP_IRQ_BTDMP0);
 			}
 		}
@@ -597,19 +599,9 @@ static void mmioWrite(struct NDS* nds, struct DsiDsp* d, uint16_t offset, uint16
 	case 0xD4:
 		d->apbpConfig = value;
 		return;
-	case 0x184: {
-		uint16_t const start = value & ~d->dmaEnable;
+	case 0x184:
 		d->dmaEnable = value;
-		if (start) {
-			for (int i = 0; i < 8; ++i) {
-				if (start & (1 << i)) {
-					dmaRun(nds, d, i);
-				}
-			}
-			icuSignal(d, DSP_IRQ_DMA);
-		}
 		return;
-	}
 	case 0x18C:
 		d->dmaEnd &= (uint16_t) ~value;
 		return;
@@ -643,6 +635,8 @@ static void mmioWrite(struct NDS* nds, struct DsiDsp* d, uint16_t offset, uint16
 		d->mmioBase = value & 0xFC00;
 		return;
 	case 0x2C6:
+		traceFifo++;
+		traceFifoLoud += value != 0;
 		if (d->txCount < 16) {
 			d->txFifo[(d->txHead + d->txCount) & 15] = value;
 			++d->txCount;
@@ -701,6 +695,11 @@ static void mmioWrite(struct NDS* nds, struct DsiDsp* d, uint16_t offset, uint16
 			break;
 		case 0x1DE:
 			c->control2 = value;
+			if (value & 0x4000) {
+				// The start bit (Nintendo's firmware writes 40C0h) runs the channel's transfer.
+				dmaRun(nds, d, d->dmaChannel & 7);
+				icuSignal(d, DSP_IRQ_DMA);
+			}
 			break;
 		}
 		return;
@@ -848,17 +847,20 @@ static void hostWrite16(struct NDS* nds, struct DsiDsp* d, uint32_t a, uint16_t 
 		return;
 	case 0x08: {
 		bool const wasReset = d->config & CFG_RESET;
-		d->config = v & ~CFG_READ_START;
+		d->config = v;
 		if ((v & CFG_RESET) && !wasReset) {
 			dspReset(d);
 		}
+		d->readCount = 0;
+		d->readHead = 0;
+		d->readLeft = 0;
 		if (v & CFG_READ_START) {
 			static const int lengths[4] = { 1, 8, 16, -1 };
-			d->readCount = 0;
-			d->readHead = 0;
 			d->readLeft = lengths[(v >> 2) & 3];
 			readFill(nds, d);
 		}
+		// Written with the start flag clear, a read (a free-running one above all) stops and its
+		// FIFO empties: firmware stops one that way and then waits for the port to be idle.
 		return;
 	}
 	case 0x10:
@@ -940,9 +942,15 @@ void dsiDspWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	uint32_t const a = address & 0x3C;
 	uint16_t v = (uint16_t) value;
 	if (size == 1) {
-		// A byte merges into the halfword it's in.
+		// A byte merges into the halfword it's in. PCFG's upper byte (interrupt enables and the
+		// memory space) changes nothing else: the read and the reset are in its lower byte.
 		uint16_t const old = a == 0x08 ? d->config : a == 0x04 ? d->address : 0;
 		v = (address & 1) ? (uint16_t) ((old & 0xFF) | (value & 0xFF) << 8) : (uint16_t) ((old & 0xFF00) | (value & 0xFF));
+		if (a == 0x08 && (address & 1)) {
+			spinStop(d);
+			d->config = v;
+			return;
+		}
 	}
 	if (tracing()) {
 		fprintf(stderr, "dsp: W %02X = %04X (size %d) pc %05X run %d\n", a, v, size, d->core.pc, d->running);
@@ -1075,7 +1083,7 @@ void dsiDspRun(struct NDS* nds, int64_t target) {
 			for (int i = 0; i < 14; ++i) {
 				fprintf(stderr, " %u", traceReads[i]);
 			}
-			fprintf(stderr, " st %04X frames %llu loud %llu sndext %04X tx %04X\n", hostStatus(d), (unsigned long long) traceFrames, (unsigned long long) traceLoud, nds->dsi->soundExt, d->btdmpTransmit[0]);
+			fprintf(stderr, " st %04X frames %llu loud %llu fifo %llu/%llu sndext %04X tx %04X\n", hostStatus(d), (unsigned long long) traceFrames, (unsigned long long) traceLoud, (unsigned long long) traceFifo, (unsigned long long) traceFifoLoud, nds->dsi->soundExt, d->btdmpTransmit[0]);
 		}
 	}
 }
