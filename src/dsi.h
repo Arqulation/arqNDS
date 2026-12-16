@@ -266,6 +266,17 @@ void ndsRequestIrq7Ext(struct NDS*, uint32_t flags2);
 uint32_t ndmaRead(struct NDS*, bool arm9, uint32_t offset);
 void ndmaWrite(struct NDS*, bool arm9, uint32_t offset, uint32_t value, uint32_t mask);
 void ndmaTrigger(struct NDS*, bool arm9, int mode);
+// The DSi microphone port (dsimic.c).
+void dsiMicUpdate(struct NDS*);
+void dsiMicEvent(struct NDS*, int64_t when);
+uint16_t dsiMicControl(const struct NDS*);
+void dsiMicWriteControl(struct NDS*, uint16_t value);
+uint32_t dsiMicReadData(struct NDS*);
+bool dsiMicDataRequest(const struct NDS*);
+void dsiMicDestroy(struct NDS*);
+size_t dsiMicStateSize(void);
+void dsiMicStateSave(const struct NDS*, uint8_t* at);
+void dsiMicStateLoad(struct NDS*, const uint8_t* at);
 // Whether an ARM7 device's data request for an NDMA start mode is up right now.
 bool ndmaRequestLevel(struct NDS*, bool arm9, int mode);
 

@@ -580,8 +580,7 @@ bool dsiIo7Read(struct NDS* nds, uint32_t address, int size, uint32_t* value) {
 		}
 	} else if (a >= 0x600 && a < 0x608) {
 		if (ext & (1u << 20)) {
-			// The microphone FIFO stays empty.
-			*value = a < 0x604 ? (dsi->micControl & 0xE00F) | 0x100 : 0;
+			*value = a < 0x604 ? dsiMicControl(nds) : dsiMicReadData(nds) >> ((a & 2) * 8);
 		}
 	} else if (a >= 0x700 && a < 0x702) {
 		if (ext & (1u << 21)) {
@@ -644,7 +643,11 @@ bool dsiIo7Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		}
 	} else if (a >= 0x600 && a < 0x604) {
 		if (ext & (1u << 20)) {
-			dsi->micControl = (dsi->micControl & ~0xE00Fu) | (value & 0xE00F);
+			uint32_t v = value;
+			if (size == 1) {
+				v = a == 0x601 ? (dsi->micControl & 0x00FF) | (value & 0xFF) << 8 : (dsi->micControl & 0xFF00) | (value & 0xFF);
+			}
+			dsiMicWriteControl(nds, (uint16_t) v);
 		}
 	} else if (a >= 0x700 && a < 0x702) {
 		if (ext & (1u << 21)) {
@@ -660,6 +663,7 @@ bool dsiIo7Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 				writable &= 0x00FF;
 			}
 			dsi->soundExt = (uint16_t) ((dsi->soundExt & ~writable) | (v & writable));
+			dsiMicUpdate(nds);
 		}
 	} else if (a >= 0x800 && a < 0xA00) {
 		if (ext & (1u << 18)) {

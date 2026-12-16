@@ -15,18 +15,17 @@ plainly.
 | ARM9 (ARM946E-S) and ARM7 (ARM7TDMI) | Arqulators' shared ARM processor (`cpu/arm`), built twice with each one's bus. The ARM9 has its CP15: the protection unit, both TCMs, and the caches' tags for their timing. In DSi mode the ARM9 can run at twice the clock |
 | Fast mode | A recompiler for both processors (`src/cpu/`), with backends for x86-64, 64-bit ARM and 32-bit ARM (ARMv7), run a few hundred cycles at a time |
 | 2D engines | Both engines: text, affine and bitmap backgrounds, OBJs, windows, blending, mosaic, master brightness, VRAM display and display capture. Lines can be drawn on threads of their own |
-| 3D | The geometry engine (matrices, lighting, clipping, the FIFO and its timing) and a rasterizer with textures, toon and highlight shading, fog, edge marking, alpha blending and shadow polygons. A frame can render on a thread of its own |
+| 3D | The geometry engine (matrices, lighting, clipping, the FIFO and its timing) and a rasterizer with textures, toon and highlight shading, fog, edge marking, anti-aliasing, alpha blending and shadow polygons. A frame can render on a thread of its own |
 | Sound | The 16 channels (PCM8, PCM16, IMA-ADPCM, PSG and noise), the mixer and both capture units, at 32,768 Hz |
 | Game cards | KEY1 and KEY2 encryption, saves on EEPROM, FLASH or FRAM (the chip and its size found from what the game does), NAND cards, and the infrared port's prefix (the cards' sensors read as still) |
 | Homebrew | Homebrew made for flashcards gets arqNDS's own DLDI driver as it loads, which reads and writes an SD card image over the card bus |
 | The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the microphone (sound the frontend gives), the power manager and the firmware |
-| GBA slot | Empty, reading back what an empty slot does at each access time; a Rumble Pak, whose motor the frontend's controller follows; a GBA cartridge, its ROM with its SRAM or FLASH save, for DS games that read one; or the Guitar Grip |
+| GBA slot | Empty, reading back what an empty slot does at each access time; a Rumble Pak, whose motor the frontend's controller follows; a GBA cartridge, its ROM with its SRAM, FLASH or EEPROM save, for DS games that read one; the Guitar Grip; the Memory Expansion Pak; the Paddle; or the Piano |
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
-| DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, or a picture the frontend gives), the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
+| DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: the DSi's own microphone registers, the
-3D engine's anti-aliasing, wifi with other consoles (local play between two emulators, or the
-internet) and the DSi's newer wifi.
+Not there yet: wifi with other consoles (local play between two emulators, or the internet), the
+DSi's newer wifi, the DSP's microphone input, and anti-aliasing in the Vulkan and OpenGL renderers.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -115,10 +114,11 @@ has their own.
 
 A GBA cartridge for the GBA slot is a `.gba` file named as the game, in the game's folder (for
 `Game.nds` or `Game.zip`, `Game.gba`), with its save beside it as `Game.gba.sav`. The DS game sees
-the cartridge and its save as they are; what it writes to the save stays in the running console and
-is not written back to the file. With the Guitar Grip in, L2, L, R and R2 are its green, red,
+the cartridge and its save as they are; what it writes to the save goes back to the file a second
+after it stops writing, and when the game is closed. With the Guitar Grip in, L2, L, R and R2 are its green, red,
 yellow and blue frets, so the DS's L and R, the screen swap and R2's touch are off; R3 still
-touches.
+touches. The Paddle turns with the left stick or a mouse, and the Piano's keys are a keyboard's
+Z S X D C V G B H N J M and comma, from the low C to the high C.
 
 DSi titles (DSiware, and game cards made only for the DSi) run in DSi mode; everything else runs as
 on a DS. The game's save is `<game>.sav` in the frontend's save folder (a DSi title's private save
@@ -136,10 +136,10 @@ game is closed.
 | A mouse or touchscreen | Touches the bottom screen where it points |
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
-what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge or the Guitar Grip) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
+what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, the gap between them, the picture's shape and its rotation, and Texture Upscaling (Scale2x, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
-microphone, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
+microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to

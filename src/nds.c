@@ -88,6 +88,7 @@ void ndsDestroy(struct NDS* nds) {
 	gpu3dDestroy(nds->gpu3d);
 	spuDestroy(nds->spu);
 	dsiDspDestroy(nds);
+	dsiMicDestroy(nds);
 	if (nds->dsi) {
 		free(nds->dsi->nand);
 		free(nds->dsi->nandOldSlot);
@@ -169,6 +170,15 @@ bool ndsSetSave(struct NDS* nds, int which, const uint8_t* data, size_t size) {
 }
 
 uint8_t* ndsGetSave(struct NDS* nds, int which, size_t* size) {
+	if (which == NDS_SAVE_GBA) {
+		const struct GbaCart* gba = nds->gba;
+		uint8_t* copy = gba && gba->saveSize ? malloc(gba->saveSize) : NULL;
+		if (copy) {
+			memcpy(copy, gba->save, gba->saveSize);
+		}
+		*size = copy ? gba->saveSize : 0;
+		return copy;
+	}
 	if (!nds->cart || (which != NDS_SAVE_GAME && which != NDS_SAVE_PRIVATE)) {
 		return NULL;
 	}
@@ -188,7 +198,7 @@ uint8_t* ndsGetSave(struct NDS* nds, int which, size_t* size) {
 }
 
 uint32_t ndsSaveWrites(const struct NDS* nds) {
-	return (nds->cart ? nds->cart->saveWrites : 0) + (nds->dsi ? nds->dsi->nandWrites : 0);
+	return (nds->cart ? nds->cart->saveWrites : 0) + (nds->dsi ? nds->dsi->nandWrites : 0) + slot2SaveWrites(nds);
 }
 
 static void nextEvent(struct NDS* nds) {
@@ -375,6 +385,7 @@ static void reset(struct NDS* nds, bool powerOn) {
 	if (nds->dsi) {
 		dsiReset(nds);
 		dsiDspDestroy(nds);
+		dsiMicDestroy(nds);
 	}
 	memset(nds->vram, 0, SIZE_VRAM);
 	for (int i = 0; i < EV_COUNT; ++i) {
@@ -661,6 +672,9 @@ static void runEvents(struct NDS* nds) {
 			break;
 		case EV_CAMERA:
 			cameraEvent(nds);
+			break;
+		case EV_MIC:
+			dsiMicEvent(nds, when);
 			break;
 		case EV_WIFI:
 			wifiEvent(nds, when);

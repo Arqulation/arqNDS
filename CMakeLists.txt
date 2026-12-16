@@ -29,6 +29,7 @@ add_library(arq_nds STATIC
 	src/dsi.c
 	src/dsiboot.c
 	src/dsidsp.c
+	src/dsimic.c
 	src/dsp/teak.c
 	src/gpu3d.c
 	src/io.c

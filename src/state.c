@@ -56,7 +56,7 @@ struct StateHeader {
 	uint8_t extras;
 };
 
-enum { EXTRA_SOUND_HISTORY = 1, EXTRA_SOLAR = 2, EXTRA_DSP = 4 };
+enum { EXTRA_SOUND_HISTORY = 1, EXTRA_SOLAR = 2, EXTRA_DSP = 4, EXTRA_EEPROM = 8, EXTRA_MEMORY = 16, EXTRA_DSI_MIC = 32 };
 
 static uint32_t layout(void) {
 	// FNV-1a over the sizes and places of what is copied as it is.
@@ -182,6 +182,15 @@ static uint64_t bodySize(const struct StateHeader* h, bool cart) {
 	if (h->extras & EXTRA_DSP) {
 		size += sizeof(struct DsiDsp);
 	}
+	if (h->extras & EXTRA_EEPROM) {
+		size += slot2EepromBytes();
+	}
+	if (h->extras & EXTRA_MEMORY) {
+		size += SLOT2_MEMORY_SIZE;
+	}
+	if (h->extras & EXTRA_DSI_MIC) {
+		size += dsiMicStateSize();
+	}
 	return size;
 }
 
@@ -198,7 +207,9 @@ static void header(struct NDS* nds, struct StateHeader* h) {
 	h->dsiMode = nds->dsiMode;
 	h->fast = nds->jit != NULL;
 	h->gbaCart = nds->gba != NULL;
-	h->extras = EXTRA_SOUND_HISTORY | (nds->gba ? EXTRA_SOLAR : 0) | (nds->dsiMode && dsiDspStateSize(nds) ? EXTRA_DSP : 0);
+	h->extras = EXTRA_SOUND_HISTORY | (nds->gba ? EXTRA_SOLAR : 0) | (nds->dsiMode && dsiDspStateSize(nds) ? EXTRA_DSP : 0)
+	    | (slot2HasEeprom(nds) ? EXTRA_EEPROM : 0) | (nds->slot2 == NDS_SLOT2_MEMORY && nds->gba ? EXTRA_MEMORY : 0)
+	    | (nds->dsiMode ? EXTRA_DSI_MIC : 0);
 	h->size = sizeof(*h) + bodySize(h, nds->cart != NULL);
 }
 
@@ -293,6 +304,18 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 		dsiDspStateSave(nds, at);
 		at += sizeof(struct DsiDsp);
 	}
+	if (h.extras & EXTRA_EEPROM) {
+		slot2EepromSave(nds, at);
+		at += slot2EepromBytes();
+	}
+	if (h.extras & EXTRA_MEMORY) {
+		slot2MemorySave(nds, at);
+		at += SLOT2_MEMORY_SIZE;
+	}
+	if (h.extras & EXTRA_DSI_MIC) {
+		dsiMicStateSave(nds, at);
+		at += dsiMicStateSize();
+	}
 	gpu3dStateSave(nds, gpu3dAt);
 	return true;
 }
@@ -324,8 +347,9 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (memcmp(h.magic, "arqNDS", 7) || h.version != STATE_VERSION || h.layout != layout() || h.size > size
 	    || h.size != sizeof(h) + bodySize(&h, cart != NULL) || h.gameCode != now.gameCode || h.headerCrc != now.headerCrc
 	    || h.romSize != now.romSize || h.dsiMode != nds->dsiMode || h.nandCardSize != nandCardBytes(cart)
-	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~(EXTRA_SOUND_HISTORY | EXTRA_SOLAR | EXTRA_DSP))
-	    || ((h.extras & EXTRA_SOLAR) && !h.gbaCart) || ((h.extras & EXTRA_DSP) && !h.dsiMode)) {
+	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~(EXTRA_SOUND_HISTORY | EXTRA_SOLAR | EXTRA_DSP | EXTRA_EEPROM | EXTRA_MEMORY | EXTRA_DSI_MIC))
+	    || ((h.extras & EXTRA_SOLAR) && !h.gbaCart) || ((h.extras & EXTRA_DSP) && !h.dsiMode) || ((h.extras & EXTRA_EEPROM) && !h.gbaCart)
+	    || !(h.extras & EXTRA_MEMORY) != !(nds->slot2 == NDS_SLOT2_MEMORY && nds->gba) || ((h.extras & EXTRA_DSI_MIC) && !h.dsiMode)) {
 		return false;
 	}
 	const uint8_t* const body = state + sizeof(h);
@@ -337,6 +361,9 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	const uint8_t* const historyAt = gbaAt + (h.gbaCart ? slot2StateBytes() : 0);
 	const uint8_t* const solarAt = historyAt + ((h.extras & EXTRA_SOUND_HISTORY) ? spuHistorySize() : 0);
 	const uint8_t* const dspAt = solarAt + ((h.extras & EXTRA_SOLAR) ? slot2SensorBytes() : 0);
+	const uint8_t* const eepromAt = dspAt + ((h.extras & EXTRA_DSP) ? sizeof(struct DsiDsp) : 0);
+	const uint8_t* const memoryAt = eepromAt + ((h.extras & EXTRA_EEPROM) ? slot2EepromBytes() : 0);
+	const uint8_t* const micAt = memoryAt + ((h.extras & EXTRA_MEMORY) ? SLOT2_MEMORY_SIZE : 0);
 	if (h.dsiMode) {
 		uint32_t const sectors = nds->dsi->nandSize / SECTOR;
 		for (uint32_t i = 0; i < h.sectors; ++i) {
@@ -436,9 +463,14 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	spuHistoryLoad(nds, (h.extras & EXTRA_SOUND_HISTORY) ? historyAt : NULL);
 	if (nds->gba) {
 		slot2SensorLoad(nds, (h.extras & EXTRA_SOLAR) ? solarAt : NULL);
+		slot2EepromLoad(nds, (h.extras & EXTRA_EEPROM) ? eepromAt : NULL);
+		if (h.extras & EXTRA_MEMORY) {
+			slot2MemoryLoad(nds, memoryAt);
+		}
 	}
 	if (nds->dsiMode) {
 		dsiDspStateLoad(nds, (h.extras & EXTRA_DSP) ? dspAt : NULL);
+		dsiMicStateLoad(nds, (h.extras & EXTRA_DSI_MIC) ? micAt : NULL);
 	}
 	if (cart) {
 		uint8_t* rom = cart->rom;

@@ -39,10 +39,9 @@ server side first.
 - Bring the README's "Not there yet" list up to date.
 - Package 1.0 the way arqGBA 2.2 was done.
 
-## Smaller gaps
+## Smaller gaps: done
 
-- GBA slot: Memory Expansion Pak, Paddle and Piano.
-- GBA cartridges that save to EEPROM.
-- Writing a GBA cartridge's save back to its file (it stays in memory now).
-- The 3D engine's anti-aliasing.
-- The DSi's own microphone registers and its newer wifi.
+The GBA slot's Memory Expansion Pak, Paddle and Piano; GBA cartridges that save to EEPROM, and GBA
+saves written back to their files; the 3D engine's anti-aliasing (in the software renderer); the
+DSi's microphone port; and the frontend's camera for the DSi's cameras. Left: the DSP's microphone
+input, and anti-aliasing in the Vulkan and OpenGL renderers.

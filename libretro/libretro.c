@@ -76,9 +76,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What is in the GBA slot for DS games. A Rumble Pak shakes the controller when a game that knows it "
 		"switches its motor. A GBA Cartridge is the .gba file named as the game, in its folder (with its "
 		"save beside it as .gba.sav), for games that read one. The Guitar Grip's frets are L2, L, R and R2. "
+		"The Memory Expansion Pak is the web browser's extra memory. The Paddle turns with the left stick or "
+		"the mouse. The Piano's keys are a keyboard's Z S X D C V G B H N J M and comma, low C to high C. "
 		"Applies on Restart.",
 		NULL, "system",
-		{ { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { "gba", "GBA Cartridge" }, { "guitar", "Guitar Grip" }, { NULL, NULL } },
+		{ { "empty", "Empty" }, { "rumble", "Rumble Pak" }, { "gba", "GBA Cartridge" }, { "guitar", "Guitar Grip" },
+			{ "memory", "Memory Expansion Pak" }, { "paddle", "Paddle" }, { "piano", "Piano" }, { NULL, NULL } },
 		"empty" },
 	{ "arq_nds_clock", "Clock Start", NULL,
 		"Where the console's clock starts when a game loads or restarts: the Host's Time, or Fixed at midnight "
@@ -174,6 +177,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What the console's microphone hears. Holding L3 blows into it, for games that ask for a breath. Host "
 		"Microphone also passes on the frontend's microphone, for games that listen for words or sounds.",
 		NULL, "input", { { "button", "L3 Only" }, { "host", "Host Microphone" }, { NULL, NULL } }, "button" },
+	{ "arq_nds_camera", "Cameras", NULL,
+		"What a DSi's two cameras see: a Test Picture, or the frontend's camera (both cameras see it), for "
+		"games played on a DSi that take photos.",
+		NULL, "input", { { "test", "Test Picture" }, { "host", "Host Camera" }, { NULL, NULL } }, "test" },
 	{ "arq_nds_lid", "Lid Button Combo (L3+R3)", NULL,
 		"Press L3 and R3 together to close the console's lid, and again to open it, or hold them to keep it "
 		"closed. Most games sleep while it's closed and wake when it opens; the screens are black meanwhile.",
@@ -271,17 +278,18 @@ static bool skipAfter(int run) {
 }
 
 // The GBA slot, as the option has it; a GBA cartridge is <game>.gba beside the game.
-static bool guitar;
+static bool guitar, paddle, piano;
 static char gbaPath[4096];
+static char gbaSavePath[4096];
 
 static void insertSlot2(void) {
 	guitar = optionIs(environ_cb, "arq_nds_slot2", "guitar");
+	paddle = optionIs(environ_cb, "arq_nds_slot2", "paddle");
+	piano = optionIs(environ_cb, "arq_nds_slot2", "piano");
 	if (optionIs(environ_cb, "arq_nds_slot2", "gba")) {
 		size_t size = 0, saveSize = 0;
 		uint8_t* rom = gbaPath[0] ? arqReadFile(gbaPath, &size) : NULL;
-		char savePath[sizeof(gbaPath) + 8];
-		snprintf(savePath, sizeof(savePath), "%s.sav", gbaPath);
-		uint8_t* save = rom ? arqReadFile(savePath, &saveSize) : NULL;
+		uint8_t* save = rom ? arqReadFile(gbaSavePath, &saveSize) : NULL;
 		bool const in = rom && ndsSetGbaCart(nds, rom, size, save, saveSize);
 		free(rom);
 		free(save);
@@ -293,7 +301,9 @@ static void insertSlot2(void) {
 		}
 		return;
 	}
-	ndsSetSlot2(nds, optionIs(environ_cb, "arq_nds_slot2", "rumble") ? NDS_SLOT2_RUMBLE : guitar ? NDS_SLOT2_GUITAR : NDS_SLOT2_EMPTY);
+	ndsSetSlot2(nds, optionIs(environ_cb, "arq_nds_slot2", "rumble") ? NDS_SLOT2_RUMBLE : guitar ? NDS_SLOT2_GUITAR
+	    : optionIs(environ_cb, "arq_nds_slot2", "memory") ? NDS_SLOT2_MEMORY : paddle ? NDS_SLOT2_PADDLE : piano ? NDS_SLOT2_PIANO
+	    : NDS_SLOT2_EMPTY);
 }
 
 static void gbaPathFor(const char* gamePath) {
@@ -305,6 +315,7 @@ static void gbaPathFor(const char* gamePath) {
 	const char* dot = strrchr(gamePath, '.');
 	size_t const length = dot && (!slash || dot > slash) ? (size_t) (dot - gamePath) : strlen(gamePath);
 	snprintf(gbaPath, sizeof(gbaPath), "%.*s.gba", (int) length, gamePath);
+	snprintf(gbaSavePath, sizeof(gbaSavePath), "%.*s.gba.sav", (int) length, gamePath);
 }
 
 // The controller's rumble, on while the Rumble Pak's motor switched during the frame.
@@ -340,6 +351,61 @@ static void micOpen(void) {
 		micInterface.close_mic(mic);
 		mic = NULL;
 	}
+}
+
+// The frontend's camera, for both of a DSi's cameras: its newest frame, given to the machine before
+// the next frame runs.
+static struct retro_camera_callback camera;
+static bool cameraAvailable, cameraRunning, cameraFresh;
+static uint32_t* cameraPixels;
+static unsigned cameraWidth, cameraHeight;
+
+static void cameraFrame(const uint32_t* buffer, unsigned width, unsigned height, size_t pitch) {
+	if (!buffer || !width || !height || width > 4096 || height > 4096) {
+		return;
+	}
+	if (width != cameraWidth || height != cameraHeight) {
+		uint32_t* grown = realloc(cameraPixels, (size_t) width * height * sizeof(uint32_t));
+		if (!grown) {
+			return;
+		}
+		cameraPixels = grown;
+		cameraWidth = width;
+		cameraHeight = height;
+	}
+	for (unsigned y = 0; y < height; ++y) {
+		memcpy(cameraPixels + (size_t) y * width, (const uint8_t*) buffer + y * pitch, width * sizeof(uint32_t));
+	}
+	cameraFresh = true;
+}
+
+static void cameraUpdate(void) {
+	bool const want = cameraAvailable && nds->dsiMode && optionIs(environ_cb, "arq_nds_camera", "host");
+	if (want && !cameraRunning && camera.start) {
+		cameraRunning = camera.start();
+	} else if (!want && cameraRunning) {
+		if (camera.stop) {
+			camera.stop();
+		}
+		cameraRunning = false;
+		dsiSetCameraImage(nds, 0, NULL, 0, 0);
+		dsiSetCameraImage(nds, 1, NULL, 0, 0);
+	}
+	if (cameraRunning && cameraFresh) {
+		cameraFresh = false;
+		dsiSetCameraImage(nds, 0, cameraPixels, (int) cameraWidth, (int) cameraHeight);
+		dsiSetCameraImage(nds, 1, cameraPixels, (int) cameraWidth, (int) cameraHeight);
+	}
+}
+
+static void cameraClose(void) {
+	if (cameraRunning && camera.stop) {
+		camera.stop();
+	}
+	cameraRunning = cameraFresh = false;
+	free(cameraPixels);
+	cameraPixels = NULL;
+	cameraWidth = cameraHeight = 0;
 }
 
 static void micClose(void) {
@@ -1013,7 +1079,7 @@ static void compose(void) {
 static char savePaths[2][4096];
 // The homebrew SD card's image, which all homebrew shares as it would a flashcard's card.
 static char sdPath[4096];
-static uint32_t saveSeen, saveWritten;
+static uint32_t saveSeen, saveWritten, gbaSaveWritten;
 static int saveQuiet;
 
 static void writeFile(const char* path, const uint8_t* data, size_t size) {
@@ -1041,6 +1107,16 @@ static void writeSaves(void) {
 		}
 		free(data);
 	}
+	// The GBA cartridge's backup goes back beside it, once the game has changed it.
+	if (nds->gba && slot2SaveWrites(nds) != gbaSaveWritten) {
+		size_t size = 0;
+		uint8_t* data = ndsGetSave(nds, NDS_SAVE_GBA, &size);
+		if (data && size) {
+			writeFile(gbaSavePath, data, size);
+		}
+		free(data);
+	}
+	gbaSaveWritten = slot2SaveWrites(nds);
 	saveWritten = ndsSaveWrites(nds);
 }
 
@@ -1184,8 +1260,10 @@ static uint8_t* readGame(const char* path, size_t* size) {
 // with Analog is the same pad, for RetroArch's netplay, which carries the sticks only for that.
 static void describeInput(void) {
 #define D(id, text) { port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, text }
-	enum { EACH = 18 };
+	enum { EACH = 19 };
 	static struct retro_input_descriptor pads[PLAYERS_MOST * EACH + 1];
+	// The left stick's x only with the Paddle.
+	unsigned const used = paddle ? EACH : EACH - 1;
 	for (unsigned port = 0; port < PLAYERS_MOST; ++port) {
 		struct retro_input_descriptor const each[EACH] = {
 			D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
@@ -1194,11 +1272,12 @@ static void describeInput(void) {
 			D(R3, "Touch at the Cursor"), D(L3, "Blow into the Microphone"),
 			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
 			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
+			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Paddle" },
 		};
-		memcpy(pads + port * EACH, each, sizeof(each));
+		memcpy(pads + port * used, each, used * sizeof(each[0]));
 	}
 #undef D
-	memset(&pads[PLAYERS_MOST * EACH], 0, sizeof(pads[0]));
+	memset(&pads[PLAYERS_MOST * used], 0, sizeof(pads[0]));
 	environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) pads);
 	static const struct retro_controller_description types[] = {
 		{ "RetroPad", RETRO_DEVICE_JOYPAD },
@@ -1305,6 +1384,12 @@ bool retro_load_game(const struct retro_game_info* game) {
 		if (!environ_cb(RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE, &micInterface)) {
 			memset(&micInterface, 0, sizeof(micInterface));
 		}
+		memset(&camera, 0, sizeof(camera));
+		camera.caps = 1u << RETRO_CAMERA_BUFFER_RAW_FRAMEBUFFER;
+		camera.width = 640;
+		camera.height = 480;
+		camera.frame_raw_framebuffer = cameraFrame;
+		cameraAvailable = environ_cb(RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE, &camera) && camera.start;
 	}
 	bool const systemOk = nds && ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf);
 	bool ok = systemOk && ndsLoadGame(nds, rom, nr);
@@ -1380,6 +1465,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	start();
 	saveSeen = saveWritten = ndsSaveWrites(nds);
+	gbaSaveWritten = slot2SaveWrites(nds);
 	saveQuiet = 0;
 	readLayout();
 	swapped = false;
@@ -1426,6 +1512,7 @@ void retro_unload_game(void) {
 	}
 	rumbling = false;
 	micClose();
+	cameraClose();
 	if (frameSkip < 0) {
 		struct retro_audio_buffer_status_callback status = { NULL };
 		environ_cb(RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK, &status);
@@ -1454,6 +1541,7 @@ void retro_reset(void) {
 		start();
 		rumbleSeen = 0;
 		saveSeen = saveWritten = ndsSaveWrites(nds);
+		gbaSaveWritten = slot2SaveWrites(nds);
 	}
 }
 
@@ -1502,6 +1590,28 @@ void retro_run(void) {
 		ndsSetGuitarFrets(nds, (held(RETRO_DEVICE_ID_JOYPAD_L2) ? 1u : 0) | (held(RETRO_DEVICE_ID_JOYPAD_L) ? 2u : 0)
 		                           | (held(RETRO_DEVICE_ID_JOYPAD_R) ? 4u : 0) | (held(RETRO_DEVICE_ID_JOYPAD_R2) ? 8u : 0));
 	}
+	if (paddle) {
+		// The left stick turns it up to 48 steps a frame (about two thirds of a turn a second), the
+		// mouse 4 steps a pixel.
+		int steps = 0;
+		for (unsigned port = 0; port < players; ++port) {
+			steps += input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X) * 48 / 32768;
+			steps += input_state_cb(port, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X) * 4;
+		}
+		ndsMovePaddle(nds, steps);
+	}
+	if (piano) {
+		// A keyboard's two rows, as trackers lay out an octave.
+		static const unsigned pianoKeys[13] = { RETROK_z, RETROK_s, RETROK_x, RETROK_d, RETROK_c, RETROK_v, RETROK_g, RETROK_b,
+			RETROK_h, RETROK_n, RETROK_j, RETROK_m, RETROK_COMMA };
+		unsigned held13 = 0;
+		for (int i = 0; i < 13; ++i) {
+			if (input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, pianoKeys[i])) {
+				held13 |= 1u << i;
+			}
+		}
+		ndsSetPianoKeys(nds, held13);
+	}
 	if (held(RETRO_DEVICE_ID_JOYPAD_X)) {
 		ext &= ~1u;
 	}
@@ -1527,6 +1637,7 @@ void retro_run(void) {
 	ndsSetLid(nds, lidClosed);
 	ndsSetTouch(nds, touching, tx, ty);
 	micOpen();
+	cameraUpdate();
 	feedMicrophone(held(RETRO_DEVICE_ID_JOYPAD_L3) && !lidCombo);
 	// Frames the frontend shows no one (bit 0 of GET_AUDIO_VIDEO_ENABLE off: run-ahead's, netplay's
 	// replays) are left undrawn like Frame Skip's. Their sound goes only where the frontend wants it.

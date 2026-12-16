@@ -46,7 +46,10 @@
 //   --sd FILE              the SD card for homebrew with a DLDI stub, made blank if there is none
 //   --sunlight N           the light (0-10) on the solar sensor of a GBA cartridge (--gba) that has one
 //   --guitar FRETS         the Guitar Grip in the GBA slot, its frets (bits 0-3 green, red, yellow, blue) held
-//   --gba FILE             a GBA cartridge in the GBA slot, with FILE.sav as its save if there is one
+//   --memory-pak           the Memory Expansion Pak in the GBA slot
+//   --paddle STEPS         the Paddle in the GBA slot, turned STEPS (of 4096 a turn) each frame
+//   --piano KEYS           the Piano in the GBA slot, its keys (bit 0 low C ... bit 12 high C) held
+//   --gba FILE             a GBA cartridge in the GBA slot, with FILE.sav as its save (written back if changed)
 //   --cheat "CODES"        an Action Replay DS cheat (lines of two hex words), given again for more
 //   --owner "NAME:C:M:D"   the owner's nickname, favorite color (0-15), birthday month and day in the
 //                          console's settings (an empty or -1 field keeps the firmware's)
@@ -233,6 +236,8 @@ int main(int argc, char** argv) {
 	const char* gbaFile = NULL;
 	const char* sdFile = NULL;
 	int guitarFrets = -1;
+	int paddleSteps = 0, pianoKeys = -1;
+	bool memoryPak = false, paddle = false;
 	int sunlight = 0;
 	long timeFrom = 0;
 	int frameSkip = 0;
@@ -316,6 +321,13 @@ int main(int argc, char** argv) {
 			scale = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
 			language = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--memory-pak")) {
+			memoryPak = true;
+		} else if (!strcmp(argv[i], "--paddle") && i + 1 < argc) {
+			paddle = true;
+			paddleSteps = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--piano") && i + 1 < argc) {
+			pianoKeys = (int) strtol(argv[++i], NULL, 0);
 		} else if (!strcmp(argv[i], "--rumble")) {
 			rumble = true;
 		} else if (!strcmp(argv[i], "--sd") && i + 1 < argc) {
@@ -363,9 +375,13 @@ int main(int argc, char** argv) {
 		spuSetInterpolation(nds, interpolation);
 		ndsSetLanguage(nds, language);
 		ndsSetOwner(nds, &owner);
-		ndsSetSlot2(nds, rumble ? NDS_SLOT2_RUMBLE : guitarFrets >= 0 ? NDS_SLOT2_GUITAR : NDS_SLOT2_EMPTY);
+		ndsSetSlot2(nds, rumble ? NDS_SLOT2_RUMBLE : guitarFrets >= 0 ? NDS_SLOT2_GUITAR : memoryPak ? NDS_SLOT2_MEMORY
+		    : paddle ? NDS_SLOT2_PADDLE : pianoKeys >= 0 ? NDS_SLOT2_PIANO : NDS_SLOT2_EMPTY);
 		if (guitarFrets >= 0) {
 			ndsSetGuitarFrets(nds, (unsigned) guitarFrets);
+		}
+		if (pianoKeys >= 0) {
+			ndsSetPianoKeys(nds, (unsigned) pianoKeys);
 		}
 		if (gbaFile) {
 			size_t gn = 0, sn = 0;
@@ -579,6 +595,9 @@ int main(int argc, char** argv) {
 			}
 			ndsSetMicrophone(nds, noise, 600);
 		}
+		if (paddle) {
+			ndsMovePaddle(nds, paddleSteps);
+		}
 		if (times && f == (timeFrom > first ? timeFrom : first)) {
 			threadStart = clockMilliseconds(CLOCK_THREAD_CPUTIME_ID);
 			processStart = clockMilliseconds(CLOCK_PROCESS_CPUTIME_ID);
@@ -629,6 +648,18 @@ int main(int argc, char** argv) {
 		if (every && prefix && (f + 1) % every == 0 && drawn) {
 			writePpm(nds, prefix, (unsigned) (f + 1));
 		}
+	}
+	if (gbaFile && slot2SaveWrites(nds)) {
+		char savePath[4096];
+		snprintf(savePath, sizeof(savePath), "%s.sav", gbaFile);
+		size_t size;
+		uint8_t* save = ndsGetSave(nds, NDS_SAVE_GBA, &size);
+		FILE* f = save ? fopen(savePath, "wb") : NULL;
+		if (f) {
+			fwrite(save, 1, size, f);
+			fclose(f);
+		}
+		free(save);
 	}
 	for (int which = 0; which < 2; ++which) {
 		size_t size;

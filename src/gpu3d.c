@@ -291,6 +291,12 @@ struct Gpu3D {
 	uint8_t transId[192][256];
 	uint8_t flags[192][256];
 	uint8_t stencil[192][256];
+	// Anti-aliasing: each pixel's coverage by the opaque polygon drawn there (31 all of it), and the
+	// layer under it, which its edge blends with: what the pixel showed before that polygon, or a
+	// later polygon drawn behind it but in front of that (a neighbor in the same mesh), and its depth.
+	uint8_t coverage[192][256];
+	uint32_t below[192][256];
+	uint32_t belowDepth[192][256];
 	// Frames go into frame and frame2 in turn (target: the one drawn last), so one is drawn while the
 	// 2D engines' lines show the other; out is the one being drawn. Before a frame goes into one, the
 	// lines that show it, those queued before the last frame started (queuedAtFlip), are drawn.
@@ -2259,6 +2265,11 @@ struct Span {
 	int32_t x;
 	bool vertical;
 	double iw, r, g, b, s, t, depth;
+	// For anti-aliasing: where the edge crosses the line exactly, and for an x-major edge the pixels
+	// it passes on the line.
+	double ex;
+	bool xMajor;
+	int32_t runMin, runMax;
 };
 
 // Four 32-bit lanes (SSE2, NEON).
@@ -2402,7 +2413,10 @@ static inline int32_t wDepth(double w) {
 static void edgeAt(const struct Vertex* a, const struct Vertex* b, const struct EdgeEnd* ea, const struct EdgeEnd* eb, int y, struct Span* out) {
 	double const dy = (double) (b->sy - a->sy);
 	double const f = dy != 0 ? (double) (y - a->sy) / dy : 0.0;
-	out->x = (int32_t) (a->sx + (b->sx - a->sx) * f + 0.5);
+	out->ex = a->sx + (b->sx - a->sx) * f;
+	out->x = (int32_t) (out->ex + 0.5);
+	out->xMajor = false;
+	out->runMin = out->runMax = out->x;
 	out->vertical = a != b && a->sx == b->sx;
 	out->iw = ea->iw + (eb->iw - ea->iw) * f;
 	out->r = ea->r + (eb->r - ea->r) * f;
@@ -2515,6 +2529,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				continue;
 			}
 			int const dx = b->sx - a->sx, dy = b->sy - a->sy;
+			int runMin = 0, runMax = -1;
 			if (dy != 0 && (dx > dy || dx < -dy) && y < y1) {
 				const struct Vertex* lo = a->sy < b->sy ? a : b;
 				const struct Vertex* hi = a->sy < b->sy ? b : a;
@@ -2524,6 +2539,8 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				int const cmin = c0 < c1 ? c0 : c1, cmax = c0 < c1 ? c1 : c0;
 				coverMin = cmin < coverMin ? cmin : coverMin;
 				coverMax = cmax > coverMax ? cmax : coverMax;
+				runMin = cmin;
+				runMax = cmax;
 			}
 			const struct EdgeEnd* ea = &ends[i];
 			const struct EdgeEnd* eb = &ends[next];
@@ -2532,6 +2549,11 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				edgeAt(b, b, eb, eb, y, &spans[found++]);
 			} else {
 				edgeAt(a, b, ea, eb, y, &spans[found++]);
+				if (runMax >= runMin) {
+					spans[found - 1].xMajor = true;
+					spans[found - 1].runMin = runMin;
+					spans[found - 1].runMax = runMax;
+				}
 			}
 		}
 		if (found == 0) {
@@ -2633,8 +2655,12 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		// The pixels that pass the depth and stencil tests, then their colors and texture
 		// coordinates two at a time, their texels, their blending four at a time, and the writes.
 		int at[258], drawn = 0;
-		bool edges[258];
+		bool edges[258], unders[258];
 		int x = x0;
+		// With anti-aliasing, an opaque polygon's pixel behind an edge pixel but in front of the layer
+		// under it goes into that layer instead (unders), so a mesh's edges blend with their neighbors
+		// rather than with what is behind the mesh.
+		bool const under = (d3 & 0x10) && !p->translucent && !wire && mode != 3;
 		// Four at a time where the test is the plain or the equal depth test alone.
 		if (!wire && mode != 3) {
 			i32x4 const lx = { left.x, left.x, left.x, left.x }, rx2 = { right.x, right.x, right.x, right.x };
@@ -2645,11 +2671,18 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				i32x4 const old = load4i((const int32_t*) &g->depthBuf[y][x]);
 				i32x4 const pass = depthEqual ? (i32x4) (d + 0x200 >= old) & (i32x4) (d <= old + 0x200) : (i32x4) (d < old);
 				i32x4 const edge = (i32x4) (xs <= lx) | (i32x4) (xs >= rx2);
+				i32x4 beneath = { 0, 0, 0, 0 };
+				if (under) {
+					for (int i = 0; i < 4; ++i) {
+						beneath[i] = !pass[i] && g->coverage[y][x + i] < 31 && (uint32_t) d[i] < g->belowDepth[y][x + i] ? -1 : 0;
+					}
+				}
 				// Every pixel is written and those that pass are kept, without branches.
 				for (int i = 0; i < 4; ++i) {
 					edges[drawn] = rowEdge || edge[i];
+					unders[drawn] = beneath[i] != 0;
 					at[drawn] = x + i;
-					drawn -= pass[i];
+					drawn -= pass[i] | beneath[i];
 				}
 			}
 		}
@@ -2679,15 +2712,52 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 					continue;
 				}
 			} else if (!pass) {
+				if (under && g->coverage[y][x] < 31 && depth < g->belowDepth[y][x]) {
+					edges[drawn] = edge;
+					unders[drawn] = true;
+					at[drawn++] = x;
+				}
 				continue;
 			}
 			edges[drawn] = edge;
+			unders[drawn] = false;
 			at[drawn++] = x;
 		}
 		if (!drawn) {
 			continue;
 		}
 		at[drawn] = at[drawn - 1];
+		// Anti-aliasing (DISP3DCNT bit 4), for opaque polygons: how much of each pixel the polygon
+		// covers, from 1 to 31 (all of it) in 32nds. Beside an edge that moves a pixel or less a line,
+		// the share of the pixel on the polygon's side of where it crosses the line; along an x-major
+		// edge's pixels on the line, rising from the outside in.
+		uint8_t covs[258];
+		bool const aa = (d3 & 0x10) && !p->translucent && !wire && mode != 3;
+		if (aa) {
+			for (int k = 0; k < drawn; ++k) {
+				int const px = at[k];
+				double c = 1;
+				if (left.xMajor) {
+					if (px >= left.runMin && px <= left.runMax) {
+						c = (double) (px - left.runMin + 1) / (left.runMax - left.runMin + 2);
+					}
+				} else {
+					double const l = px + 1 - left.ex;
+					c = l < c ? l : c;
+				}
+				if (right.xMajor) {
+					if (px >= right.runMin && px <= right.runMax) {
+						double const r = (double) (right.runMax - px + 1) / (right.runMax - right.runMin + 2);
+						c = r < c ? r : c;
+					}
+				} else {
+					double const r = right.ex - px;
+					c = r < c ? r : c;
+				}
+				int const v = (int) (c * 31 + 0.5);
+				covs[k] = (uint8_t) (v < 1 ? 1 : v > 31 ? 31 : v);
+			}
+		}
 		int32_t vrs[260], vgs[260], vbs[260], tss[260], tts[260];
 #if defined(__arm__)
 		// A lane at a time on 32-bit ARM, as the span above: the same operations, the same elements
@@ -2885,6 +2955,14 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			if (a == 0 || ((d3 & 4) && a <= g->r.alphaRef)) {
 				continue;
 			}
+			// Into the layer under an edge pixel (anti-aliasing): opaque pixels alone.
+			if (unders[k]) {
+				if (a == 31) {
+					g->below[y][x] = pack(r, gr, b, 31);
+					g->belowDepth[y][x] = depth;
+				}
+				continue;
+			}
 			if (a < 31) {
 				// Not twice over a translucent pixel of the same polygon ID.
 				if ((g->flags[y][x] & F_TRANS) && g->transId[y][x] == id) {
@@ -2900,6 +2978,9 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 					a = a > oa ? a : oa;
 				}
 				g->out[y][x] = pack(r, gr, b, a);
+				if (d3 & 0x10) {
+					g->coverage[y][x] = 31;
+				}
 				// The fog flag ANDs with a translucent polygon's.
 				g->flags[y][x] = (uint8_t) ((g->flags[y][x] & (fog ? 0xFF : ~F_FOG)) | F_TRANS);
 				g->transId[y][x] = (uint8_t) id;
@@ -2909,6 +2990,14 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			} else {
 				if (debug3d.dump) {
 					debugWriter[y][x] = (int16_t) debugPolygon;
+				}
+				if (aa) {
+					// What the pixel showed before, which an edge blends with.
+					g->below[y][x] = g->out[y][x];
+					g->belowDepth[y][x] = g->depthBuf[y][x];
+					g->coverage[y][x] = covs[k];
+				} else if (d3 & 0x10) {
+					g->coverage[y][x] = 31;
 				}
 				g->out[y][x] = pack(r, gr, b, 31);
 				g->depthBuf[y][x] = depth;
@@ -2998,6 +3087,9 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 			memset(g->attrId[y], clearId, sizeof(g->attrId[y]));
 			memset(g->transId[y], 0xFF, sizeof(g->transId[y]));
 			memset(g->stencil[y], 0, sizeof(g->stencil[y]));
+			if (d3 & 0x10) {
+				memset(g->coverage[y], 31, sizeof(g->coverage[y]));
+			}
 			if (!(d3 & 0x4000)) {
 				u32x4 const color = { plain, plain, plain, plain };
 				u32x4 const depth = { clearDepth, clearDepth, clearDepth, clearDepth };
@@ -3110,6 +3202,38 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 				u32x4 const mask = (u32x4) (fogged != 0);
 				px = (out & mask) | (px & ~mask);
 				memcpy(&g->out[y][x], &px, sizeof(px));
+			}
+		}
+	}
+	// Anti-aliasing: an opaque polygon's edge pixels mixed with what they covered, by how much of
+	// each the polygon covers. Over a transparent pixel the color stays and the coverage becomes the
+	// alpha.
+	if (d3 & 0x10) {
+		for (int y = top; y <= bottom; ++y) {
+			for (int x = 0; x < 256; ++x) {
+				if (!(x & 7)) {
+					uint64_t c8;
+					memcpy(&c8, &g->coverage[y][x], 8);
+					if (c8 == 0x1F1F1F1F1F1F1F1Full) {
+						x += 7;
+						continue;
+					}
+				}
+				int const c = g->coverage[y][x];
+				if (c >= 31) {
+					continue;
+				}
+				uint32_t const top = g->out[y][x], back = g->below[y][x];
+				int const ta = (int) ((top >> 24) & 0x1F), ba = (int) ((back >> 24) & 0x1F);
+				if (ba == 0) {
+					g->out[y][x] = (top & 0x3FFFF) | (uint32_t) (ta * c / 31) << 24;
+					continue;
+				}
+				int const r = ((int) (top & 63) * c + (int) (back & 63) * (31 - c)) / 31;
+				int const gg = ((int) ((top >> 6) & 63) * c + (int) ((back >> 6) & 63) * (31 - c)) / 31;
+				int const b = ((int) ((top >> 12) & 63) * c + (int) ((back >> 12) & 63) * (31 - c)) / 31;
+				int const a = (ta * c + ba * (31 - c)) / 31;
+				g->out[y][x] = pack(r, gg, b, a);
 			}
 		}
 	}

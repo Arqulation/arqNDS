@@ -16,10 +16,44 @@ struct Solar {
 	uint8_t sunlight;
 };
 
+// The serial EEPROM ("GBA Cart Backup EEPROM"), as arqGBA has it: the bits written since the last
+// read (a request: 2 command bits, 6 or 14 address bits, for a write 64 data bits, then a 0), and
+// what reads give now (reading: 4 dummy bits, then the 64 bits of the block, the first byte's top
+// bit first; otherwise the ready line, low while a write settles).
+struct Eeprom {
+	uint8_t raw[11];
+	uint8_t count;
+	uint8_t readLeft;
+	uint8_t width;
+	uint16_t block;
+	// Until when a write settles: the ready line reads low till then.
+	int64_t busyUntil;
+};
+
+// A write settles in about 7 ms, as arqGBA has it (115000 GBA cycles), in the machine's clock.
+enum { EEPROM_SETTLE = 459000 };
+
+// The clock of the CPU that owns the slot (EXMEMCNT bit 7), where it has got to.
+static int64_t ownerTime(const struct NDS* nds) {
+	int64_t const t = (nds->io9.exmem & 0x80) ? nds->arm7.time : nds->arm9.time;
+	return t > nds->now ? t : nds->now;
+}
+
 struct GbaWithSolar {
 	struct GbaCart cart;
 	struct Solar solar;
+	struct Eeprom eeprom;
+	// Not in states: the frontend's, like the save files it writes.
+	uint32_t saveWrites;
 };
+
+static void changed(struct GbaCart* gba) {
+	((struct GbaWithSolar*) gba)->saveWrites++;
+}
+
+uint32_t slot2SaveWrites(const struct NDS* nds) {
+	return nds->gba ? ((const struct GbaWithSolar*) nds->gba)->saveWrites : 0;
+}
 
 static struct Solar* solarOf(const struct GbaCart* gba) {
 	return &((struct GbaWithSolar*) gba)->solar;
@@ -30,7 +64,8 @@ static struct Solar* solarOf(const struct GbaCart* gba) {
 //
 // - nothing, or a Rumble Pak: the open bus of ndsGbaSlotRom, and FFh;
 // - a GBA cartridge: its ROM (the open bus past its end), and its SRAM or FLASH ("GBA Cart Backup
-//   SRAM/FRAM", "GBA Cart Backup Flash ROM"). EEPROM saves aren't reached;
+//   SRAM/FRAM", "GBA Cart Backup Flash ROM"), or its serial EEPROM in the ROM area's upper half;
+// - the Memory Expansion Pak, the Paddle and the Piano (memoryHalf, paddleByte, pianoHalf);
 // - the Guitar Grip: F9FFh throughout its ROM area, and its frets in the byte at A000000h. Neither is
 //   in GBATEK; both are as the games that use it read them. They find it with the SDK's check for an
 //   option pak: header byte BFh's bits 0-4 the device number (25), the same halfword at 0801FFFEh as
@@ -50,9 +85,10 @@ static int saveType(const uint8_t* rom, uint32_t size) {
 		{ "FLASH_V", GBA_SAVE_FLASH64 },
 		{ "FLASH512_V", GBA_SAVE_FLASH64 },
 		{ "FLASH1M_V", GBA_SAVE_FLASH128 },
+		{ "EEPROM_V", GBA_SAVE_EEPROM },
 	};
 	for (uint32_t at = 0; at + 12 <= size; at += 4) {
-		if (rom[at] != 'S' && rom[at] != 'F') {
+		if (rom[at] != 'S' && rom[at] != 'F' && rom[at] != 'E') {
 			continue;
 		}
 		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
@@ -66,6 +102,10 @@ static int saveType(const uint8_t* rom, uint32_t size) {
 
 static uint32_t saveBytes(int type) {
 	return type == GBA_SAVE_SRAM ? 0x8000 : type == GBA_SAVE_FLASH64 ? 0x10000 : type == GBA_SAVE_FLASH128 ? 0x20000 : 0;
+}
+
+static struct Eeprom* eepromOf(const struct GbaCart* gba) {
+	return &((struct GbaWithSolar*) gba)->eeprom;
 }
 
 bool ndsSetGbaCart(struct NDS* nds, const uint8_t* rom, size_t size, const uint8_t* save, size_t saveSize) {
@@ -85,10 +125,16 @@ bool ndsSetGbaCart(struct NDS* nds, const uint8_t* rom, size_t size, const uint8
 	int type = saveType(copy, gba->romSize);
 	// Without the library's name, the save file's size says which.
 	if (type == GBA_SAVE_NONE && save) {
-		type = saveSize == 0x20000 ? GBA_SAVE_FLASH128 : saveSize == 0x10000 ? GBA_SAVE_FLASH64 : saveSize == 0x8000 ? GBA_SAVE_SRAM : GBA_SAVE_NONE;
+		type = saveSize == 0x20000 ? GBA_SAVE_FLASH128 : saveSize == 0x10000 ? GBA_SAVE_FLASH64 : saveSize == 0x8000 ? GBA_SAVE_SRAM
+		    : saveSize == 0x200 || saveSize == 0x2000 ? GBA_SAVE_EEPROM : GBA_SAVE_NONE;
 	}
 	gba->saveType = (uint8_t) type;
 	gba->saveSize = saveBytes(type);
+	// The EEPROM's size (512 bytes with 6 address bits, 8K with 14) comes from its save file, or from
+	// the game's first request (eepromRead).
+	if (type == GBA_SAVE_EEPROM && save && (saveSize == 0x200 || saveSize == 0x2000)) {
+		gba->saveSize = (uint32_t) saveSize;
+	}
 	memset(gba->save, 0xFF, sizeof(gba->save));
 	if (save && gba->saveSize) {
 		memcpy(gba->save, save, saveSize < gba->saveSize ? saveSize : gba->saveSize);
@@ -113,7 +159,88 @@ void ndsSetSlot2(struct NDS* nds, int device) {
 		return;
 	}
 	slot2Eject(nds);
+	if (device == NDS_SLOT2_MEMORY) {
+		struct GbaCart* pak = calloc(1, sizeof(struct GbaWithSolar));
+		uint8_t* ram = malloc(SLOT2_MEMORY_SIZE);
+		if (!pak || !ram) {
+			free(pak);
+			free(ram);
+			return;
+		}
+		memset(ram, 0xFF, SLOT2_MEMORY_SIZE);
+		pak->rom = ram;
+		pak->romSize = SLOT2_MEMORY_SIZE;
+		nds->gba = pak;
+	}
 	nds->slot2 = (uint8_t) device;
+}
+
+void ndsMovePaddle(struct NDS* nds, int steps) {
+	nds->paddle = (uint16_t) ((nds->paddle + steps) & 0xFFF);
+}
+
+void ndsSetPianoKeys(struct NDS* nds, unsigned keys) {
+	nds->pianoKeys = (uint16_t) (keys & 0x1FFF);
+}
+
+// The Memory Expansion Pak (the web browser's 8MB, "DS Memory Expansions"): RAM at 9000000h-97FFFFFh,
+// written while unlocked by 1 (0 locks it) at 8240000h. What the SDK's option pak check reads, as
+// DeSmuME's and melonDS's notes have it: its header's B0h-BFh, 7FFFh at 801FFFCh and 0 at 8240002h;
+// elsewhere nothing drives the bus.
+static uint16_t memoryHalf(const struct NDS* nds, uint32_t offset) {
+	static const uint8_t header[16] = { 0xFF, 0xFF, 0x96, 0x00, 0x00, 0x24, 0x24, 0x24, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F };
+	if (offset >= 0xB0 && offset < 0xC0) {
+		return (uint16_t) (header[offset - 0xB0] | header[offset - 0xB0 + 1] << 8);
+	}
+	if (offset == 0x1FFFC) {
+		return 0x7FFF;
+	}
+	if (offset == 0x240002) {
+		return 0;
+	}
+	if (offset >= 0x1000000 && offset < 0x1000000 + SLOT2_MEMORY_SIZE && nds->gba) {
+		const uint8_t* at = nds->gba->rom + (offset - 0x1000000);
+		return (uint16_t) (at[0] | at[1] << 8);
+	}
+	return 0xFFFF;
+}
+
+static void memoryWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	uint32_t const offset = address & 0x1FFFFFF;
+	if ((offset & ~1u) == 0x240000 && size > 1) {
+		uint16_t const v = (uint16_t) value;
+		if (v <= 1) {
+			nds->memoryUnlocked = (uint8_t) v;
+		}
+		return;
+	}
+	if (!nds->memoryUnlocked || !nds->gba || offset < 0x1000000 || offset >= 0x1000000 + SLOT2_MEMORY_SIZE) {
+		return;
+	}
+	uint8_t* at = nds->gba->rom + (offset - 0x1000000);
+	for (int i = 0; i < size; ++i) {
+		at[i] = (uint8_t) (value >> (8 * i));
+	}
+}
+
+// The Paddle (from DeSmuME's notes): EFFFh throughout its ROM area; its position's low byte at
+// A000000h and top four bits at A000001h, 0 at the other addresses there. A write anywhere in its ROM
+// area recalibrates it to 0.
+static uint8_t paddleByte(const struct NDS* nds, uint32_t address) {
+	uint32_t const offset = address & 0xFFFF;
+	return offset == 0 ? (uint8_t) nds->paddle : offset == 1 ? (uint8_t) (nds->paddle >> 8 & 0xF) : 0;
+}
+
+// The Piano (from DeSmuME's notes): E7FFh throughout its ROM area but at 9FFFFFEh, where its keys
+// read low while held: C, C#, D, D#, E, F, F#, G in bits 0-7, G#, A, A# in bits 8-10, B in 13, the
+// high C in 14; bits 11 and 12 read 0, as the ID's do.
+static uint16_t pianoHalf(const struct NDS* nds, uint32_t offset) {
+	if (offset != 0x1FFFFFE) {
+		return 0xE7FF;
+	}
+	unsigned const k = nds->pianoKeys;
+	uint16_t const held = (uint16_t) ((k & 0x7FF) | (k & 0x800) << 2 | (k & 0x1000) << 2);
+	return (uint16_t) (~held & 0xE7FF);
 }
 
 void ndsSetGuitarFrets(struct NDS* nds, unsigned frets) {
@@ -191,10 +318,100 @@ void slot2Reset(struct NDS* nds) {
 		solar->gpio = 0;
 		solar->gpioControl = 0;
 		solar->solarCounter = 0;
+		memset(eepromOf(gba), 0, sizeof(struct Eeprom));
+		if (nds->slot2 == NDS_SLOT2_MEMORY) {
+			memset(gba->rom, 0xFF, SLOT2_MEMORY_SIZE);
+		}
+	}
+	nds->memoryUnlocked = 0;
+	nds->paddle = 0;
+}
+
+// Where the EEPROM answers: the upper half of the cartridge's 32MB (D000000h on a GBA), or its last
+// 256 bytes on a cartridge bigger than 16MB.
+static bool eepromAt(const struct GbaCart* gba, uint32_t offset) {
+	return gba->saveType == GBA_SAVE_EEPROM && offset >= (gba->romSize > 0x1000000 ? 0x1FFFF00u : 0x1000000u);
+}
+
+static int rawBit(const struct Eeprom* e, int i) {
+	return e->raw[i >> 3] >> (7 - (i & 7)) & 1;
+}
+
+static unsigned rawBits(const struct Eeprom* e, int from, int n) {
+	unsigned v = 0;
+	for (int i = 0; i < n; ++i) {
+		v = v << 1 | (unsigned) rawBit(e, from + i);
+	}
+	return v;
+}
+
+// A read ends the request written before it: its length says which it was, and the first one says
+// the chip's size where the save file didn't (9 or 73 bits: 6 address bits; 17 or 81: 14).
+static void eepromRequest(const struct NDS* nds, struct GbaCart* gba) {
+	struct Eeprom* e = eepromOf(gba);
+	int const n = e->count;
+	e->count = 0;
+	int width = gba->saveSize == 0x2000 ? 14 : gba->saveSize == 0x200 ? 6 : 0;
+	if (!width) {
+		width = n == 9 || n == 73 ? 6 : n == 17 || n == 81 ? 14 : 0;
+		if (!width) {
+			return;
+		}
+		gba->saveSize = width == 14 ? 0x2000 : 0x200;
+	}
+	unsigned const command = rawBits(e, 0, 2);
+	unsigned const block = rawBits(e, 2, width) & ((gba->saveSize >> 3) - 1);
+	if (command == 3 && n == 2 + width + 1) {
+		e->block = (uint16_t) block;
+		e->readLeft = 68;
+	} else if (command == 2 && n == 2 + width + 64 + 1) {
+		uint8_t* const at = gba->save + block * 8;
+		bool differs = false;
+		for (int i = 0; i < 8; ++i) {
+			uint8_t const b = (uint8_t) rawBits(e, 2 + width + i * 8, 8);
+			differs |= at[i] != b;
+			at[i] = b;
+		}
+		if (differs) {
+			changed(gba);
+		}
+		e->readLeft = 0;
+		e->busyUntil = ownerTime(nds) + EEPROM_SETTLE;
 	}
 }
 
+static uint16_t eepromRead(const struct NDS* nds, const struct GbaCart* cart) {
+	struct GbaCart* gba = (struct GbaCart*) cart;
+	struct Eeprom* e = eepromOf(gba);
+	if (e->count) {
+		eepromRequest(nds, gba);
+	}
+	if (!e->readLeft) {
+		// Outside a read, the ready line: low while a write settles.
+		return ownerTime(nds) < e->busyUntil ? 0 : 1;
+	}
+	int const i = 68 - e->readLeft--;
+	if (i < 4) {
+		return 0;
+	}
+	int const bit = i - 4;
+	return gba->save[e->block * 8 + (bit >> 3)] >> (7 - (bit & 7)) & 1;
+}
+
+static void eepromWrite(struct GbaCart* gba, uint16_t value) {
+	struct Eeprom* e = eepromOf(gba);
+	if (e->count < 88) {
+		uint8_t const mask = (uint8_t) (0x80 >> (e->count & 7));
+		e->raw[e->count >> 3] = (uint8_t) ((value & 1) ? e->raw[e->count >> 3] | mask : e->raw[e->count >> 3] & ~mask);
+		e->count++;
+	}
+	e->readLeft = 0;
+}
+
 static uint8_t ramByte(const struct NDS* nds, uint32_t address) {
+	if (nds->slot2 == NDS_SLOT2_PADDLE) {
+		return paddleByte(nds, address);
+	}
 	if (nds->slot2 == NDS_SLOT2_GUITAR) {
 		unsigned const f = nds->guitarFrets;
 		return (uint8_t) ~((f & 1) << 6 | (f & 2) << 4 | (f & 4) << 2 | (f & 8));
@@ -209,12 +426,12 @@ static uint8_t ramByte(const struct NDS* nds, uint32_t address) {
 		return gba->save[offset & 0x7FFF];
 	case GBA_SAVE_FLASH64:
 	case GBA_SAVE_FLASH128:
-		// IDs as a Panasonic chip (1B32h) and a Macronix one (09C2h) give them.
+		// IDs as arqGBA gives them: a Panasonic chip (1B32h) for 64K, a Sanyo one (1362h) for 128K.
 		if ((gba->flashMode & FLASH_ID) && offset < 2) {
 			if (gba->saveType == GBA_SAVE_FLASH64) {
 				return offset ? 0x1B : 0x32;
 			}
-			return offset ? 0x09 : 0xC2;
+			return offset ? 0x13 : 0x62;
 		}
 		return gba->save[(uint32_t) gba->bank << 16 | offset];
 	default:
@@ -226,9 +443,18 @@ static uint16_t romHalf(const struct NDS* nds, uint32_t address, uint16_t exmem)
 	switch (nds->slot2) {
 	case NDS_SLOT2_GUITAR:
 		return 0xF9FF;
+	case NDS_SLOT2_PADDLE:
+		return 0xEFFF;
+	case NDS_SLOT2_PIANO:
+		return pianoHalf(nds, address & 0x1FFFFFE);
+	case NDS_SLOT2_MEMORY:
+		return memoryHalf(nds, address & 0x1FFFFFE);
 	case NDS_SLOT2_GBA: {
 		const struct GbaCart* gba = nds->gba;
 		uint32_t const offset = address & 0x1FFFFFE;
+		if (gba && eepromAt(gba, offset)) {
+			return eepromRead(nds, gba);
+		}
 		if (gba && offset >= 0xC4 && offset <= 0xC8 && (solarOf(gba)->gpioControl & 1) && hasSensor(gba)) {
 			return gpioRead(gba, offset);
 		}
@@ -258,7 +484,10 @@ uint32_t slot2Read(const struct NDS* nds, uint32_t address, int size, uint16_t e
 static void flashWrite(struct GbaCart* gba, uint32_t offset, uint8_t value) {
 	uint32_t const base = (uint32_t) gba->bank << 16;
 	if (gba->flashMode & FLASH_WRITE) {
-		gba->save[base | offset] = value;
+		if (gba->save[base | offset] != value) {
+			gba->save[base | offset] = value;
+			changed(gba);
+		}
 		gba->flashMode &= (uint8_t) ~FLASH_WRITE;
 		return;
 	}
@@ -282,6 +511,7 @@ static void flashWrite(struct GbaCart* gba, uint32_t offset, uint8_t value) {
 	gba->flashStep = 0;
 	if ((gba->flashMode & FLASH_ERASE) && value == 0x30 && !(offset & 0x0FFF)) {
 		memset(gba->save + (base | offset), 0xFF, 0x1000);
+		changed(gba);
 		gba->flashMode &= (uint8_t) ~FLASH_ERASE;
 		return;
 	}
@@ -301,6 +531,7 @@ static void flashWrite(struct GbaCart* gba, uint32_t offset, uint8_t value) {
 	case 0x10:
 		if (gba->flashMode & FLASH_ERASE) {
 			memset(gba->save, 0xFF, gba->saveSize);
+			changed(gba);
 			gba->flashMode &= (uint8_t) ~FLASH_ERASE;
 		}
 		break;
@@ -314,6 +545,18 @@ static void flashWrite(struct GbaCart* gba, uint32_t offset, uint8_t value) {
 }
 
 void slot2Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+	if (nds->slot2 == NDS_SLOT2_PADDLE) {
+		if ((address >> 24) < 0x0A) {
+			nds->paddle = 0;
+		}
+		return;
+	}
+	if (nds->slot2 == NDS_SLOT2_MEMORY) {
+		if ((address >> 24) < 0x0A) {
+			memoryWrite(nds, address, value, size);
+		}
+		return;
+	}
 	if ((address >> 24) < 0x0A) {
 		struct GbaCart* const cart = nds->gba;
 		uint32_t const offset = address & 0x1FFFFFE;
@@ -321,6 +564,15 @@ void slot2Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 			gpioWrite(cart, offset, (uint16_t) (size == 1 && (address & 1) ? value >> 8 : value));
 			if (size == 4 && offset + 2 <= 0xC8) {
 				gpioWrite(cart, offset + 2, (uint16_t) (value >> 16));
+			}
+			return;
+		}
+		if (nds->slot2 == NDS_SLOT2_GBA && cart && eepromAt(cart, offset)) {
+			if (size > 1) {
+				eepromWrite(cart, (uint16_t) value);
+				if (size == 4) {
+					eepromWrite(cart, (uint16_t) (value >> 16));
+				}
 			}
 			return;
 		}
@@ -341,7 +593,10 @@ void slot2Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 	uint32_t const offset = address & 0xFFFF;
 	switch (gba->saveType) {
 	case GBA_SAVE_SRAM:
-		gba->save[offset & 0x7FFF] = byte;
+		if (gba->save[offset & 0x7FFF] != byte) {
+			gba->save[offset & 0x7FFF] = byte;
+			changed(gba);
+		}
 		break;
 	case GBA_SAVE_FLASH64:
 	case GBA_SAVE_FLASH128:
@@ -372,4 +627,32 @@ void slot2SensorLoad(struct NDS* nds, const uint8_t* in) {
 	}
 	// The sunlight is the frontend's, as the buttons are.
 	solar->sunlight = sunlight;
+}
+
+bool slot2HasEeprom(const struct NDS* nds) {
+	return nds->gba && nds->gba->saveType == GBA_SAVE_EEPROM;
+}
+
+size_t slot2EepromBytes(void) {
+	return sizeof(struct Eeprom);
+}
+
+void slot2EepromSave(const struct NDS* nds, uint8_t* out) {
+	memcpy(out, eepromOf(nds->gba), sizeof(struct Eeprom));
+}
+
+void slot2EepromLoad(struct NDS* nds, const uint8_t* in) {
+	if (in) {
+		memcpy(eepromOf(nds->gba), in, sizeof(struct Eeprom));
+	} else {
+		memset(eepromOf(nds->gba), 0, sizeof(struct Eeprom));
+	}
+}
+
+void slot2MemorySave(const struct NDS* nds, uint8_t* out) {
+	memcpy(out, nds->gba->rom, SLOT2_MEMORY_SIZE);
+}
+
+void slot2MemoryLoad(struct NDS* nds, const uint8_t* in) {
+	memcpy(nds->gba->rom, in, SLOT2_MEMORY_SIZE);
 }

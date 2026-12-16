@@ -211,8 +211,8 @@ struct Wifi {
 };
 
 // What is in the GBA slot (ndsSetSlot2, ndsSetGbaCart, below; slot2.c).
-enum { NDS_SLOT2_EMPTY, NDS_SLOT2_RUMBLE, NDS_SLOT2_GBA, NDS_SLOT2_GUITAR };
-enum { GBA_SAVE_NONE, GBA_SAVE_SRAM, GBA_SAVE_FLASH64, GBA_SAVE_FLASH128 };
+enum { NDS_SLOT2_EMPTY, NDS_SLOT2_RUMBLE, NDS_SLOT2_GBA, NDS_SLOT2_GUITAR, NDS_SLOT2_MEMORY, NDS_SLOT2_PADDLE, NDS_SLOT2_PIANO };
+enum { GBA_SAVE_NONE, GBA_SAVE_SRAM, GBA_SAVE_FLASH64, GBA_SAVE_FLASH128, GBA_SAVE_EEPROM };
 
 // A GBA cartridge in the slot: its ROM, then what a state holds, its backup and the FLASH's
 // command under way.
@@ -409,6 +409,13 @@ struct NDS {
 	// the slot's ROM area), and how many times it has switched (ndsRumble).
 	uint8_t slot2;
 	uint8_t guitarFrets;
+	// In the bytes that were padding before gba (so states keep their layout): the Paddle's position
+	// (12 bits, from where a write last recalibrated it), the Piano's keys (bit set while held, as
+	// ndsSetPianoKeys has them) and whether the Memory Expansion Pak's RAM takes writes.
+	uint16_t paddle;
+	uint16_t pianoKeys;
+	uint8_t memoryUnlocked;
+	// A GBA cartridge, or the Memory Expansion Pak's 8MB as one's ROM.
 	struct GbaCart* gba;
 	// The homebrew SD card (sd.c), kept across resets and state loads.
 	struct SdCard* sd;
@@ -465,6 +472,8 @@ enum Event {
 	EV_SDMMC,
 	EV_CAMERA,
 	EV_WIFI,
+	// (Past the events states from before it was added had: events has room for 16.)
+	EV_MIC,
 	EV_COUNT,
 };
 
@@ -507,10 +516,11 @@ void ndsSetTouch(struct NDS*, bool touching, int x, int y);
 enum { NDS_MIC_RATE = 32768 };
 void ndsSetMicrophone(struct NDS*, const int16_t* samples, int count);
 // Saves, as the frontend's files hold them. NDS_SAVE_GAME is the card's backup chip, a NAND card's
-// read/write region or a DSi title's public.sav; NDS_SAVE_PRIVATE is a DSi title's private.sav.
+// read/write region or a DSi title's public.sav; NDS_SAVE_PRIVATE is a DSi title's private.sav;
+// NDS_SAVE_GBA is the backup of the GBA cartridge in the GBA slot (given to ndsSetGbaCart).
 // ndsSetSave goes after ndsLoadGame and before ndsReset, and refuses a save of a size the game
 // can't have. ndsGetSave returns a copy to free, or NULL while the game has nothing to save.
-enum { NDS_SAVE_GAME, NDS_SAVE_PRIVATE };
+enum { NDS_SAVE_GAME, NDS_SAVE_PRIVATE, NDS_SAVE_GBA };
 bool ndsSetSave(struct NDS*, int which, const uint8_t* data, size_t size);
 uint8_t* ndsGetSave(struct NDS*, int which, size_t* size);
 // A count that changes whenever the game writes to its save (a frontend writes its files after the
@@ -574,7 +584,7 @@ void ndsSetOwner(struct NDS*, const struct NdsOwner*);
 
 // What is in the GBA slot, for DS games (set before ndsReset; the DSi has no GBA slot): nothing, a
 // Rumble Pak or the Guitar Grip (ndsSetSlot2), or a GBA cartridge (ndsSetGbaCart: its ROM, and its
-// save, SRAM or FLASH, which the emulator keeps its own copy of and doesn't give back). A Rumble
+// save, which the emulator keeps its own copy of; ndsGetSave(NDS_SAVE_GBA) gives it back). A Rumble
 // Pak's motor turns while the game keeps switching it: ndsRumble counts the switches, and a frontend
 // rumbles while the count moves. The Guitar Grip's frets are given before each frame.
 void ndsSetSlot2(struct NDS*, int device);
@@ -583,6 +593,10 @@ void ndsSetSlot2(struct NDS*, int device);
 void ndsSetSunlight(struct NDS*, int level);
 bool ndsSetGbaCart(struct NDS*, const uint8_t* rom, size_t size, const uint8_t* save, size_t saveSize);
 void ndsSetGuitarFrets(struct NDS*, unsigned frets);
+// The Paddle (a rotary knob): how far it turned during the frame, in its 4096 steps a turn, given
+// before each frame. The Piano: its 13 keys held, bit 0 the low C up to bit 12 the high C.
+void ndsMovePaddle(struct NDS*, int steps);
+void ndsSetPianoKeys(struct NDS*, unsigned keys);
 uint32_t ndsRumble(const struct NDS*);
 // slot2.c: the slot's areas as the CPU that owns it reads and writes them.
 uint32_t slot2Read(const struct NDS*, uint32_t address, int size, uint16_t exmem);
@@ -590,11 +604,22 @@ void slot2Write(struct NDS*, uint32_t address, uint32_t value, int size);
 void slot2Reset(struct NDS*);
 void slot2Eject(struct NDS*);
 size_t slot2StateBytes(void);
+// A count that moves when the game changes the GBA cartridge's backup.
+uint32_t slot2SaveWrites(const struct NDS*);
 // The solar sensor's port and counter, a state section of their own (after the struct, so states
 // made before it keep their layout and load with the port as a reset leaves it).
 size_t slot2SensorBytes(void);
 void slot2SensorSave(const struct NDS*, uint8_t* out);
 void slot2SensorLoad(struct NDS*, const uint8_t* in);
+// The serial EEPROM's transfer under way, a section of its own for carts that have one.
+bool slot2HasEeprom(const struct NDS*);
+size_t slot2EepromBytes(void);
+void slot2EepromSave(const struct NDS*, uint8_t* out);
+void slot2EepromLoad(struct NDS*, const uint8_t* in);
+// The Memory Expansion Pak's RAM, a section of its own while the pak is in.
+enum { SLOT2_MEMORY_SIZE = 0x800000 };
+void slot2MemorySave(const struct NDS*, uint8_t* out);
+void slot2MemoryLoad(struct NDS*, const uint8_t* in);
 
 // The homebrew SD card (sd.c). Homebrew with a DLDI stub, made for flashcards' SD cards, gets
 // arqNDS's DLDI driver in it as it loads (ndsHasDldi); ndsInsertSd opens the card's image file for
