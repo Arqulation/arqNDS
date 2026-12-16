@@ -54,6 +54,7 @@ static struct retro_core_option_v2_category optionCategories[] = {
 	{ "audio", "Audio", "How the sound is smoothed." },
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
 	{ "link", "Link", "Several players sharing one console." },
+	{ "media", "Media and Saves", "The game card's backup chip." },
 	{ NULL, NULL, NULL },
 };
 
@@ -164,6 +165,16 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"How several players share the one console, as in netplay: Everyone's buttons, sticks and touches all "
 		"count, or Off plays player 1's alone.",
 		NULL, "link", { { "off", "Off" }, { "everyone", "Everyone" }, { NULL, NULL } }, "off" },
+	{ "arq_nds_save_chip", "Save Chip", NULL,
+		"The game card's backup chip. Auto works it out from how the game uses it, which suits nearly every "
+		"game; choose one if a game can't save or says its save is damaged. With Auto a save file already "
+		"there gives the chip's size; a chip chosen here takes the file's contents at its own size, so a save "
+		"made with the wrong chip comes right by choosing the right one. Applies when a game loads.",
+		NULL, "media",
+		{ { "auto", "Auto" }, { "eeprom-512", "EEPROM 0.5 KB" }, { "eeprom-8k", "EEPROM 8 KB" }, { "fram-32k", "FRAM 32 KB" },
+			{ "eeprom-64k", "EEPROM 64 KB" }, { "flash-256k", "FLASH 256 KB" }, { "flash-512k", "FLASH 512 KB" },
+			{ "flash-1m", "FLASH 1 MB" }, { "flash-8m", "FLASH 8 MB" }, { NULL, NULL } },
+		"auto" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { optionCategories, optionDefinitions };
@@ -1275,6 +1286,26 @@ bool retro_load_game(const struct retro_game_info* game) {
 	for (int which = 0; which < 2; ++which) {
 		size_t size = 0;
 		uint8_t* data = arqReadFile(savePaths[which], &size);
+		// Save Chip: a chip of that size, blank (erased, all FFh) or holding the save file's bytes, so a
+		// file made with the wrong chip comes right by choosing the right one.
+		static const struct OptionChoice chips[] = { { "eeprom-512", 512 }, { "eeprom-8k", 8 << 10 }, { "fram-32k", 32 << 10 },
+			{ "eeprom-64k", 64 << 10 }, { "flash-256k", 256 << 10 }, { "flash-512k", 512 << 10 }, { "flash-1m", 1 << 20 },
+			{ "flash-8m", 8 << 20 } };
+		int const chip = which == 0 ? optionChoice(environ_cb, "arq_nds_save_chip", chips, sizeof(chips) / sizeof(chips[0]), 0) : 0;
+		uint8_t* sized = chip && (!data || size != (size_t) chip) ? malloc((size_t) chip) : NULL;
+		if (sized) {
+			memset(sized, 0xFF, (size_t) chip);
+			if (data) {
+				memcpy(sized, data, size < (size_t) chip ? size : (size_t) chip);
+			}
+			if (ndsSetSave(nds, 0, sized, (size_t) chip)) {
+				free(data);
+				data = NULL;
+			} else if (log_cb) {
+				log_cb(RETRO_LOG_WARN, "arqNDS: this game's card can't take the Save Chip chosen, so Auto is used\n");
+			}
+			free(sized);
+		}
 		if (data && !ndsSetSave(nds, which, data, size)) {
 			// Left alone rather than written over.
 			if (log_cb) {
