@@ -476,9 +476,11 @@ static void write7(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 		}
 		if (mask & 0xFF00) {
 			nds->haltControl = (uint8_t) ((v >> 8) & 0xC0);
-			// Halt, and Sleep, which also waits for an interrupt.
+			// Halt, and Sleep, which also waits for an interrupt. The wait is for IE & IF, a level:
+			// with an enabled interrupt already requested, it ends at once (code that halts with IRQs
+			// off in CPSR, as the BIOS's Halt does, would otherwise miss one that came just before).
 			if ((nds->haltControl >> 6) >= 2) {
-				nds->arm7.halted = true;
+				nds->arm7.halted = !ndsIrqPending7(nds);
 			}
 		}
 		return;

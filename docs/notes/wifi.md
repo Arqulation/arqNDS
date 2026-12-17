@@ -32,6 +32,18 @@ notes only, for points GBATEK leaves open; none of its code is copied.
   gets another last byte, in memory only.
 - Unlinked, none of this runs. Only the sequence-number fix changes a run alone.
 
+## DS Download Play
+
+- GBATEK's "DS Download Play" page gives the exchange: name request (command 01, replies 07 with
+  the user's name in pieces), the RSA frame (command 03, reply 08), data packets (command 04, reply
+  09 with the next packet wanted), then the end (05). A slave arms each reply in W_TXBUF_REPLY1 and
+  double-buffers them, choosing the next buffer from W_TXBUF_REPLY2 in its transmit-start handler.
+  melonDS (read for notes) agrees that a command takes REPLY1 into REPLY2 and clears REPLY1, so a
+  reply that wasn't armed goes out empty (frame control 0158h) and leaves REPLY2 at 0.
+- The firmware's download tool halts with IRQs off in CPSR between replies. Waking is a level
+  (IE & IF), so a halt entered with one already requested ends at once; arqNDS halted anyway, slept
+  through the next reply slots, and the tool lost track of its buffers. Fixed for both CPUs.
+
 ## Checked
 
 - Two test cards (`master` and `slave`, made for this): 599 of 599 commands answered, payloads

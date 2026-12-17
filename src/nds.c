@@ -245,6 +245,10 @@ bool ndsIrqLine9(const struct NDS* nds) {
 	return (nds->io9.ime & 1) && (nds->io9.ie & nds->io9.irqFlags);
 }
 
+bool ndsIrqPending7(const struct NDS* nds) {
+	return (nds->io7.ie & nds->io7.irqFlags) || (nds->ie2 & nds->irqFlags2);
+}
+
 static bool irqPending7(const struct NDS* nds) {
 	return (nds->io7.ie & nds->io7.irqFlags) || (nds->ie2 & nds->irqFlags2);
 }

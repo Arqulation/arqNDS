@@ -565,6 +565,8 @@ void ndsRequestIrq9(struct NDS*, uint32_t flags);
 void ndsRequestIrq7(struct NDS*, uint32_t flags);
 bool ndsIrqLine9(const struct NDS*);
 bool ndsIrqLine7(const struct NDS*);
+// IE & IF on the ARM7, whatever IME says (what ends HALTCNT's wait).
+bool ndsIrqPending7(const struct NDS*);
 
 // A write to a code page: the blocks compiled from it go (Fast mode).
 static inline void ndsCodeWritten(struct NDS* nds, int page, uint32_t offset) {

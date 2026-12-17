@@ -251,7 +251,8 @@ static bool cp15Write(struct NDS* nds, uint32_t opcode, uint32_t value) {
 		return true;
 	case 7:
 		if ((crm == 0 && op2 == 4) || (crm == 8 && op2 == 2)) {
-			nds->arm9.halted = true;
+			// Waits for an enabled interrupt with IME on; one already requested ends it at once.
+			nds->arm9.halted = !ndsIrqLine9(nds);
 		} else if (crm == 5 && op2 == 0) {
 			invalidateCode(c);
 		} else if (crm == 5 && op2 == 1) {
