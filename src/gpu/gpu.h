@@ -18,8 +18,9 @@
 // picture at the render's resolution: the 2D engines' screens at the console's, with the 3D at the
 // render's wherever it shows.
 //
-// Left for later: line polygons (no area), which the GPU leaves out; the 2D engines at the render's
-// resolution; GPUs without framebuffer fetch.
+// Line polygons (no area) are drawn as the 3D engine draws them at 1x, and at a larger scale stay a 1x
+// pixel thick (scene.vert). Left for later: the 2D engines at the render's resolution; GPUs without
+// framebuffer fetch.
 
 #include <stdbool.h>
 #include <stddef.h>

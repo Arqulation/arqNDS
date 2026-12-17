@@ -149,12 +149,16 @@ void main() {
 		int y0 = min(a.y, b.y), y1 = max(a.y, b.y);
 		if (ey >= y0 && ey <= y1) {
 			int dx = b.x - a.x, dy = b.y - a.y;
-			// An edge moving more than a pixel a line covers every pixel it passes on the line.
-			if (dy != 0 && (dx > dy || dx < -dy) && ey < y1) {
+			// An edge moving more than a pixel a line covers every pixel it passes on the line. A line
+			// polygon has nothing between its edges, so on the finer grid it covers what it passes over
+			// the last N lines, to stay a whole 1x pixel thick (on the bottom 1x line's finer lines too,
+			// which taper its end).
+			int from = isLine ? max(y - N + 1, y0) : ey, to = min((isLine ? y : ey) + 1, y1);
+			if (dy != 0 && (dx > dy || dx < -dy) && from < to) {
 				bool down = a.y < b.y;
 				int lx = down ? a.x : b.x, ly = down ? a.y : b.y;
-				int c0 = crossing(lx, down ? dx : -dx, ey - ly, down ? dy : -dy);
-				int c1 = crossing(lx, down ? dx : -dx, ey + 1 - ly, down ? dy : -dy);
+				int c0 = crossing(lx, down ? dx : -dx, from - ly, down ? dy : -dy);
+				int c1 = crossing(lx, down ? dx : -dx, to - ly, down ? dy : -dy);
 				coverMin = min(coverMin, min(c0, c1));
 				coverMax = max(coverMax, max(c0, c1));
 			}

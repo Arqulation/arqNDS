@@ -13,8 +13,8 @@ the mini PC is back: the four games in the set with a stub, and the full set's r
 
 The core and the app draw the 3D on the GPU (Vulkan or OpenGL) at 1x to 8x, with the 2D layers
 at the console's resolution around it (Renderer and Resolution under Video). Still to do: the 2D
-layers at the GPU's resolution too, line polygons on the GPU, and the GPU's 3D through display
-capture (it reads the console-resolution frame).
+layers at the GPU's resolution too, and the GPU's 3D through display capture (it reads the
+console-resolution frame). Line polygons are drawn on the GPU, a 1x pixel thick at every scale.
 
 ## 9. DSi DSP: done
 
