@@ -176,10 +176,16 @@ void ndsSetSlot2(struct NDS* nds, int device) {
 }
 
 void ndsMovePaddle(struct NDS* nds, int steps) {
+	if (movieHolds()) {
+		return;
+	}
 	nds->paddle = (uint16_t) ((nds->paddle + steps) & 0xFFF);
 }
 
 void ndsSetPianoKeys(struct NDS* nds, unsigned keys) {
+	if (movieHolds()) {
+		return;
+	}
 	nds->pianoKeys = (uint16_t) (keys & 0x1FFF);
 }
 
@@ -244,6 +250,9 @@ static uint16_t pianoHalf(const struct NDS* nds, uint32_t offset) {
 }
 
 void ndsSetGuitarFrets(struct NDS* nds, unsigned frets) {
+	if (movieHolds()) {
+		return;
+	}
 	nds->guitarFrets = (uint8_t) (frets & 0xF);
 }
 
@@ -301,7 +310,14 @@ static void gpioWrite(struct GbaCart* cart, uint32_t offset, uint16_t value) {
 	}
 }
 
+int slot2Sunlight(const struct NDS* nds) {
+	return nds->gba ? solarOf(nds->gba)->sunlight : 0;
+}
+
 void ndsSetSunlight(struct NDS* nds, int level) {
+	if (movieHolds()) {
+		return;
+	}
 	if (nds->gba) {
 		solarOf(nds->gba)->sunlight = (uint8_t) (level < 0 ? 0 : level > 10 ? 10 : level);
 	}

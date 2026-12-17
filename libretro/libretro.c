@@ -1757,10 +1757,40 @@ static void localWireless(void) {
 	}
 }
 
+// Input movies (src/movie.c), for the app's Extras tab: what 0 stops one, 1 records one from now
+// into path, 2 plays path's back. False, with why in error, when it couldn't start.
+bool arqNdsMovie(int what, const char* path, char* error, size_t size) {
+	if (!nds) {
+		snprintf(error, size, "No game");
+		return false;
+	}
+	if (what == 0) {
+		ndsMovieStop(nds);
+		return true;
+	}
+	return what == 1 ? ndsMovieRecord(nds, path, error, size) : ndsMoviePlay(nds, path, error, size);
+}
+
+int arqNdsMovieMode(void) {
+	return nds ? ndsMovieMode(nds) : NDS_MOVIE_OFF;
+}
+
+// A movie played to its end says so; the player has the game from there.
+static void movieEnded(void) {
+	if (ndsMovieMode(nds) == NDS_MOVIE_ENDED) {
+		char text[80];
+		snprintf(text, sizeof(text), "Movie ended after %ld frames", ndsMovieFrame(nds));
+		ndsMovieStop(nds);
+		struct retro_message message = { text, 240 };
+		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+	}
+}
+
 void retro_unload_game(void) {
 	if (!nds) {
 		return;
 	}
+	ndsMovieStop(nds);
 	linkLeave(nds);
 	if (ndsSaveWrites(nds) != saveWritten) {
 		writeSaves();
@@ -1788,6 +1818,8 @@ void retro_unload_game(void) {
 
 void retro_reset(void) {
 	if (nds) {
+		// A movie holds the run from its state; a reset isn't in it.
+		ndsMovieStop(nds);
 		if (ndsSaveWrites(nds) != saveWritten) {
 			writeSaves();
 		}
@@ -1824,6 +1856,7 @@ void retro_run(void) {
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
 	localWireless();
+	movieEnded();
 	bool const swap = !guitar && held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {
 		swapped = !swapped;
@@ -1968,8 +2001,11 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	// Linked, a copy that went back in time would be out of step with the others.
-	if (!nds || linkJoined(nds) || !ndsLoadState(nds, data, size)) {
+	// Linked, a copy that went back in time would be out of step with the others; a movie being
+	// recorded or played would take the frames run again as more.
+	int const movie = nds ? ndsMovieMode(nds) : NDS_MOVIE_OFF;
+	if (!nds || linkJoined(nds) || movie == NDS_MOVIE_RECORDING || movie == NDS_MOVIE_PLAYING
+	    || !ndsLoadState(nds, data, size)) {
 		return false;
 	}
 	size_t const used = ndsStateSize(nds);

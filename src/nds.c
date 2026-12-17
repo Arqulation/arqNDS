@@ -490,6 +490,9 @@ void ndsGbaSlotWrite(struct NDS* nds, uint32_t value) {
 }
 
 void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {
+	if (movieHolds()) {
+		return;
+	}
 	nds->keys = keys & 0x3FF;
 	nds->extKeys = (nds->extKeys & ~0x03) | (extKeys & 0x03);
 	// The keypad IRQ, for each CPU whose KEYCNT asks for it (as on the GBA).
@@ -513,6 +516,9 @@ void ndsSetKeys(struct NDS* nds, uint16_t keys, uint16_t extKeys) {
 }
 
 void ndsSetLid(struct NDS* nds, bool closed) {
+	if (movieHolds()) {
+		return;
+	}
 	bool const wasClosed = nds->extKeys & 0x80;
 	nds->extKeys = closed ? (nds->extKeys | 0x80) : (nds->extKeys & ~0x80);
 	if (wasClosed && !closed) {
@@ -521,6 +527,9 @@ void ndsSetLid(struct NDS* nds, bool closed) {
 }
 
 void ndsSetTouch(struct NDS* nds, bool touching, int x, int y) {
+	if (movieHolds()) {
+		return;
+	}
 	nds->touching = touching;
 	nds->touchX = (uint16_t) (x < 0 ? 0 : x > 255 ? 255 : x);
 	nds->touchY = (uint16_t) (y < 0 ? 0 : y > 191 ? 191 : y);
@@ -529,6 +538,9 @@ void ndsSetTouch(struct NDS* nds, bool touching, int x, int y) {
 }
 
 void ndsSetMicrophone(struct NDS* nds, const int16_t* samples, int count) {
+	if (movieHolds()) {
+		return;
+	}
 	int const room = (int) (sizeof(nds->mic) / sizeof(nds->mic[0]));
 	nds->micCount = !samples || count < 0 ? 0 : count > room ? room : count;
 	if (nds->micCount) {
@@ -703,6 +715,7 @@ void ndsSkipFrame(struct NDS* nds, bool skip, bool skipNext) {
 
 void ndsRunFrame(struct NDS* nds) {
 	runStart = nanosNow();
+	movieFrame(nds);
 	nds->frameDone = false;
 	nds->audioCount = 0;
 	nds->micStart = nds->now;

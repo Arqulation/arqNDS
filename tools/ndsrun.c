@@ -40,6 +40,10 @@
 //   --wav FILE             the sound, 16-bit stereo at the mixer's rate
 //   --save-state F FILE    a save state of the machine after F frames
 //   --load-state FILE      starts from a save state (at its frame) instead of the game's start
+//   --record FILE          records an input movie (movie.c) from where the run starts: its state, then
+//                          each frame's input
+//   --play FILE            plays an input movie back: starts from its state, with its input (the
+//                          options that give input do nothing), and prints the frame it ended at
 //   --load-after N         first runs N frames from the game's start, untouched, as a netplay client
 //                          does before it is sent the host's state
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
@@ -217,6 +221,14 @@ static const char* addToList(const char* list, const char* more) {
 	return joined;
 }
 
+// Writes the end of a recorded movie, and says where one played back ended.
+static void movieDone(void) {
+	if (ndsMovieMode(NULL) == NDS_MOVIE_ENDED) {
+		fprintf(stderr, "the movie ended after %ld frames\n", ndsMovieFrame(NULL));
+	}
+	ndsMovieStop(NULL);
+}
+
 int main(int argc, char** argv) {
 	int textureScale = 1;
 	bool textureSmooth = false;
@@ -224,7 +236,7 @@ int main(int argc, char** argv) {
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE]\n", argv[0]);
 		return 1;
 	}
 	size_t n9, n7, nf, nr;
@@ -249,6 +261,8 @@ int main(int argc, char** argv) {
 	long timeFrom = 0;
 	int frameSkip = 0;
 	int runahead = 0;
+	const char* movieOut = NULL;
+	const char* movieIn = NULL;
 	const char* gpuName = NULL;
 	int scale = 1;
 	int language = NDS_LANGUAGE_AUTO;
@@ -370,6 +384,10 @@ int main(int argc, char** argv) {
 			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
 			timing = true;
+		} else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
+			movieOut = argv[++i];
+		} else if (!strcmp(argv[i], "--play") && i + 1 < argc) {
+			movieIn = argv[++i];
 		} else if (!strcmp(argv[i], "--link") && i + 1 < argc) {
 			linkPath = argv[++i];
 		} else if (!strcmp(argv[i], "--link-wait") && i + 1 < argc) {
@@ -548,6 +566,20 @@ int main(int argc, char** argv) {
 		}
 		free(state);
 		first = (long) nds->frame;
+	}
+	if (movieOut || movieIn) {
+		// Run-ahead goes back and runs frames again, which a movie would take as more frames.
+		char error[256];
+		if (runahead > 0) {
+			fprintf(stderr, "a movie can't be recorded or played with --runahead\n");
+			return 1;
+		}
+		if (movieIn ? !ndsMoviePlay(nds, movieIn, error, sizeof(error)) : !ndsMovieRecord(nds, movieOut, error, sizeof(error))) {
+			fprintf(stderr, "%s: %s\n", movieIn ? movieIn : movieOut, error);
+			return 1;
+		}
+		first = (long) nds->frame;
+		atexit(movieDone);
 	}
 	// Run-ahead's state buffer, sized once as a frontend sizes it.
 	size_t const aheadRoom = runahead > 0 ? ndsStateRoom(nds) : 0;

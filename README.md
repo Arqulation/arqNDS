@@ -186,12 +186,21 @@ the cartridge's hook into the game, not a cheat: leave it off.
 
 Local Wireless lets copies of arqNDS on one machine (RetroArch instances, the app, or `ndsrun --link
 FILE`) hear each other's wireless, as consoles side by side do, for games' local play, DS Download
-Play and the firmware's chat program. Every copy with it on joins the channel in `arqnds-local-wireless` in the save
-folder, up to four. The copies keep step every 32 microseconds of console time, so a linked run is as
-repeatable as one alone, and each runs at the slower one's speed. A copy that stops (a paused
-frontend) holds the others for up to two seconds, then they go on without waiting for it. While it's
-on, states can't be loaded, so run-ahead is off. Copies started from the same firmware get different
-MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md` says what it is built from.
+Play and the firmware's chat program. Every copy with it on joins the channel in `arqnds-local-
+wireless` in the save folder, up to four. The copies keep step every 32 microseconds of console
+time, so a linked run is as repeatable as one alone, and each runs at the slower one's speed. A copy
+that stops (a paused frontend) holds the others for up to two seconds, then they go on without
+waiting for it. While it's on, states can't be loaded, so run-ahead is off. Copies started from the
+same firmware get different MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md`
+says what it is built from.
+
+Input movies record what the player does from a point on and play it back exactly. A movie is a save
+state followed by every frame's keys, pen, lid, microphone and GBA slot devices, so it plays back on
+any build that loads the state. Play it in the same CPU mode it was recorded in, Fast or not. In the
+app, the Extras tab has Record Movie and Play Movie, which use one movie per game kept beside its
+save. With ndsrun, use `--record FILE` and `--play FILE`. While a movie records or plays, states
+can't be loaded and run-ahead is off, and resetting stops it. A DSi's cameras and the link between
+copies aren't in a movie.
 
 ## The built-in BIOS
 

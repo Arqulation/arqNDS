@@ -39,6 +39,12 @@ copies: a room seen, joined, and a message sent. Left: between machines, and Win
 Internet access for games, plus a replacement for Nintendo's closed online service. Settle the
 server side first.
 
+## Input movies: done
+
+A save state, then each frame's input; ndsrun's `--record` and `--play`, and the app's Extras tab.
+Three games played back with the same hashes as their recordings, from a game's start and from a
+state.
+
 ## 12. Release: not started
 
 - Run the whole game set and fix what turns up.

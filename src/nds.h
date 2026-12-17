@@ -516,6 +516,20 @@ void ndsSetTouch(struct NDS*, bool touching, int x, int y);
 // before each ndsRunFrame (about 548 a frame; none, or too few, is quiet for the rest of it).
 enum { NDS_MIC_RATE = 32768 };
 void ndsSetMicrophone(struct NDS*, const int16_t* samples, int count);
+// Input movies (movie.c): ndsMovieRecord saves a state into the file and then each frame's input as
+// ndsRunFrame starts it; ndsMoviePlay loads the file's state and then gives each frame its recorded
+// input, the setters above doing nothing meanwhile, until the movie ends (NDS_MOVIE_ENDED, and the
+// setters work again) or ndsMovieStop. ndsMovieFrame counts the frames recorded or played. False,
+// with why in error, when it can't start.
+enum { NDS_MOVIE_OFF, NDS_MOVIE_RECORDING, NDS_MOVIE_PLAYING, NDS_MOVIE_ENDED };
+bool ndsMovieRecord(struct NDS*, const char* path, char* error, size_t size);
+bool ndsMoviePlay(struct NDS*, const char* path, char* error, size_t size);
+void ndsMovieStop(struct NDS*);
+int ndsMovieMode(const struct NDS*);
+long ndsMovieFrame(const struct NDS*);
+// movie.c: whether a movie is giving the input now, and its part of each frame's start.
+bool movieHolds(void);
+void movieFrame(struct NDS*);
 // Saves, as the frontend's files hold them. NDS_SAVE_GAME is the card's backup chip, a NAND card's
 // read/write region or a DSi title's public.sav; NDS_SAVE_PRIVATE is a DSi title's private.sav;
 // NDS_SAVE_GBA is the backup of the GBA cartridge in the GBA slot (given to ndsSetGbaCart).
@@ -610,6 +624,8 @@ uint32_t slot2SaveWrites(const struct NDS*);
 // The solar sensor's port and counter, a state section of their own (after the struct, so states
 // made before it keep their layout and load with the port as a reset leaves it).
 size_t slot2SensorBytes(void);
+// The sunlight given to ndsSetSunlight (0 without a GBA cartridge).
+int slot2Sunlight(const struct NDS*);
 void slot2SensorSave(const struct NDS*, uint8_t* out);
 void slot2SensorLoad(struct NDS*, const uint8_t* in);
 // The serial EEPROM's transfer under way, a section of its own for carts that have one.
