@@ -36,6 +36,7 @@ add_library(arq_nds STATIC
 	src/io.c
 	src/link.c
 	src/movie.c
+	src/online.c
 	src/script.c
 	src/ndma.c
 	src/nds.c

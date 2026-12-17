@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "link.h"
+#include "online.h"
 #include "nds.h"
 #include "spu.h"
 
@@ -418,8 +419,9 @@ static struct {
 	int64_t cmdCountTime;
 } air;
 
+// Linked to other copies, or to the online access point (online.c), which the chip hears as another.
 static bool linked(const struct NDS* nds) {
-	return linkJoined(nds);
+	return linkJoined(nds) || onlineOn(nds);
 }
 
 static bool acknowledged(const struct NDS* nds) {
@@ -463,7 +465,11 @@ static void send(struct NDS* nds, struct LinkFrame* f, int64_t when) {
 	f->start = when + preambleAt(nds, f->rate);
 	f->end = f->start + bytesAt(f->rate, f->length + 4);
 	f->aid = (uint8_t) (R(nds, W_AID_LOW) & 0xF);
-	linkSend(nds, f);
+	if (onlineOn(nds)) {
+		onlineSend(nds, f);
+	} else {
+		linkSend(nds, f);
+	}
 }
 
 // A transfer from a slot starts at `when`: the frame goes on the air as it will be once the preamble
@@ -890,7 +896,7 @@ static void cmdStep(struct NDS* nds) {
 
 // The next time something on the air is due: a heard frame's start or end, the reply, the link's step.
 static int64_t airNext(const struct NDS* nds) {
-	int64_t next = linkNext(nds);
+	int64_t next = onlineOn(nds) ? onlineNext(nds) : linkNext(nds);
 	for (int i = 0; i < air.count; ++i) {
 		int64_t const t = air.heard[i].started ? air.heard[i].frame.end : air.heard[i].frame.start;
 		next = t < next ? t : next;
@@ -918,7 +924,11 @@ static void airEvent(struct NDS* nds, int64_t when) {
 		}
 		++i;
 	}
-	if (linkNext(nds) <= when) {
+	if (onlineOn(nds)) {
+		if (onlineNext(nds) <= when) {
+			onlineStep(nds, when);
+		}
+	} else if (linkNext(nds) <= when) {
 		linkStep(nds, when);
 	}
 }
@@ -1151,7 +1161,10 @@ void wifiReset(struct NDS* nds) {
 	w->txSlot = -1;
 	w->usTime = nds->now;
 	if (linked(nds)) {
-		linkRebase(nds);
+		if (linkJoined(nds)) {
+			linkRebase(nds);
+		}
+		onlineRebase(nds);
 		wifiLinkChanged(nds);
 	}
 }

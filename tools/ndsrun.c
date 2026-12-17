@@ -12,6 +12,7 @@
 #include "video.h"
 #include "link.h"
 #include "script.h"
+#include "online.h"
 
 #if defined(ARQ_NDS_GPU)
 #include "gfx-egl.h"
@@ -45,6 +46,8 @@
 //                          each frame's input
 //   --play FILE            plays an input movie back: starts from its state, with its input (the
 //                          options that give input do nothing), and prints the frame it ended at
+//   --online DNS           online play through the access point (src/online.c), DNS "wiimmfi", "system"
+//                          or an IPv4 address; frames then come at the console's speed
 //   --lua FILE             runs a Lua script (src/script.c); what it draws shows in --ppm-every's
 //                          pictures, not in --hash
 //   --gdb PORT             the debugger (src/debug.c): GDB attaches to the ARM9 on PORT and the ARM7
@@ -252,7 +255,7 @@ int main(int argc, char** argv) {
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE] [--gdb PORT] [--lua FILE]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE] [--gdb PORT] [--lua FILE] [--online DNS]\n", argv[0]);
 		return 1;
 	}
 	size_t n9, n7, nf, nr;
@@ -280,6 +283,7 @@ int main(int argc, char** argv) {
 	const char* movieOut = NULL;
 	int gdbPort = 0;
 	const char* luaPath = NULL;
+	const char* onlineDns = NULL;
 	const char* movieIn = NULL;
 	const char* gpuName = NULL;
 	int scale = 1;
@@ -402,6 +406,8 @@ int main(int argc, char** argv) {
 			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
 			timing = true;
+		} else if (!strcmp(argv[i], "--online") && i + 1 < argc) {
+			onlineDns = argv[++i];
 		} else if (!strcmp(argv[i], "--lua") && i + 1 < argc) {
 			luaPath = argv[++i];
 		} else if (!strcmp(argv[i], "--gdb") && i + 1 < argc) {
@@ -589,6 +595,17 @@ int main(int argc, char** argv) {
 		free(state);
 		first = (long) nds->frame;
 	}
+	if (onlineDns) {
+		if (runahead > 0) {
+			fprintf(stderr, "--online can't run with --runahead\n");
+			return 1;
+		}
+		char error[256];
+		if (!onlineStart(nds, !strcmp(onlineDns, "wiimmfi") ? ONLINE_WIIMMFI_DNS : onlineDns, error, sizeof(error))) {
+			fprintf(stderr, "--online: %s\n", error);
+			return 1;
+		}
+	}
 	if (luaPath) {
 		char error[512];
 		if (!ndsScriptLoad(nds, luaPath, error, sizeof(error))) {
@@ -718,6 +735,24 @@ int main(int argc, char** argv) {
 			ndsSkipFrame(nds, true, false);
 		}
 		ndsRunFrame(nds);
+		// Online, at the console's own speed, so the network's round trips take the time they would.
+		if (onlineDns) {
+			static struct timespec next;
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			if (!next.tv_sec) {
+				next = now;
+			}
+			next.tv_nsec += 16715000;
+			if (next.tv_nsec >= 1000000000) {
+				next.tv_nsec -= 1000000000;
+				++next.tv_sec;
+			}
+			if (next.tv_sec > now.tv_sec || (next.tv_sec == now.tv_sec && next.tv_nsec > now.tv_nsec)) {
+				nanosleep(&(struct timespec) { next.tv_sec - now.tv_sec - (next.tv_nsec < now.tv_nsec),
+					(next.tv_nsec - now.tv_nsec + 1000000000) % 1000000000 }, NULL);
+			}
+		}
 		if (wav) {
 			fwrite(nds->audio, 4, (size_t) nds->audioCount, wav);
 			wavBytes += (uint32_t) nds->audioCount * 4;

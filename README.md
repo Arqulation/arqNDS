@@ -24,8 +24,8 @@ plainly.
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Copies on one machine can share a channel (local wireless, below): frames pass between them, unicast frames are acknowledged, and multiplay commands get their replies |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: wifi over the internet, local wireless between machines (only copies on one machine
-share a channel), the DSi's newer wifi and the DSP's microphone input.
+Not there yet: local wireless between machines (only copies on one machine share a channel), online
+play for DSi titles in DSi mode, the DSi's newer wifi and the DSP's microphone input.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -139,7 +139,7 @@ The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, 
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
-microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls and Local Wireless under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
+microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls, Local Wireless and Online under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
@@ -193,6 +193,19 @@ that stops (a paused frontend) holds the others for up to two seconds, then they
 waiting for it. While it's on, states can't be loaded, so run-ahead is off. Copies started from the
 same firmware get different MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md`
 says what it is built from.
+
+Online lets games play over the internet through a community server that stands in for Nintendo's
+Wi-Fi Connection, Wiimmfi or one of your own. The console finds an access point named arqNDS, which
+the game's connection settings list (Connection 1, 2 or 3, whichever was free); behind it the core
+gives the console an address, asks the server's DNS for names and carries the game's traffic through
+this machine's network. Wiimmfi uses Wiimmfi's DNS server; System DNS uses this machine's own, for a
+server of your own that its DNS points the Nintendo names at. Nintendo's servers took logins over an
+old SSL that the community servers don't speak, so, as their patchers do, the game's https addresses
+for Nintendo's servers become http ones in memory while it's on. The connection settings, with the
+console's Wi-Fi Connection ID that games keep in their saves too, stay in `arqNDS online
+settings.bin` in the save folder; the firmware file isn't written. DS mode only, and not with Local
+Wireless. While it's on, states can't be loaded, so run-ahead is off. `ndsrun --online wiimmfi` (or
+`system`, or a DNS server's address) does the same. Windows builds don't have it yet.
 
 Input movies record what the player does from a point on and play it back exactly. A movie is a save
 state followed by every frame's keys, pen, lid, microphone and GBA slot devices, so it plays back on

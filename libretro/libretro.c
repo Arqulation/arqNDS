@@ -7,6 +7,7 @@
 
 #include "link.h"
 #include "script.h"
+#include "online.h"
 #include "nds.h"
 #include "png.h"
 #include "dsi.h"
@@ -228,6 +229,13 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"for games' local play and DS Download Play. They keep step with each other, so one that pauses holds "
 		"the others for up to two seconds. While it's on, states can't be loaded, so run-ahead is off.",
 		NULL, "link", { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
+	{ "arq_nds_online", "Online", NULL,
+		"Games' online play through a community server that stands in for Nintendo's Wi-Fi Connection: the "
+		"console sees an access point named arqNDS, set up in its connection settings, and reaches the server "
+		"through this machine's network. Wiimmfi uses its DNS server; System DNS uses this machine's own, for a "
+		"server of your own. DS mode only, and not with Local Wireless. While it's on, states can't be loaded, "
+		"so run-ahead is off.",
+		NULL, "link", { { "off", "Off" }, { "wiimmfi", "Wiimmfi" }, { "system", "System DNS" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_save_chip", "Save Chip", NULL,
 		"The game card's backup chip. Auto works it out from how the game uses it, which suits nearly every "
 		"game; choose one if a game can't save or says its save is damaged. With Auto a save file already "
@@ -1338,6 +1346,8 @@ static void compose(void) {
 static char savePaths[2][4096];
 // The game's Lua script, beside its save.
 static char scriptPath[4096];
+// The game's connection settings from the firmware while online (online.h), kept for every game.
+static char onlinePath[4096];
 // The homebrew SD card's image, which all homebrew shares as it would a flashcard's card.
 static char sdPath[4096];
 static uint32_t saveSeen, saveWritten, gbaSaveWritten;
@@ -1424,6 +1434,7 @@ static void namesaves(const char* gamePath) {
 	snprintf(savePaths[1], sizeof(savePaths[1]), "%s/%s.private.sav", dir, stem);
 	snprintf(sdPath, sizeof(sdPath), "%s/arqNDS SD card.img", dir);
 	snprintf(scriptPath, sizeof(scriptPath), "%s/%s.lua", dir, stem);
+	snprintf(onlinePath, sizeof(onlinePath), "%s/arqNDS online settings.bin", dir);
 }
 
 // ---- Loading
@@ -1794,6 +1805,63 @@ static void localWireless(void) {
 	}
 }
 
+// Online play: the access point while the option is on. The connection settings (the console's
+// Wi-Fi Connection ID with them) come from their own file, and go back to it once a second when the
+// game has changed them.
+static uint8_t onlineKept[ONLINE_SETTINGS_SIZE];
+
+static void keepOnlineSettings(void) {
+	uint8_t const* const now = onlineSettings(nds);
+	if (memcmp(now, onlineKept, sizeof(onlineKept))) {
+		memcpy(onlineKept, now, sizeof(onlineKept));
+		writeFile(onlinePath, onlineKept, sizeof(onlineKept));
+	}
+}
+
+static void online(void) {
+	static int current, failed, frames;
+	int const want = optionIs(environ_cb, "arq_nds_online", "wiimmfi") ? 1 : optionIs(environ_cb, "arq_nds_online", "system") ? 2 : 0;
+	if (want != current && onlineOn(nds)) {
+		keepOnlineSettings();
+		onlineStop(nds);
+	}
+	if (!want || (want == current && onlineOn(nds))) {
+		current = want;
+		failed = want ? failed : 0;
+		if (onlineOn(nds) && ++frames >= 60) {
+			frames = 0;
+			keepOnlineSettings();
+		}
+		return;
+	}
+	current = want;
+	if (failed == want) {
+		return;
+	}
+	FILE* const f = fopen(onlinePath, "rb");
+	if (f) {
+		uint8_t kept[ONLINE_SETTINGS_SIZE];
+		if (fread(kept, 1, sizeof(kept), f) == sizeof(kept)) {
+			memcpy(onlineSettings(nds), kept, sizeof(kept));
+		}
+		fclose(f);
+	}
+	memcpy(onlineKept, onlineSettings(nds), sizeof(onlineKept));
+	char error[256];
+	if (!onlineStart(nds, want == 1 ? ONLINE_WIIMMFI_DNS : "system", error, sizeof(error))) {
+		failed = want;
+		if (log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: online: %s\n", error);
+		}
+		char text[300];
+		snprintf(text, sizeof(text), "Online play couldn't start: %s", error);
+		struct retro_message message = { text, 300 };
+		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+		return;
+	}
+	keepOnlineSettings();
+}
+
 // Input movies (src/movie.c), for the app's Extras tab: what 0 stops one, 1 records one from now
 // into path, 2 plays path's back. False, with why in error, when it couldn't start.
 bool arqNdsMovie(int what, const char* path, char* error, size_t size) {
@@ -1880,6 +1948,10 @@ void retro_unload_game(void) {
 	}
 	ndsMovieStop(nds);
 	ndsScriptStop();
+	if (onlineOn(nds)) {
+		keepOnlineSettings();
+		onlineStop(nds);
+	}
 	ndsDebugClose();
 	linkLeave(nds);
 	if (ndsSaveWrites(nds) != saveWritten) {
@@ -1946,6 +2018,7 @@ void retro_run(void) {
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
 	localWireless();
+	online();
 	debugger();
 	luaScript();
 	movieEnded();
@@ -2093,10 +2166,11 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	// Linked, a copy that went back in time would be out of step with the others; a movie being
+	// Linked, a copy that went back in time would be out of step with the others (online, with the
+	// servers); a movie being
 	// recorded or played would take the frames run again as more.
 	int const movie = nds ? ndsMovieMode(nds) : NDS_MOVIE_OFF;
-	if (!nds || linkJoined(nds) || movie == NDS_MOVIE_RECORDING || movie == NDS_MOVIE_PLAYING
+	if (!nds || linkJoined(nds) || onlineOn(nds) || movie == NDS_MOVIE_RECORDING || movie == NDS_MOVIE_PLAYING
 	    || !ndsLoadState(nds, data, size)) {
 		return false;
 	}

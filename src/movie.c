@@ -19,6 +19,7 @@
 #include "nds.h"
 #include "cart.h"
 #include "link.h"
+#include "online.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,8 +103,8 @@ static void slotNow(const struct NDS* nds, uint16_t* paddle, uint16_t* piano, ui
 
 bool ndsMovieRecord(struct NDS* nds, const char* path, char* error, size_t size) {
 	ndsMovieStop(nds);
-	if (linkJoined(nds)) {
-		fail(error, size, "Not while linked to other copies");
+	if (linkJoined(nds) || onlineOn(nds)) {
+		fail(error, size, linkJoined(nds) ? "Not while linked to other copies" : "Not while online");
 		return false;
 	}
 	size_t const stateSize = ndsStateSize(nds);
@@ -138,8 +139,8 @@ bool ndsMovieRecord(struct NDS* nds, const char* path, char* error, size_t size)
 
 bool ndsMoviePlay(struct NDS* nds, const char* path, char* error, size_t size) {
 	ndsMovieStop(nds);
-	if (linkJoined(nds)) {
-		fail(error, size, "Not while linked to other copies");
+	if (linkJoined(nds) || onlineOn(nds)) {
+		fail(error, size, linkJoined(nds) ? "Not while linked to other copies" : "Not while online");
 		return false;
 	}
 	FILE* const f = fopen(path, "rb");
