@@ -5,6 +5,10 @@
 
 // arqNDS as a libretro core: DS and DSi game cards, and DSiware.
 
+#if !defined(_WIN32)
+#define _GNU_SOURCE
+#endif
+
 #include "link.h"
 #include "script.h"
 #include "online.h"
@@ -33,6 +37,11 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #ifndef ARQ_NDS_VERSION
 #define ARQ_NDS_VERSION "0.9"
@@ -225,10 +234,26 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"count, or Off plays player 1's alone.",
 		NULL, "link", { { "off", "Off" }, { "everyone", "Everyone" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_local_wireless", "Local Wireless", NULL,
-		"Copies of arqNDS on this machine with this on hear each other's wireless, as consoles side by side do: "
-		"for games' local play and DS Download Play. They keep step with each other, so one that pauses holds "
-		"the others for up to two seconds. While it's on, states can't be loaded, so run-ahead is off.",
-		NULL, "link", { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
+		"Consoles that hear each other's wireless, as consoles side by side do: for games' local play and DS "
+		"Download Play. Same Machine: copies of arqNDS on this machine with it on, kept exactly in step (one "
+		"that pauses holds the others for up to two seconds). Together: a second console beside this one, on "
+		"a channel of its own, as Together Console and Together Controls set it (Software renderer; not on "
+		"Windows). Network Host and Network Join: copies on other machines, over the network (Join takes the "
+		"address in arqNDS link address.txt in the save folder, else the first host on the local network, "
+		"waiting up to ten seconds); they keep step loosely, and best on a local network. While it's on, "
+		"states can't be loaded, so run-ahead is off.",
+		NULL, "link",
+		{ { "off", "Off" }, { "on", "Same Machine" }, { "together", "Together" }, { "host", "Network Host" }, { "join", "Network Join" },
+			{ NULL, NULL } },
+		"off" },
+	{ "arq_nds_together_console", "Together Console", NULL,
+		"What the second console of Local Wireless Together starts: the same game, or the console's menu, for "
+		"DS Download Play from this one. It saves in arqNDS Together in the save folder. Applies when Together "
+		"starts.",
+		NULL, "link", { { "game", "Same Game" }, { "menu", "Console Menu" }, { NULL, NULL } }, "game" },
+	{ "arq_nds_together_controls", "Together Controls", NULL,
+		"Which console of Local Wireless Together the controls play: the first, on the left, or the second.",
+		NULL, "link", { { "first", "First Console" }, { "second", "Second Console" }, { NULL, NULL } }, "first" },
 	{ "arq_nds_online", "Online", NULL,
 		"Games' online play through a community server that stands in for Nintendo's Wi-Fi Connection: the "
 		"console sees an access point named arqNDS, set up in its connection settings, and reaches the server "
@@ -942,7 +967,8 @@ static void geometry(struct retro_game_geometry* g) {
 	g->base_width = shownW() * (unsigned) scale;
 	g->base_height = shownH() * (unsigned) scale;
 	// Either way round, for Screen Rotation.
-	g->max_width = OUT_MAX_H * (unsigned) scale;
+	// Twice as wide for Together's second console beside the first.
+	g->max_width = OUT_MAX_W * 2 * (unsigned) scale;
 	g->max_height = OUT_MAX_H * (unsigned) scale;
 	g->aspect_ratio = (float) shownW() / (float) shownH();
 }
@@ -1072,6 +1098,349 @@ static void drawCursorOn(const struct Place* at) {
 static void compose(void);
 
 // The picture to the frontend: on the GPU at the renderer's resolution, or the layout as it is.
+// ---- Together: a second console beside the first, linked to it (Local Wireless: Together). It is
+// another copy of this core: the library copied and loaded again, so it has all of its own state,
+// running its frames on a thread of its own while this one runs. It draws with Software, saves in
+// "arqNDS Together" in the save folder, starts the same game or (Together Console: Console Menu) the
+// console's menu, for DS Download Play, and takes the controls when Together Controls says so. Its
+// picture goes beside this console's (Software renderer, unturned).
+
+#if !defined(_WIN32)
+static struct {
+	void* lib;
+	char libPath[1024];
+	void (*setEnvironment)(retro_environment_t);
+	void (*setVideo)(retro_video_refresh_t);
+	void (*setAudio)(retro_audio_sample_t);
+	void (*setAudioBatch)(retro_audio_sample_batch_t);
+	void (*setPoll)(retro_input_poll_t);
+	void (*setInput)(retro_input_state_t);
+	void (*init)(void);
+	void (*deinit)(void);
+	bool (*load)(const struct retro_game_info*);
+	void (*unload)(void);
+	void (*run)(void);
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t wake;
+	bool go, done, quit, running, menu, updated;
+	uint32_t* frame;
+	unsigned w, h;
+	char saveDir[1024];
+} pair = { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER };
+static char gamePath[4096];
+static bool pairControls;
+static retro_input_state_t realInput;
+
+static bool pairEnvironment(unsigned cmd, void* data) {
+	switch (cmd) {
+	case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+	case RETRO_ENVIRONMENT_SET_MESSAGE:
+		return environ_cb(cmd, data);
+	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+		*(const char**) data = pair.saveDir;
+		return true;
+	case RETRO_ENVIRONMENT_GET_VARIABLE: {
+		struct retro_variable* const v = data;
+		// On the channel in its save folder, which this console joins too; no GPU, online, script or
+		// debugger of its own.
+		static const char* const fixed[][2] = { { "arq_nds_local_wireless", "on" }, { "arq_nds_renderer", "Software" },
+			{ "arq_nds_online", "off" }, { "arq_nds_lua", "off" }, { "arq_nds_debugger", "off" },
+			{ "arq_nds_shared_controls", "off" } };
+		for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); ++i) {
+			if (!strcmp(v->key, fixed[i][0])) {
+				v->value = fixed[i][1];
+				return true;
+			}
+		}
+		if (!strcmp(v->key, "arq_nds_start") && pair.menu) {
+			v->value = "menu";
+			return true;
+		}
+		return environ_cb(cmd, data);
+	}
+	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+		*(bool*) data = pair.updated;
+		pair.updated = false;
+		return true;
+	case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+		return *(const enum retro_pixel_format*) data == RETRO_PIXEL_FORMAT_XRGB8888;
+	case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+		*(bool*) data = false;
+		return true;
+	case RETRO_ENVIRONMENT_SET_GEOMETRY:
+	case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+	case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
+	case RETRO_ENVIRONMENT_SET_VARIABLES:
+	case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
+	case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
+		return true;
+	}
+	return false;
+}
+
+static void pairVideo(const void* data, unsigned w, unsigned h, size_t pitch) {
+	if (!data || data == RETRO_HW_FRAME_BUFFER_VALID || w == 0 || h == 0) {
+		return;
+	}
+	pthread_mutex_lock(&pair.lock);
+	if (w != pair.w || h != pair.h) {
+		free(pair.frame);
+		pair.frame = malloc((size_t) w * h * sizeof(uint32_t));
+		pair.w = pair.frame ? w : 0;
+		pair.h = pair.frame ? h : 0;
+	}
+	for (unsigned y = 0; pair.frame && y < h; ++y) {
+		memcpy(pair.frame + (size_t) y * w, (const uint8_t*) data + (size_t) y * pitch, w * sizeof(uint32_t));
+	}
+	pthread_mutex_unlock(&pair.lock);
+}
+
+static void pairAudio(int16_t left, int16_t right) {
+	(void) left;
+	(void) right;
+}
+
+static size_t pairAudioBatch(const int16_t* data, size_t frames) {
+	(void) data;
+	return frames;
+}
+
+static void pairPoll(void) {
+}
+
+// The controls go to one console: the second while Together Controls says so.
+static int16_t pairInput(unsigned port, unsigned device, unsigned index, unsigned id) {
+	return pairControls && realInput ? realInput(port, device, index, id) : 0;
+}
+
+static int16_t mainInput(unsigned port, unsigned device, unsigned index, unsigned id) {
+	return pair.running && pairControls ? 0 : realInput ? realInput(port, device, index, id) : 0;
+}
+
+static void* pairThread(void* unused) {
+	(void) unused;
+	pthread_mutex_lock(&pair.lock);
+	for (;;) {
+		while (!pair.go && !pair.quit) {
+			pthread_cond_wait(&pair.wake, &pair.lock);
+		}
+		if (pair.quit) {
+			break;
+		}
+		pair.go = false;
+		pthread_mutex_unlock(&pair.lock);
+		pair.run();
+		pthread_mutex_lock(&pair.lock);
+		pair.done = true;
+		pthread_cond_broadcast(&pair.wake);
+	}
+	pthread_mutex_unlock(&pair.lock);
+	return NULL;
+}
+
+static void pairStop(void) {
+	if (pair.running) {
+		pthread_mutex_lock(&pair.lock);
+		pair.quit = true;
+		pthread_cond_broadcast(&pair.wake);
+		pthread_mutex_unlock(&pair.lock);
+		pthread_join(pair.thread, NULL);
+		pair.unload();
+		pair.deinit();
+		pair.running = false;
+	}
+	if (pair.lib) {
+		dlclose(pair.lib);
+		pair.lib = NULL;
+		unlink(pair.libPath);
+	}
+	free(pair.frame);
+	pair.frame = NULL;
+	pair.w = pair.h = 0;
+}
+
+static bool copyFile(const char* from, const char* to) {
+	FILE* const in = fopen(from, "rb");
+	FILE* const out = in ? fopen(to, "wb") : NULL;
+	bool ok = in && out;
+	char buffer[65536];
+	size_t n;
+	while (ok && (n = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+		ok = fwrite(buffer, 1, n, out) == n;
+	}
+	if (in) {
+		fclose(in);
+	}
+	if (out && fclose(out) != 0) {
+		ok = false;
+	}
+	return ok;
+}
+
+static bool pairStart(const char* saveFolder, char* error, size_t errorSize) {
+	Dl_info self;
+	if (!gamePath[0] || !dladdr((void*) retro_run, &self) || !self.dli_fname) {
+		snprintf(error, errorSize, "can't find this core's library");
+		return false;
+	}
+	// A copy of the library, somewhere it can be loaded from.
+	const char* const places[] = { getenv("TMPDIR"), "/tmp", saveFolder };
+	for (size_t i = 0; i < sizeof(places) / sizeof(places[0]) && !pair.lib; ++i) {
+		if (!places[i] || !*places[i]) {
+			continue;
+		}
+		snprintf(pair.libPath, sizeof(pair.libPath), "%s/arqnds-together-%ld.so", places[i], (long) getpid());
+		if (copyFile(self.dli_fname, pair.libPath)) {
+			pair.lib = dlopen(pair.libPath, RTLD_NOW | RTLD_LOCAL);
+			if (!pair.lib) {
+				unlink(pair.libPath);
+			}
+		}
+	}
+	if (!pair.lib) {
+		snprintf(error, errorSize, "can't load a second copy of the core");
+		return false;
+	}
+#define PAIR_FUNCTION(field, name) *(void**) &pair.field = dlsym(pair.lib, name)
+	PAIR_FUNCTION(setEnvironment, "retro_set_environment");
+	PAIR_FUNCTION(setVideo, "retro_set_video_refresh");
+	PAIR_FUNCTION(setAudio, "retro_set_audio_sample");
+	PAIR_FUNCTION(setAudioBatch, "retro_set_audio_sample_batch");
+	PAIR_FUNCTION(setPoll, "retro_set_input_poll");
+	PAIR_FUNCTION(setInput, "retro_set_input_state");
+	PAIR_FUNCTION(init, "retro_init");
+	PAIR_FUNCTION(deinit, "retro_deinit");
+	PAIR_FUNCTION(load, "retro_load_game");
+	PAIR_FUNCTION(unload, "retro_unload_game");
+	PAIR_FUNCTION(run, "retro_run");
+#undef PAIR_FUNCTION
+	if (!pair.setEnvironment || !pair.setVideo || !pair.setAudio || !pair.setAudioBatch || !pair.setPoll || !pair.setInput
+	    || !pair.init || !pair.deinit || !pair.load || !pair.unload || !pair.run) {
+		pairStop();
+		snprintf(error, errorSize, "the core's copy lacks a libretro function");
+		return false;
+	}
+	pair.setEnvironment(pairEnvironment);
+	pair.setVideo(pairVideo);
+	pair.setAudio(pairAudio);
+	pair.setAudioBatch(pairAudioBatch);
+	pair.setPoll(pairPoll);
+	pair.setInput(pairInput);
+	pair.init();
+	pair.menu = optionIs(environ_cb, "arq_nds_together_console", "menu");
+	struct retro_game_info const game = { gamePath, NULL, 0, NULL };
+	if (!pair.load(&game)) {
+		pair.deinit();
+		pairStop();
+		snprintf(error, errorSize, "the second console couldn't start the game");
+		return false;
+	}
+	pair.go = pair.done = pair.quit = false;
+	if (pthread_create(&pair.thread, NULL, pairThread, NULL) != 0) {
+		pair.unload();
+		pair.deinit();
+		pairStop();
+		snprintf(error, errorSize, "can't start the second console's thread");
+		return false;
+	}
+	pair.running = true;
+	return true;
+}
+
+// Each frame the second console runs at the same time as this one: started before, waited for after.
+static void pairFrameStart(void) {
+	if (!pair.running) {
+		return;
+	}
+	pthread_mutex_lock(&pair.lock);
+	pair.go = true;
+	pair.done = false;
+	pthread_cond_broadcast(&pair.wake);
+	pthread_mutex_unlock(&pair.lock);
+}
+
+static void pairFrameEnd(void) {
+	if (!pair.running) {
+		return;
+	}
+	pthread_mutex_lock(&pair.lock);
+	while (!pair.done) {
+		pthread_cond_wait(&pair.wake, &pair.lock);
+	}
+	pthread_mutex_unlock(&pair.lock);
+}
+
+// This console's picture with the second's to its right, as one.
+static bool pairPresent(const uint32_t* pixels, unsigned w, unsigned h) {
+	if (!pair.running) {
+		return false;
+	}
+	static uint32_t* both;
+	static size_t room;
+	static unsigned toldW, toldH;
+	pthread_mutex_lock(&pair.lock);
+	unsigned const W = w + pair.w, H = h > pair.h ? h : pair.h;
+	if ((size_t) W * H > room) {
+		free(both);
+		room = (size_t) W * H;
+		both = malloc(room * sizeof(uint32_t));
+	}
+	if (!both) {
+		room = 0;
+		pthread_mutex_unlock(&pair.lock);
+		return false;
+	}
+	for (unsigned y = 0; y < H; ++y) {
+		uint32_t* const row = both + (size_t) y * W;
+		if (y < h) {
+			memcpy(row, pixels + (size_t) y * w, w * sizeof(uint32_t));
+		} else {
+			memset(row, 0, w * sizeof(uint32_t));
+		}
+		if (y < pair.h) {
+			memcpy(row + w, pair.frame + (size_t) y * pair.w, pair.w * sizeof(uint32_t));
+		} else {
+			memset(row + w, 0, pair.w * sizeof(uint32_t));
+		}
+	}
+	pthread_mutex_unlock(&pair.lock);
+	if (W != toldW || H != toldH) {
+		struct retro_game_geometry g = { W, H, OUT_MAX_W * 2, OUT_MAX_H, (float) W / (float) H };
+		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+		toldW = W;
+		toldH = H;
+	}
+	video_cb(both, W, H, W * sizeof(uint32_t));
+	return true;
+}
+#else
+static char gamePath[4096];
+static bool pairControls;
+static retro_input_state_t realInput;
+static int16_t mainInput(unsigned port, unsigned device, unsigned index, unsigned id) {
+	return realInput ? realInput(port, device, index, id) : 0;
+}
+static void pairStop(void) {
+}
+static bool pairStart(const char* saveFolder, char* error, size_t errorSize) {
+	(void) saveFolder;
+	snprintf(error, errorSize, "Together isn't in Windows builds yet");
+	return false;
+}
+static void pairFrameStart(void) {
+}
+static void pairFrameEnd(void) {
+}
+static bool pairPresent(const uint32_t* pixels, unsigned w, unsigned h) {
+	(void) pixels;
+	(void) w;
+	(void) h;
+	return false;
+}
+#endif
+
 static void present(void) {
 #ifdef ARQ_NDS_GPU
 	GfxTexture* target = gpu ? pictureTarget((int) shownW() * scale, (int) shownH() * scale) : NULL;
@@ -1135,7 +1504,9 @@ static void present(void) {
 		video_cb(turned, w, h, w * sizeof(uint32_t));
 		return;
 	}
-	video_cb(out, outW, outH, outW * sizeof(uint32_t));
+	if (!pairPresent(out, outW, outH)) {
+		video_cb(out, outW, outH, outW * sizeof(uint32_t));
+	}
 }
 
 // For the standalone app on a device with two displays: where the screen shown first (the top one,
@@ -1628,6 +1999,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if ((!bios9 || !bios7 || !firmware) && log_cb) {
 		log_cb(RETRO_LOG_INFO, "arqNDS: built in:%s%s%s\n", bios9 ? "" : " bios9.bin", bios7 ? "" : " bios7.bin", firmware ? "" : " firmware.bin");
 	}
+	snprintf(gamePath, sizeof(gamePath), "%s", game->path);
 	uint8_t* rom = readGame(game->path, &nr);
 	if (!rom || nr < 0x200) {
 		free(bios9);
@@ -1773,34 +2145,90 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 	return false;
 }
 
-// Local wireless: the channel is a file in the save folder (or the system folder), shared by every copy
-// that has the option on.
-static void localWireless(void) {
-	bool const want = optionIs(environ_cb, "arq_nds_local_wireless", "on");
-	if (want == linkJoined(nds)) {
-		return;
-	}
-	if (!want) {
-		linkLeave(nds);
-		return;
-	}
-	static bool failed;
-	if (failed) {
-		return;
-	}
+// Local wireless (the Local Wireless option): Same Machine joins the channel file in the save folder (or
+// the system folder) that every copy with it on shares; Together starts a second console linked on a
+// channel of its own; Network Host takes copies on other machines in, Network Join joins one (the
+// address in "arqNDS link address.txt" in the save folder, else the first host on the local network).
+static const char* linkFolder(void) {
 	const char* folder = NULL;
 	if ((!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder || !*folder)
 	    && (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &folder) || !folder || !*folder)) {
 		folder = ".";
 	}
-	char path[1024], error[256];
-	snprintf(path, sizeof(path), "%s/arqnds-local-wireless", folder);
-	if (!linkJoin(nds, path, error, sizeof(error))) {
-		failed = true;
+	return folder;
+}
+
+static void localWireless(void) {
+	static const struct OptionChoice modes[] = { { "off", 0 }, { "on", 1 }, { "together", 2 }, { "host", 3 }, { "join", 4 } };
+	static int current, failed;
+	int const want = optionChoice(environ_cb, "arq_nds_local_wireless", modes, sizeof(modes) / sizeof(modes[0]), 0);
+	if (want == current && (want == 0 || linkJoined(nds))) {
+		return;
+	}
+	if (current != want) {
+		failed = 0;
+	}
+	if (current == 2 || want != current) {
+		if (current == 2) {
+			pairStop();
+			// Back to this console's picture alone.
+			struct retro_game_geometry g;
+			geometry(&g);
+			environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+		}
+		linkLeave(nds);
+	}
+	current = want;
+	if (!want || failed == want) {
+		return;
+	}
+	const char* const folder = linkFolder();
+	char path[1100], error[256] = "";
+	bool ok = false;
+	switch (want) {
+	case 1:
+		snprintf(path, sizeof(path), "%s/arqnds-local-wireless", folder);
+		ok = linkJoin(nds, path, error, sizeof(error));
+		break;
+	case 2: {
+#if !defined(_WIN32)
+		snprintf(pair.saveDir, sizeof(pair.saveDir), "%s/arqNDS Together", folder);
+		mkdir(pair.saveDir, 0755);
+		snprintf(path, sizeof(path), "%s/arqnds-local-wireless", pair.saveDir);
+		ok = linkJoin(nds, path, error, sizeof(error)) && pairStart(folder, error, sizeof(error));
+#else
+		ok = pairStart(folder, error, sizeof(error));
+#endif
+		if (!ok) {
+			linkLeave(nds);
+		}
+		break;
+	}
+	case 3:
+		ok = linkJoinNet(nds, true, NULL, 0, error, sizeof(error));
+		break;
+	case 4: {
+		snprintf(path, sizeof(path), "%s/arqNDS link address.txt", folder);
+		char address[256] = "auto";
+		FILE* const f = fopen(path, "r");
+		if (f) {
+			if (fgets(address, sizeof(address), f)) {
+				address[strcspn(address, " \r\n")] = 0;
+			}
+			fclose(f);
+		}
+		ok = linkJoinNet(nds, false, address[0] ? address : "auto", 0, error, sizeof(error));
+		break;
+	}
+	}
+	if (!ok) {
+		failed = want;
 		if (log_cb) {
 			log_cb(RETRO_LOG_WARN, "arqNDS: local wireless: %s\n", error);
 		}
-		struct retro_message message = { "Local wireless couldn't start", 240 };
+		static char text[320];
+		snprintf(text, sizeof(text), "Local wireless couldn't start: %s", error);
+		struct retro_message message = { text, 300 };
 		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
 	}
 }
@@ -1953,6 +2381,7 @@ void retro_unload_game(void) {
 		onlineStop(nds);
 	}
 	ndsDebugClose();
+	pairStop();
 	linkLeave(nds);
 	if (ndsSaveWrites(nds) != saveWritten) {
 		writeSaves();
@@ -2004,6 +2433,9 @@ void retro_run(void) {
 	bool updated = false;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
 		optionsForget();
+#if !defined(_WIN32)
+		pair.updated = true;
+#endif
 	}
 	bool const fast = fastMode();
 	if (fast != nds->fast) {
@@ -2117,7 +2549,10 @@ void retro_run(void) {
 	bool const skipNext = hidden ? false : (frameSkip && skipAfter(skipRun)) || lastHidden;
 	lastHidden = hidden;
 	ndsSkipFrame(nds, skip, skipNext);
+	pairControls = optionIs(environ_cb, "arq_nds_together_controls", "second");
+	pairFrameStart();
 	ndsRunFrame(nds);
+	pairFrameEnd();
 	updateRumble();
 	if (skip && canDupe && shownW() == oldW && shownH() == oldH) {
 		video_cb(NULL, shownW() * (unsigned) scale, shownH() * (unsigned) scale, 0);
@@ -2247,7 +2682,8 @@ void retro_set_input_poll(retro_input_poll_t cb) {
 }
 
 void retro_set_input_state(retro_input_state_t cb) {
-	input_state_cb = cb;
+	realInput = cb;
+	input_state_cb = mainInput;
 }
 
 void retro_init(void) {

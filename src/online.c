@@ -259,6 +259,9 @@ static bool anyOpen(void);
 
 // ---- Frames on the air
 
+// The access point's radio channel (its beacons say so too).
+enum { AP_CHANNEL = 6 };
+
 static struct Out* frameStart(uint8_t type, uint8_t flags, const uint8_t* to, const uint8_t* from) {
 	if (ap.outCount == OUT) {
 		return NULL;
@@ -306,7 +309,7 @@ static void networkBody(struct Out* o, bool beacon) {
 	putByte(o, 0);
 	putByte(o, sizeof(ssid) - 1);
 	put(o, ssid, sizeof(ssid) - 1);
-	static uint8_t const rates[] = { 1, 2, 0x82, 0x84 }, channel[] = { 3, 1, 6 }, tim[] = { 5, 4, 0, 1, 0, 0 };
+	static uint8_t const rates[] = { 1, 2, 0x82, 0x84 }, channel[] = { 3, 1, AP_CHANNEL }, tim[] = { 5, 4, 0, 1, 0, 0 };
 	put(o, rates, sizeof(rates));
 	put(o, channel, sizeof(channel));
 	if (beacon) {
@@ -331,6 +334,7 @@ static void toAir(struct NDS* nds, int64_t when) {
 		f.length = o->length;
 		f.aid = 0;
 		f.from = LINK_PEERS;
+		f.channel = AP_CHANNEL;
 		memcpy(f.data, o->data, o->length);
 		f.data[22] = (uint8_t) (ap.seq << 4);
 		f.data[23] = (uint8_t) (ap.seq >> 4);
@@ -934,6 +938,7 @@ static void acknowledge(struct NDS* nds, const struct LinkFrame* f) {
 	a.rate = 0x0A;
 	a.aid = 0;
 	a.from = LINK_PEERS;
+	a.channel = AP_CHANNEL;
 	a.start = f->end + us(10 + 192);
 	a.end = a.start + us(14 * 8);
 	wifiHear(nds, &a);
@@ -988,7 +993,8 @@ static void management(const struct LinkFrame* f, int subtype) {
 }
 
 void onlineSend(struct NDS* nds, const struct LinkFrame* f) {
-	if (!ap.on || f->length < 24) {
+	// Only what the console sends on the access point's channel reaches it.
+	if (!ap.on || f->length < 24 || (f->channel != 0 && f->channel != AP_CHANNEL)) {
 		return;
 	}
 	uint16_t const fc = (uint16_t) (f->data[0] | f->data[1] << 8);

@@ -32,7 +32,14 @@ Copies on one machine share a channel through a file they all map, in lockstep e
 microseconds, so a linked run is as repeatable as one alone. The wifi chip receives into its RX
 ring, acknowledges unicast frames and runs the multiplay command, reply and acknowledgement flow.
 Two test cards pass every command and frame, and the firmware's chat program works between two
-copies: a room seen, joined, and a message sent. Left: between machines, and Windows.
+copies: a room seen, joined, and a message sent. Since then: the radio's channel from the RF chip's
+registers and the firmware's tables (the frames of another channel aren't heard), collisions, carrier
+sense with a backoff, half duplex, the receive counters and W_CMD_STAT, and WEP; copies on other
+machines over TCP with looser timing; and Together, a second console in the same run (the core loads
+a second copy of itself; ndsrun starts two processes and merges their logs). Two copies of a kart
+game join and reach its game select, on one machine, in one run and over TCP. Left: DS Download Play stops after its first block (the radio's side is
+right: every reply comes in time and every block is read; what the download protocol wants next is
+still to find), and Windows.
 
 ## 11. Online wifi: done
 

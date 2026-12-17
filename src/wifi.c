@@ -27,9 +27,11 @@ enum {
 	W_IE = 0x012,
 	W_MACADDR = 0x018,
 	W_BSSID = 0x020,
+	W_MODE_WEP = 0x006,
 	W_AID_LOW = 0x028,
 	W_RETRYLIMIT = 0x02C,
 	W_RXCNT = 0x030,
+	W_WEP_CNT = 0x032,
 	W_INTERNAL_034 = 0x034,
 	W_POWER_US = 0x036,
 	W_POWER_TX = 0x038,
@@ -68,6 +70,7 @@ enum {
 	W_PREAMBLE = 0x0BC,
 	W_CMD_REPLYTIME = 0x0C4,
 	W_RXFILTER = 0x0D0,
+	W_RXLEN_CROP = 0x0DA,
 	W_US_COUNTCNT = 0x0E8,
 	W_US_COMPARECNT = 0x0EA,
 	W_CMD_COUNTCNT = 0x0EE,
@@ -86,7 +89,14 @@ enum {
 	W_RF_DATA1 = 0x17E,
 	W_RF_BUSY = 0x180,
 	W_RF_PINS = 0x19C,
+	W_RXSTAT_INC_IF = 0x1A8,
+	W_RXSTAT_INC_IE = 0x1AA,
+	W_RXSTAT_OVF_IF = 0x1AC,
+	W_RXSTAT_OVF_IE = 0x1AE,
+	W_RXSTAT = 0x1B0,
 	W_TX_ERR_COUNT = 0x1C0,
+	W_RX_COUNT = 0x1C4,
+	W_CMD_STAT = 0x1D0,
 	W_TX_SEQNO = 0x210,
 	W_RF_STATUS = 0x214,
 	W_IF_SET = 0x21C,
@@ -96,7 +106,9 @@ enum {
 enum {
 	IRQ_RX_DONE = 1 << 0,
 	IRQ_TX_DONE = 1 << 1,
+	IRQ_RXSTAT_INC = 1 << 2,
 	IRQ_TX_ERR = 1 << 3,
+	IRQ_RXSTAT_OVF = 1 << 4,
 	IRQ_TX_ERR_HALF = 1 << 5,
 	IRQ_RX_START = 1 << 6,
 	IRQ_TX_START = 1 << 7,
@@ -120,9 +132,60 @@ static bool lite(const struct NDS* nds) {
 	return nds->firmware[0x40] == 3;
 }
 
+// The radio's channel, 1-14, as the firmware's tables set the RF chip for it (GBATEK's "Change
+// Channels"): for type 2, two RF registers from the 3-byte values at F2h + (channel - 1) * 6; for
+// type 3, after the initial registers and the BB writes, each RF write's 15-byte record (the
+// register, then its value for channels 1-14). 0 when the RF chip is set for none of them (it hears
+// every channel then, as before there were channels).
+static int channel(const struct NDS* nds) {
+	const uint8_t* const fw = nds->firmware;
+	const uint32_t* const rf = nds->wifi.rf;
+	if (lite(nds)) {
+		uint32_t at = 0xCEu + fw[0x42];
+		if (at + 1 >= 0x200) {
+			return 0;
+		}
+		unsigned const bbWrites = fw[at], rfWrites = fw[0x43];
+		at += 1 + 15 * bbWrites;
+		if (rfWrites == 0 || at + 15 * rfWrites > 0x200) {
+			return 0;
+		}
+		for (int ch = 1; ch <= 14; ++ch) {
+			bool match = true;
+			for (unsigned i = 0; i < rfWrites && match; ++i) {
+				uint32_t const record = at + 15 * i;
+				match = (rf[fw[record] & 0x3F] & 0xFF) == fw[record + (uint32_t) ch];
+			}
+			if (match) {
+				return ch;
+			}
+		}
+		return 0;
+	}
+	for (int ch = 1; ch <= 14; ++ch) {
+		bool match = true;
+		for (int k = 0; k < 2 && match; ++k) {
+			uint32_t const at = 0xF2u + (uint32_t) (ch - 1) * 6 + (uint32_t) k * 3;
+			uint32_t const value = fw[at] | (uint32_t) fw[at + 1] << 8 | (uint32_t) fw[at + 2] << 16;
+			match = value != 0 && value != 0xFFFFFF && rf[(value >> 18) & 0x1F] == (value & 0x3FFFF);
+		}
+		if (match) {
+			return ch;
+		}
+	}
+	return 0;
+}
+
+// A log line's start when copies run together: the copy's tag and its channel time.
+static void stamp(const struct NDS* nds) {
+	if (ndsDebug.tag) {
+		fprintf(stderr, "[%c %lld] ", ndsDebug.tag, (long long) linkChannelTime(nds));
+	}
+}
+
 static void logAccess(struct NDS* nds, char what, uint32_t offset, uint32_t value) {
 	if (ndsDebug.wifiLog) {
-		fprintf(stderr, "wifi: %c %03x %04x, pc %08x, frame %u\n", what, offset, value, nds->arm7.r[15],
+		stamp(nds), fprintf(stderr, "wifi: %c %03x %04x, pc %08x, frame %u\n", what, offset, value, nds->arm7.r[15],
 			nds->frame);
 	}
 }
@@ -142,6 +205,53 @@ static void updateLine(struct NDS* nds) {
 static void irq(struct NDS* nds, uint16_t flags) {
 	R(nds, W_IF) |= flags;
 	updateLine(nds);
+}
+
+// Receive statistics (GBATEK's W_RXSTAT): 8-bit counters, one per bit of W_RXSTAT_INC_IF, at bytes
+// 1B0h and 1B2h-1BFh but for 1B9h and 1BBh, cleared when read. Each count sets its INC_IF bit (IRQ2
+// with INC_IE), and a counter's bit 7 its OVF_IF bit (IRQ4 with OVF_IE). W_RX_COUNT counts frames
+// received (with bits 3 and 6) in its low byte and errors (bits 2 and 5) in its high byte.
+enum {
+	RXSTAT_RATE = 1,
+	RXSTAT_LONG = 2,
+	RXSTAT_FULL = 3,
+	RXSTAT_FCS = 5,
+	RXSTAT_OK = 6,
+	RXSTAT_WEP = 9,
+	RXSTAT_DUPLICATE = 11,
+};
+
+static uint32_t rxStatByte(int bit) {
+	static uint8_t const at[13] = {0x0, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0xA, 0xC, 0xD, 0xE, 0xF};
+	return W_RXSTAT + at[bit];
+}
+
+static void rxStat(struct NDS* nds, int bit) {
+	uint32_t const at = rxStatByte(bit);
+	uint16_t* const reg = &nds->wifi.reg[at >> 1];
+	int const shift = (at & 1) * 8;
+	uint8_t const count = (uint8_t) ((*reg >> shift) + 1);
+	*reg = (uint16_t) ((*reg & ~(0xFF << shift)) | count << shift);
+	uint16_t flags = 0;
+	R(nds, W_RXSTAT_INC_IF) |= (uint16_t) (1u << bit);
+	if (R(nds, W_RXSTAT_INC_IE) & (1u << bit)) {
+		flags |= IRQ_RXSTAT_INC;
+	}
+	if (count & 0x80) {
+		R(nds, W_RXSTAT_OVF_IF) |= (uint16_t) (1u << bit);
+		if (R(nds, W_RXSTAT_OVF_IE) & (1u << bit)) {
+			flags |= IRQ_RXSTAT_OVF;
+		}
+	}
+	uint16_t const rx = R(nds, W_RX_COUNT);
+	if (bit == RXSTAT_FULL || bit == RXSTAT_OK) {
+		R(nds, W_RX_COUNT) = (uint16_t) ((rx & 0xFF00) | ((rx + 1) & 0xFF));
+	} else if (bit == RXSTAT_LONG || bit == RXSTAT_FCS) {
+		R(nds, W_RX_COUNT) = (uint16_t) ((rx & 0x00FF) | ((rx + 0x100) & 0xFF00));
+	}
+	if (flags) {
+		irq(nds, flags);
+	}
 }
 
 // The microsecond counter, W_US_COUNTCNT and W_POWER_US both on.
@@ -196,6 +306,8 @@ static bool linked(const struct NDS* nds);
 static bool acknowledged(const struct NDS* nds);
 static void listenForAcknowledgement(struct NDS* nds);
 static uint16_t cmdCount(struct NDS* nds, int64_t when);
+static int64_t mediumFree(struct NDS* nds, int64_t when);
+static void radioChanged(struct NDS* nds, int64_t when);
 
 // Power: asleep (W_POWERSTATE bit 9) the radio is idle; awake it listens. Waking raises IRQ11 and
 // lets waiting transfers go.
@@ -204,10 +316,12 @@ static void sleep(struct NDS* nds) {
 	R(nds, W_POWERSTATE) |= 0x200;
 	R(nds, W_RF_PINS) = 0x0046;
 	R(nds, W_RF_STATUS) = 9;
+	radioChanged(nds, armTime(nds));
 }
 
 static void wake(struct NDS* nds, int64_t when) {
 	R(nds, W_POWERSTATE) &= (uint16_t) ~0x202;
+	radioChanged(nds, when);
 	R(nds, W_RF_STATUS) = 1;
 	R(nds, W_RF_PINS) = 0x0084;
 	irq(nds, IRQ_RF_WAKEUP);
@@ -254,6 +368,11 @@ static int64_t frameTime(const struct NDS* nds, uint32_t header) {
 static void startTransfer(struct NDS* nds, int64_t when) {
 	struct Wifi* const w = &nds->wifi;
 	if (w->txSlot >= 0 || !(R(nds, W_MODE_RST) & 1) || (R(nds, W_POWERSTATE) & 0x200)) {
+		return;
+	}
+	// Carrier sense: with a frame on the air on its channel, the chip waits for it to end, the DIFS
+	// and a random backoff (mediumFree), then looks again.
+	if (linked(nds) && mediumFree(nds, when) > when) {
 		return;
 	}
 	// The command only linked: with nobody to answer it, alone it isn't sent.
@@ -352,6 +471,7 @@ static void transferStep(struct NDS* nds) {
 			w->txPhase = 4;
 			w->txWhen = end + microseconds(320);
 			listenForAcknowledgement(nds);
+			linkBarrier(nds, w->txWhen);
 			break;
 		}
 		noAcknowledgement(nds, end);
@@ -409,7 +529,9 @@ enum { HEARD = 32 };
 static struct {
 	struct Heard {
 		struct LinkFrame frame;
-		bool started, taken, bssid;
+		// lost: not heard at all (another channel, asleep, or sending); collided: another frame came
+		// over it, so it ends with a bad checksum.
+		bool started, taken, bssid, lost, collided;
 	} heard[HEARD];
 	int count;
 	bool acknowledged;
@@ -420,6 +542,26 @@ static struct {
 	bool haveCommandSeq;
 	int64_t replyWhen;
 	int64_t cmdCountTime;
+	// This copy's own last transmission on the air (it hears nothing meanwhile), a transfer waiting
+	// for the medium (0 for none), the backoff's random numbers, and the last sequence number from
+	// each sender (for duplicates).
+	int64_t ownStart, ownEnd;
+	int64_t deferWhen;
+	uint32_t backoff;
+	uint16_t lastSeq[256];
+	bool haveSeq[256];
+	// The copy whose multiplay commands this one answers, until when (a slave follows its master
+	// closely on the network link).
+	int master;
+	int64_t masterUntil;
+	// The radio's recent states (awake, channel), each from its time: a frame the link brings late is
+	// heard as the radio was when it really came.
+	struct RadioState {
+		int64_t from;
+		bool awake;
+		int channel;
+	} radio[16];
+	int radioCount;
 } air;
 
 // Linked to other copies, or to the online access point (online.c), which the chip hears as another.
@@ -464,10 +606,101 @@ static int64_t bytesAt(uint16_t rate, int64_t bytes) {
 	return microseconds(bytes * 8 / (rate == 0x14 ? 2 : 1));
 }
 
+// WEP (GBATEK): RC4 with the frame's 3-byte IV and one of the four keys at 5F80h in wifi RAM (32
+// bytes apart; the key ID in bits 6-7 of the IV's fourth byte), as long as W_MODE_WEP bits 3-5 say:
+// 1 5 bytes, 2 13, 3 16, 4 29 (others as 1). The ICV is the CRC-32 of the body after the IV.
+static uint32_t crc32(const uint8_t* p, size_t n) {
+	uint32_t c = 0xFFFFFFFFu;
+	for (size_t i = 0; i < n; ++i) {
+		c ^= p[i];
+		for (int k = 0; k < 8; ++k) {
+			c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+		}
+	}
+	return ~c;
+}
+
+static void rc4(const uint8_t* key, size_t keyLength, uint8_t* p, size_t n) {
+	uint8_t S[256];
+	for (int i = 0; i < 256; ++i) {
+		S[i] = (uint8_t) i;
+	}
+	for (int i = 0, j = 0; i < 256; ++i) {
+		j = (j + S[i] + key[i % keyLength]) & 0xFF;
+		uint8_t const t = S[i];
+		S[i] = S[j];
+		S[j] = t;
+	}
+	for (size_t k = 0, i = 0, j = 0; k < n; ++k) {
+		i = (i + 1) & 0xFF;
+		j = (j + S[i]) & 0xFF;
+		uint8_t const t = S[i];
+		S[i] = S[j];
+		S[j] = t;
+		p[k] ^= S[(S[i] + S[j]) & 0xFF];
+	}
+}
+
+// The header's length (24, or 30 with both DS bits), where the IV starts.
+static unsigned headerLength(const struct LinkFrame* f) {
+	return (f->data[1] & 3) == 3 ? 30 : 24;
+}
+
+static size_t wepKey(const struct NDS* nds, unsigned id, uint8_t* key, const uint8_t* iv) {
+	static uint8_t const sizes[8] = {5, 5, 13, 16, 29, 5, 5, 5};
+	size_t const n = sizes[(R(nds, W_MODE_WEP) >> 3) & 7];
+	memcpy(key, iv, 3);
+	for (size_t i = 0; i < n; ++i) {
+		key[3 + i] = nds->wifi.ram[0x1F80 + 32 * (id & 3) + i];
+	}
+	return 3 + n;
+}
+
+// On sending: the body after the IV, its last 4 bytes the ICV's room, gets the ICV and is encrypted.
+static void wepEncrypt(const struct NDS* nds, struct LinkFrame* f) {
+	unsigned const at = headerLength(f);
+	if (f->length < at + 8) {
+		return;
+	}
+	uint8_t key[32];
+	size_t const keyLength = wepKey(nds, f->data[at + 3] >> 6, key, f->data + at);
+	uint8_t* const body = f->data + at + 4;
+	size_t const n = f->length - at - 8;
+	uint32_t const icv = crc32(body, n);
+	for (int i = 0; i < 4; ++i) {
+		body[n + i] = (uint8_t) (icv >> (8 * i));
+	}
+	rc4(key, keyLength, body, n + 4);
+}
+
+// On receiving: decrypted into `out` without the IV (the ICV left at the end); false if the ICV is wrong.
+static bool wepDecrypt(const struct NDS* nds, const struct LinkFrame* f, struct LinkFrame* out) {
+	unsigned const at = headerLength(f);
+	if (f->length < at + 8) {
+		return false;
+	}
+	uint8_t key[32];
+	size_t const keyLength = wepKey(nds, f->data[at + 3] >> 6, key, f->data + at);
+	memcpy(out, f, offsetof(struct LinkFrame, data) + at);
+	size_t const n = f->length - at - 4;
+	memcpy(out->data + at, f->data + at + 4, n);
+	rc4(key, keyLength, out->data + at, n);
+	out->length = (uint16_t) (f->length - 4);
+	uint32_t const icv = crc32(out->data + at, n - 4);
+	const uint8_t* const got = out->data + at + n - 4;
+	return icv == (uint32_t) (got[0] | got[1] << 8 | got[2] << 16 | (uint32_t) got[3] << 24);
+}
+
 static void send(struct NDS* nds, struct LinkFrame* f, int64_t when) {
 	f->start = when + preambleAt(nds, f->rate);
 	f->end = f->start + bytesAt(f->rate, f->length + 4);
 	f->aid = (uint8_t) (R(nds, W_AID_LOW) & 0xF);
+	f->channel = (uint8_t) channel(nds);
+	air.ownStart = when;
+	air.ownEnd = f->end;
+	if ((f->data[1] & 0x40) && (R(nds, W_WEP_CNT) & 0x8000) && !onlineOn(nds)) {
+		wepEncrypt(nds, f);
+	}
 	if (onlineOn(nds)) {
 		onlineSend(nds, f);
 	} else {
@@ -524,9 +757,6 @@ static uint16_t frameControl(const struct LinkFrame* f) {
 	return (uint16_t) (f->data[0] | f->data[1] << 8);
 }
 
-// Whether the chip takes a frame in (GBATEK's W_RXFILTER rules): addressed to it, or to a group with
-// its BSSID, or with any BSSID if W_RXFILTER bit 0 says so (beacons too with bit 10, and frames with
-// no body only with bit 8). bssid says the BSSID is its own (RX header bit 15).
 // Data frames by subtype, as W_RXFILTER lets them in: plain data and CF-Poll always; the multiplay
 // acknowledgement (CF-Ack to 03:09:BF:00:00:03) with bit 7, a reply (from 03:09:BF:00:00:10) always,
 // another CF-Ack with bit 1; CF-Poll other than the command with bit 2; Data+CF-Ack+CF-Poll with bit
@@ -557,14 +787,19 @@ static bool dataWanted(const struct LinkFrame* f, uint16_t filter) {
 	return false;
 }
 
+// Whether the chip takes a frame in (GBATEK's W_RXFILTER rules): addressed to it, or to a group with
+// its BSSID, or with any BSSID if W_RXFILTER bit 0 says so (beacons too with bit 10), data frames by
+// subtype as above; a WEP frame only with the WEP engine on (W_WEP_CNT bit 15). bssid says the BSSID
+// is its own (RX header bit 15).
+// (Asleep is checked by the caller, as the radio was when the frame came.)
 static bool take(struct NDS* nds, const struct LinkFrame* f, bool* bssid) {
 	*bssid = false;
-	if (!(R(nds, W_RXCNT) & 0x8000) || (R(nds, W_POWERSTATE) & 0x200) || f->length < 10) {
+	if (!(R(nds, W_RXCNT) & 0x8000) || f->length < 10) {
 		return false;
 	}
 	uint16_t const fc = frameControl(f);
 	int const type = (fc >> 2) & 3;
-	if (type == 1 || f->length < 24) {
+	if (type == 1 || f->length < 24 || ((fc & 0x4000) && !(R(nds, W_WEP_CNT) & 0x8000))) {
 		return false;
 	}
 	uint8_t mine[6], ours[6];
@@ -610,7 +845,7 @@ static uint16_t rxType(const struct LinkFrame* f) {
 
 // Into the RX ring at W_RXBUF_WRCSR, the 12-byte RX header then the frame, rounded up to a word;
 // dropped if it would come to W_RXBUF_READCSR.
-static bool store(struct NDS* nds, const struct LinkFrame* f, bool bssid) {
+static bool store(struct NDS* nds, const struct LinkFrame* f, uint32_t length, bool bssid, bool wep) {
 	uint32_t const begin = R(nds, W_RXBUF_BEGIN) & 0x1FFE;
 	uint32_t const end = R(nds, W_RXBUF_END) & 0x1FFE;
 	if (end <= begin) {
@@ -622,7 +857,6 @@ static bool store(struct NDS* nds, const struct LinkFrame* f, bool bssid) {
 	if (at < begin || at >= end) {
 		at = begin;
 	}
-	uint32_t const length = f->length;
 	uint32_t const bytes = (12u + length + 3) & ~3u;
 	uint32_t const used = read >= begin && read < end ? (at + size - read) % size : 0;
 	if (bytes >= size - used) {
@@ -633,7 +867,7 @@ static bool store(struct NDS* nds, const struct LinkFrame* f, bool bssid) {
 	head[0] = (uint8_t) flags;
 	head[1] = (uint8_t) (flags >> 8);
 	head[2] = 0x40;
-	head[3] = 0;
+	head[3] = wep ? 0x04 : 0;
 	head[4] = nds->wifi.ram[ramOffset(at + 4)];
 	head[5] = nds->wifi.ram[ramOffset(at + 4) + 1];
 	head[6] = (uint8_t) f->rate;
@@ -644,8 +878,8 @@ static bool store(struct NDS* nds, const struct LinkFrame* f, bool bssid) {
 	head[10] = 0x83;
 	head[11] = 0x40;
 	for (uint32_t i = 0; i < bytes; i += 2) {
-		uint8_t const lo = i < 12 ? head[i] : i - 12 < f->length ? f->data[i - 12] : 0;
-		uint8_t const hi = i + 1 < 12 ? head[i + 1] : i + 1 - 12 < f->length ? f->data[i + 1 - 12] : 0;
+		uint8_t const lo = i < 12 ? head[i] : i - 12 < length ? f->data[i - 12] : 0;
+		uint8_t const hi = i + 1 < 12 ? head[i + 1] : i + 1 - 12 < length ? f->data[i + 1 - 12] : 0;
 		ramPut16(nds, at, (uint16_t) (lo | hi << 8));
 		at += 2;
 		if (at == end) {
@@ -700,6 +934,8 @@ static void command(struct NDS* nds, const struct LinkFrame* f, int64_t end) {
 			}
 		}
 	}
+	air.master = f->from;
+	air.masterUntil = end + microseconds(100000);
 	// Its slot: the slaves before it in the bits each take that time and 10 us.
 	int const before = __builtin_popcount(mask & ((1u << aid) - 1) & ~1u);
 	air.replyPhase = 1;
@@ -710,7 +946,7 @@ static void replyStep(struct NDS* nds) {
 	uint16_t const reply = R(nds, W_TXBUF_REPLY2);
 	static struct LinkFrame f;
 	if (ndsDebug.wifiLog) {
-		fprintf(stderr, "wifi: reply phase %d at %lld\n", air.replyPhase, (long long) air.replyWhen);
+		stamp(nds), fprintf(stderr, "wifi: reply phase %d at %lld\n", air.replyPhase, (long long) air.replyWhen);
 	}
 	switch (air.replyPhase) {
 	case 1:
@@ -772,9 +1008,76 @@ static void replyStep(struct NDS* nds) {
 // A frame's start: taken in or not (RX start, IRQ6). Its end: into the ring (RX done, IRQ0), and
 // what it asks of the chip: a unicast frame is acknowledged 10 us later, a multiplay command
 // answered; an acknowledgement or a reply is noted for the transfer waiting for it.
+// Whether a frame on `on` is on the air for this copy: its channel or every channel.
+static bool audible(const struct NDS* nds, int on) {
+	int const mine = channel(nds);
+	return on == 0 || mine == 0 || on == mine;
+}
+
+// The time the medium is free from `when` on, for a transfer about to start: `when` if no frame this
+// copy hears is on the air then (a frame known by its start, as the link gives them), else that
+// frame's end, the DIFS (50 us) and a backoff of 0-31 slots of 20 us, the transfer waiting till then.
+static int64_t mediumFree(struct NDS* nds, int64_t when) {
+	int64_t busy = when;
+	for (int i = 0; i < air.count; ++i) {
+		const struct Heard* const h = &air.heard[i];
+		if (h->frame.start <= when && h->frame.end > busy && audible(nds, h->frame.channel)) {
+			busy = h->frame.end;
+		}
+	}
+	if (busy == when) {
+		return when;
+	}
+	air.backoff = air.backoff * 1103515245u + 12345u;
+	int64_t const free = busy + microseconds(50 + 20 * (int64_t) ((air.backoff >> 16) & 31));
+	if (!air.deferWhen || free < air.deferWhen) {
+		air.deferWhen = free;
+	}
+	if (ndsDebug.wifiLog) {
+		stamp(nds), fprintf(stderr, "wifi: medium busy at %lld, transfer waits till %lld\n", (long long) when, (long long) air.deferWhen);
+	}
+	reschedule(nds);
+	return free;
+}
+
+// A frame's start. Not heard on another channel, asleep, or while this copy sends (the radio is
+// half duplex); two frames heard over each other both end with bad checksums.
 static void heardStart(struct NDS* nds, struct Heard* h) {
 	h->started = true;
-	h->taken = take(nds, &h->frame, &h->bssid);
+	const struct LinkFrame* const f = &h->frame;
+	// As the radio was when the frame really started (the same, but for a frame the link brought late).
+	int64_t const start = f->start - f->late, end = f->end - f->late;
+	bool awake = !(R(nds, W_POWERSTATE) & 0x200);
+	int on = channel(nds);
+	for (int i = air.radioCount - 1; f->late && i >= 0; --i) {
+		if (air.radio[i].from <= start) {
+			awake = air.radio[i].awake;
+			on = air.radio[i].channel;
+			break;
+		}
+	}
+	bool const heardOn = f->channel == 0 || on == 0 || f->channel == on;
+	bool const sending = start < air.ownEnd && end > air.ownStart;
+	h->lost = !heardOn || !awake || sending;
+	if (h->lost) {
+		if (ndsDebug.wifiLog) {
+			stamp(nds), fprintf(stderr, "wifi: frame fc %04x lost:%s%s%s\n", frameControl(f), heardOn ? "" : " another channel",
+				awake ? "" : " asleep", sending ? " sending" : "");
+		}
+		h->taken = false;
+		return;
+	}
+	for (int i = 0; i < air.count; ++i) {
+		struct Heard* const o = &air.heard[i];
+		if (o != h && o->started && !o->lost && o->frame.end - o->frame.late > start) {
+			o->collided = true;
+			h->collided = true;
+			if (ndsDebug.wifiLog) {
+				stamp(nds), fprintf(stderr, "wifi: frames fc %04x and %04x collide\n", frameControl(&o->frame), frameControl(f));
+			}
+		}
+	}
+	h->taken = !h->collided && take(nds, f, &h->bssid);
 	if (h->taken) {
 		irq(nds, IRQ_RX_START);
 	}
@@ -784,11 +1087,40 @@ static void heardEnd(struct NDS* nds, struct Heard* h) {
 	const struct LinkFrame* const f = &h->frame;
 	uint16_t const fc = frameControl(f);
 	if (ndsDebug.wifiLog) {
-		fprintf(stderr, "wifi: frame fc %04x %s, ends %lld\n", fc, h->taken ? "taken" : "not taken", (long long) f->end);
+		stamp(nds), fprintf(stderr, "wifi: frame fc %04x %s, ends %lld\n", fc,
+			h->taken ? "taken" : h->lost ? "lost" : h->collided ? "collided" : "not taken", (long long) f->end);
+		if (!h->taken && !h->lost && !h->collided) {
+			uint8_t mine[6];
+			address(nds, W_MACADDR, mine);
+			stamp(nds), fprintf(stderr, "wifi:   rxcnt %04x power %04x filter %04x mac %02x%02x%02x%02x%02x%02x\n", R(nds, W_RXCNT),
+				R(nds, W_POWERSTATE), R(nds, W_RXFILTER), mine[0], mine[1], mine[2], mine[3], mine[4], mine[5]);
+		}
+	}
+	if (h->lost) {
+		return;
+	}
+	if (h->collided) {
+		rxStat(nds, RXSTAT_FCS);
+		h->taken = false;
+		return;
+	}
+	if (f->length > 2348) {
+		rxStat(nds, RXSTAT_LONG);
+		return;
+	}
+	// A frame sent again (the retry bit) with the sequence number last heard from its sender.
+	if (f->length >= 24 && ((fc >> 2) & 3) != 1) {
+		uint16_t const seq = (uint16_t) (f->data[22] | f->data[23] << 8);
+		if ((fc & 0x0800) && air.haveSeq[f->from] && air.lastSeq[f->from] == seq) {
+			rxStat(nds, RXSTAT_DUPLICATE);
+		}
+		air.lastSeq[f->from] = seq;
+		air.haveSeq[f->from] = true;
 	}
 	uint8_t mine[6];
 	address(nds, W_MACADDR, mine);
 	if ((fc & 0xFC) == 0xD4) {
+		rxStat(nds, RXSTAT_OK);
 		// An acknowledgement: for the frame this copy is waiting on, if to it.
 		if (f->length >= 10 && same(f->data + 4, mine) && nds->wifi.txSlot >= 0 && nds->wifi.txPhase == 4) {
 			air.acknowledged = true;
@@ -800,7 +1132,22 @@ static void heardEnd(struct NDS* nds, struct Heard* h) {
 	if ((replyKind == 0x0118 || replyKind == 0x0158) && nds->wifi.txSlot == 1 && f->aid) {
 		air.replied |= (uint16_t) (1u << f->aid);
 	}
+	// A WEP frame is decrypted; with the wrong key (a bad ICV) it is dropped.
+	static struct LinkFrame decrypted;
+	const struct LinkFrame* kept = f;
+	bool const wep = h->taken && (fc & 0x4000);
+	if (wep) {
+		if (!wepDecrypt(nds, f, &decrypted)) {
+			rxStat(nds, RXSTAT_WEP);
+			if (ndsDebug.wifiLog) {
+				stamp(nds), fprintf(stderr, "wifi: frame fc %04x: WEP ICV wrong, dropped\n", fc);
+			}
+			return;
+		}
+		kept = &decrypted;
+	}
 	if (!h->taken) {
+		rxStat(nds, RXSTAT_OK);
 		return;
 	}
 	// A multiplay command heard again (the master's retry, the same sequence number) isn't stored a
@@ -813,13 +1160,22 @@ static void heardEnd(struct NDS* nds, struct Heard* h) {
 		air.haveCommandSeq = true;
 	}
 	if (!repeated) {
-		if (store(nds, f, h->bssid)) {
+		// W_RXLEN_CROP takes the checksum (and for WEP the IV and ICV) off the length: twice its low
+		// byte, or for WEP twice bits 8-15, from the length with the 4-byte checksum.
+		uint16_t const crop = R(nds, W_RXLEN_CROP);
+		int32_t length = (int32_t) f->length + 4 - (int32_t) (wep ? (crop >> 7) & 0x1FE : (crop << 1) & 0x1FE);
+		length = length < 0 ? 0 : length > kept->length ? kept->length : length;
+		if (store(nds, kept, (uint32_t) length, h->bssid, wep)) {
+			rxStat(nds, RXSTAT_OK);
 			irq(nds, IRQ_RX_DONE);
-		} else if (ndsDebug.wifiLog) {
-			fprintf(stderr, "wifi: frame fc %04x dropped: the RX ring is full\n", fc);
+		} else {
+			rxStat(nds, RXSTAT_FULL);
+			if (ndsDebug.wifiLog) {
+				stamp(nds), fprintf(stderr, "wifi: frame fc %04x dropped: the RX ring is full\n", fc);
+			}
 		}
 	} else if (ndsDebug.wifiLog) {
-		fprintf(stderr, "wifi: command repeated, not stored\n");
+		stamp(nds), fprintf(stderr, "wifi: command repeated, not stored\n");
 	}
 	// A beacon from its own network sets the microsecond counter to the sender's: its time stamp,
 	// taken as the frame started, and the frame's length since (as 802.11 stations keep time).
@@ -848,17 +1204,18 @@ static void heardEnd(struct NDS* nds, struct Heard* h) {
 		memcpy(ack.data + 4, f->data + 10, 6);
 		ack.length = 10;
 		ack.rate = 0x0A;
-		send(nds, &ack, f->end + microseconds(10));
+		// From the frame's real end, if the link had it come late.
+		send(nds, &ack, f->end - f->late + microseconds(10));
 	}
 }
 
 void wifiHear(struct NDS* nds, const struct LinkFrame* frame) {
 	if (ndsDebug.wifiLog) {
-		fprintf(stderr, "wifi: heard fc %04x from %u (aid %u), %u bytes, %lld-%lld, now %lld\n", frameControl(frame),
-			frame->from, frame->aid, frame->length, (long long) frame->start, (long long) frame->end, (long long) nds->now);
+		stamp(nds), fprintf(stderr, "wifi: heard fc %04x from %u (aid %u, channel %u, here %d), %u bytes, %lld-%lld, now %lld\n",
+			frameControl(frame), frame->from, frame->aid, frame->channel, channel(nds), frame->length, (long long) frame->start, (long long) frame->end, (long long) nds->now);
 		// Beacons come ten times a second; the other frames are few, and shown whole (up to 96 bytes).
 		if ((frameControl(frame) & 0xFF) != 0x80) {
-			fprintf(stderr, "wifi:  ");
+			stamp(nds), fprintf(stderr, "wifi:  ");
 			for (unsigned i = 0; i < frame->length && i < 96; ++i) {
 				fprintf(stderr, "%02x", frame->data[i]);
 			}
@@ -878,6 +1235,8 @@ void wifiHear(struct NDS* nds, const struct LinkFrame* frame) {
 	memcpy(&air.heard[i].frame, frame, bytes);
 	air.heard[i].started = false;
 	air.heard[i].taken = false;
+	air.heard[i].lost = false;
+	air.heard[i].collided = false;
 	++air.count;
 }
 
@@ -910,6 +1269,8 @@ static void cmdStep(struct NDS* nds) {
 		air.replied = 0;
 		w->txPhase = 3;
 		w->txWhen += microseconds(16 + (int64_t) (10 + R(nds, W_CMD_REPLYTIME)) * __builtin_popcount(air.mask));
+		// The replies come by the window's end: on the network link, the slaves are waited for there.
+		linkBarrier(nds, w->txWhen);
 		break;
 	}
 	case 3: {
@@ -925,6 +1286,14 @@ static void cmdStep(struct NDS* nds) {
 		ack.data[22] = (uint8_t) seq;
 		ack.data[23] = (uint8_t) (seq >> 8);
 		uint16_t const missing = air.mask & (uint16_t) ~air.replied;
+		// W_CMD_STAT counts each slave's missing replies (byte 1D0h + its AID).
+		for (int aid = 1; aid < 16; ++aid) {
+			if (missing & (1u << aid)) {
+				uint16_t* const reg = &nds->wifi.reg[(W_CMD_STAT + aid) >> 1];
+				int const shift = (aid & 1) * 8;
+				*reg = (uint16_t) ((*reg & ~(0xFF << shift)) | (((*reg >> shift) + 1) & 0xFF) << shift);
+			}
+		}
 		// The time the multiplay period has left (W_CMD_COUNT, 10 us units), and the slaves that
 		// didn't reply.
 		uint16_t const left = cmdCount(nds, w->txWhen);
@@ -953,7 +1322,7 @@ static void cmdStep(struct NDS* nds) {
 		}
 		uint16_t const missing = air.mask & (uint16_t) ~air.replied;
 		if (ndsDebug.wifiLog) {
-			fprintf(stderr, "wifi: command ends at %lld, slaves %04x, missing %04x\n", (long long) end, air.mask, missing);
+			stamp(nds), fprintf(stderr, "wifi: command ends at %lld, slaves %04x, missing %04x\n", (long long) end, air.mask, missing);
 		}
 		ramPut16(nds, header, missing ? 0x0005 : 0x0001);
 		ramPut16(nds, header + 2, missing);
@@ -983,6 +1352,9 @@ static int64_t airNext(const struct NDS* nds) {
 	if (air.replyPhase && air.replyWhen < next) {
 		next = air.replyWhen;
 	}
+	if (air.deferWhen && air.deferWhen < next) {
+		next = air.deferWhen;
+	}
 	return next;
 }
 
@@ -1010,11 +1382,50 @@ static void airEvent(struct NDS* nds, int64_t when) {
 	} else if (linkNext(nds) <= when) {
 		linkStep(nds, when);
 	}
+	if (air.deferWhen && air.deferWhen <= when) {
+		air.deferWhen = 0;
+		startTransfer(nds, when);
+	}
+}
+
+int64_t wifiAnswerWindow(const struct LinkFrame* f) {
+	if (f->length < 24) {
+		return 0;
+	}
+	uint16_t const fc = frameControl(f);
+	if ((fc & 0x03FC) == 0x0228 && f->length >= 28) {
+		// A multiplay command: each slave in its mask replies in turn, as cmdStep waits for them.
+		int const slaves = __builtin_popcount((unsigned) (f->data[26] | f->data[27] << 8) & 0xFFFE);
+		return 16 + (10 + (int64_t) (f->data[24] | f->data[25] << 8)) * slaves + 50;
+	}
+	// A unicast data or management frame: its acknowledgement, by 320 us (transferStep).
+	return ((fc >> 2) & 3) != 1 && !(f->data[4] & 1) ? 330 : 0;
+}
+
+static void radioChanged(struct NDS* nds, int64_t when) {
+	if (!linked(nds)) {
+		return;
+	}
+	struct RadioState const now = { when, !(R(nds, W_POWERSTATE) & 0x200), channel(nds) };
+	if (air.radioCount && air.radio[air.radioCount - 1].awake == now.awake && air.radio[air.radioCount - 1].channel == now.channel) {
+		return;
+	}
+	if (air.radioCount == (int) (sizeof(air.radio) / sizeof(air.radio[0]))) {
+		memmove(air.radio, air.radio + 1, sizeof(air.radio) - sizeof(air.radio[0]));
+		--air.radioCount;
+	}
+	air.radio[air.radioCount++] = now;
+}
+
+int wifiLinkMaster(const struct NDS* nds) {
+	return air.masterUntil > nds->now ? air.master : -1;
 }
 
 void wifiLinkChanged(struct NDS* nds) {
 	memset(&air, 0, sizeof(air));
+	air.master = -1;
 	air.cmdCountTime = nds->now;
+	air.backoff = (uint32_t) R(nds, W_MACADDR) << 16 ^ R(nds, W_MACADDR + 4) ^ nds->firmware[0x36] << 8 ^ nds->firmware[0x3B];
 	reschedule(nds);
 }
 
@@ -1193,6 +1604,7 @@ static void rfTransfer(struct NDS* nds) {
 			rf[index] = (uint32_t) data1 | (uint32_t) (data2 & 3) << 16;
 		}
 	}
+	radioChanged(nds, armTime(nds));
 }
 
 // Reset ----------------------------------------------------------------------------------------
@@ -1297,9 +1709,38 @@ static uint16_t readRegister(struct NDS* nds, uint32_t offset) {
 	}
 	case W_CMD_COUNT:
 		return linked(nds) ? cmdCount(nds, armTime(nds)) : R(nds, W_CMD_COUNT);
-	case W_TX_ERR_COUNT: {
-		uint16_t const value = R(nds, W_TX_ERR_COUNT);
-		R(nds, W_TX_ERR_COUNT) = 0;
+	case W_TX_ERR_COUNT:
+	case W_RX_COUNT:
+	case W_RXSTAT:
+	case W_RXSTAT + 2:
+	case W_RXSTAT + 4:
+	case W_RXSTAT + 6:
+	case W_RXSTAT + 8:
+	case W_RXSTAT + 10:
+	case W_RXSTAT + 12:
+	case W_RXSTAT + 14:
+	case W_CMD_STAT:
+	case W_CMD_STAT + 2:
+	case W_CMD_STAT + 4:
+	case W_CMD_STAT + 6:
+	case W_CMD_STAT + 8:
+	case W_CMD_STAT + 10:
+	case W_CMD_STAT + 12:
+	case W_CMD_STAT + 14: {
+		// Counters, cleared by reading.
+		uint16_t const value = w->reg[offset >> 1];
+		w->reg[offset >> 1] = 0;
+		return value;
+	}
+	case W_RXSTAT_OVF_IF: {
+		// Bit 7 of each counter.
+		uint16_t value = 0;
+		for (int bit = 0; bit < 13; ++bit) {
+			uint32_t const at = rxStatByte(bit);
+			if ((w->reg[at >> 1] >> ((at & 1) * 8)) & 0x80) {
+				value |= (uint16_t) (1u << bit);
+			}
+		}
 		return value;
 	}
 	case W_BB_BUSY:
@@ -1335,6 +1776,9 @@ static void writeRegister(struct NDS* nds, uint32_t offset, uint16_t value) {
 	case W_RF_STATUS:
 	case W_X_254:
 	case W_RANDOM:
+	case W_RXSTAT_INC_IF:
+	case W_RXSTAT_OVF_IF:
+	case W_RX_COUNT:
 		return;
 	case W_MODE_RST:
 		R(nds, W_MODE_RST) = value & 0x1FFF;

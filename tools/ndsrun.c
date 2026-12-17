@@ -23,7 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <unistd.h>
 
 // Runs a game without a frontend: ndsrun <bios dir> <game.nds> <frames> [options]
 //   --ppm-every N PREFIX   both screens (top over bottom) every N frames, as PREFIX-FFFFF.ppm
@@ -74,6 +76,15 @@
 //   --interpolation N      smooths what is heard (spu.h's SPU_INTERPOLATE_ order: 0 none, 1 linear,
 //                          2 cosine, 3 cubic, 4 gaussian)
 //   --frame-skip N         draws one frame in N + 1: --hash and --ppm-every give only frames drawn
+//   --link FILE            local wireless with the other copies on the channel in FILE (link.c)
+//   --link-wait N          with a link, starts once N copies are on it
+//   --link-host PORT       local wireless over the network: takes other copies in on PORT (0: 7474)
+//   --link-join ADDRESS    joins a copy hosting at ADDRESS (host or host:port; auto: the first one on
+//                          the local network)
+//   --together ... --guest ...  runs two copies linked on a channel of their own: A with the options
+//                          before --guest, B with the shared ones and those after it (--game FILE for
+//                          another game, --keys, --touch, --power-on ... its own); pictures as PREFIX-a
+//                          and PREFIX-b, output marked A: and B:, wifi logs merged in channel time
 //   --runahead N           runs ahead as a frontend does: each frame unseen, a state saved, N frames
 //                          more (the last one seen), and the state loaded again. --wav and the states
 //                          are the real frames'; --hash and --ppm-every show the seen frame, N ahead
@@ -248,6 +259,197 @@ static void movieDone(void) {
 	ndsMovieStop(NULL);
 }
 
+// ---- Together: two linked copies from one run (--together ... --guest ...)
+
+// Options each copy has for itself (and the number of values each takes); the rest both share.
+static int ownOption(const char* option) {
+	static const struct { const char* name; int values; } own[] = {
+		{ "--keys", 1 }, { "--touch", 1 }, { "--blow", 1 }, { "--record", 1 }, { "--play", 1 }, { "--gdb", 1 },
+		{ "--lua", 1 }, { "--save", 1 }, { "--save-nand", 1 }, { "--save-private", 1 }, { "--save-state", 2 },
+		{ "--load-state", 1 }, { "--load-after", 1 }, { "--wav", 1 }, { "--dump9", 3 }, { "--dump7", 3 },
+		{ "--power-on", 0 }, { "--game", 1 }, { "--camera", 2 },
+		{ "--link", 1 }, { "--link-wait", 1 }, { "--link-host", 1 }, { "--link-join", 1 },
+	};
+	for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); ++i) {
+		if (!strcmp(option, own[i].name)) {
+			return own[i].values;
+		}
+	}
+	return -1;
+}
+
+// How many values a shared option takes (those ndsrun knows with values; others none).
+static int optionValues(const char* option) {
+	static const struct { const char* name; int values; } with[] = {
+		{ "--ppm-every", 2 }, { "--gba", 1 }, { "--sd", 1 }, { "--guitar", 1 }, { "--paddle", 1 }, { "--piano", 1 },
+		{ "--sunlight", 1 }, { "--time-from", 1 }, { "--frame-skip", 1 }, { "--runahead", 1 }, { "--online", 1 },
+		{ "--gpu", 1 }, { "--scale", 1 }, { "--language", 1 }, { "--cheat", 1 }, { "--owner", 1 },
+		{ "--interpolation", 1 }, { "--texture-scale", 1 },
+	};
+	for (size_t i = 0; i < sizeof(with) / sizeof(with[0]); ++i) {
+		if (!strcmp(option, with[i].name)) {
+			return with[i].values;
+		}
+	}
+	int const own = ownOption(option);
+	return own > 0 ? own : 0;
+}
+
+// A log line's time: "[A 123] ..." (stamped by wifi.c), else none (-1).
+static long long lineTime(const char* line) {
+	long long t;
+	char tag;
+	return sscanf(line, "[%c %lld]", &tag, &t) == 2 ? t : -1;
+}
+
+// The copies' logs, one line after another by channel time; an unstamped line keeps its place after
+// the line before it.
+static void mergeLogs(FILE* a, FILE* b, FILE* out) {
+	FILE* in[2] = { a, b };
+	char* line[2] = { NULL, NULL };
+	size_t size[2] = { 0, 0 };
+	bool have[2] = { false, false };
+	long long t[2] = { 0, 0 };
+	for (;;) {
+		for (int i = 0; i < 2; ++i) {
+			if (!have[i] && in[i] && getline(&line[i], &size[i], in[i]) > 0) {
+				have[i] = true;
+				long long const s = lineTime(line[i]);
+				t[i] = s >= 0 ? s : t[i];
+			}
+		}
+		if (!have[0] && !have[1]) {
+			break;
+		}
+		int const i = !have[0] ? 1 : !have[1] ? 0 : t[1] < t[0] ? 1 : 0;
+		if (lineTime(line[i]) < 0) {
+			fprintf(out, "[%c] ", 'A' + i);
+		}
+		fputs(line[i], out);
+		have[i] = false;
+	}
+	free(line[0]);
+	free(line[1]);
+}
+
+static pid_t startCopy(char** args, char tag, const char* errPath, const char* outPath) {
+	pid_t const pid = fork();
+	if (pid == 0) {
+		char value[2] = { tag, 0 };
+		setenv("NDS_TAG", value, 1);
+		if (!freopen(errPath, "w", stderr) || !freopen(outPath, "w", stdout)) {
+			_exit(1);
+		}
+		execv("/proc/self/exe", args);
+		_exit(1);
+	}
+	return pid;
+}
+
+// Runs this command as two copies on a channel of their own: A with the options before --guest, B with
+// the shared ones and those after it (--game FILE for another game). A picture prefix gets -a and -b.
+// Their output comes after, each line marked, and their logs merged in channel time.
+static int together(int argc, char** argv) {
+	int guest = argc;
+	for (int i = 4; i < argc; ++i) {
+		if (!strcmp(argv[i], "--guest")) {
+			guest = i;
+			break;
+		}
+	}
+	char dir[] = "/tmp/arqnds-together-XXXXXX";
+	if (!mkdtemp(dir)) {
+		fprintf(stderr, "--together: can't make a folder for the channel\n");
+		return 1;
+	}
+	char channel[64], errA[64], errB[64], outA[64], outB[64];
+	snprintf(channel, sizeof(channel), "%s/channel", dir);
+	snprintf(errA, sizeof(errA), "%s/a.err", dir);
+	snprintf(errB, sizeof(errB), "%s/b.err", dir);
+	snprintf(outA, sizeof(outA), "%s/a.out", dir);
+	snprintf(outB, sizeof(outB), "%s/b.out", dir);
+	char* a[256];
+	char* b[256];
+	int na = 0, nb = 0;
+	static char prefixA[1024], prefixB[1024];
+	a[na++] = b[nb++] = argv[0];
+	a[na++] = b[nb++] = argv[1];
+	a[na++] = argv[2];
+	int const gameAt = nb++;
+	b[gameAt] = argv[2];
+	a[na++] = b[nb++] = argv[3];
+	for (int i = 4; i < guest && na < 240; ++i) {
+		if (!strcmp(argv[i], "--together")) {
+			continue;
+		}
+		int const values = optionValues(argv[i]);
+		bool const own = ownOption(argv[i]) >= 0;
+		if (!strcmp(argv[i], "--ppm-every") && i + 2 < guest) {
+			snprintf(prefixA, sizeof(prefixA), "%s-a", argv[i + 2]);
+			snprintf(prefixB, sizeof(prefixB), "%s-b", argv[i + 2]);
+			a[na++] = b[nb++] = argv[i];
+			a[na++] = b[nb++] = argv[i + 1];
+			a[na++] = prefixA;
+			b[nb++] = prefixB;
+			i += 2;
+			continue;
+		}
+		for (int k = 0; k <= values && i + k < guest; ++k) {
+			a[na++] = argv[i + k];
+			if (!own) {
+				b[nb++] = argv[i + k];
+			}
+		}
+		i += values;
+	}
+	for (int i = guest + 1; i < argc && nb < 240; ++i) {
+		if (!strcmp(argv[i], "--game") && i + 1 < argc) {
+			b[gameAt] = argv[++i];
+			continue;
+		}
+		b[nb++] = argv[i];
+	}
+	char* const linkArgs[] = { "--link", channel, "--link-wait", "2" };
+	for (int k = 0; k < 4; ++k) {
+		a[na++] = linkArgs[k];
+		b[nb++] = linkArgs[k];
+	}
+	a[na] = b[nb] = NULL;
+	pid_t const pa = startCopy(a, 'A', errA, outA);
+	pid_t const pb = startCopy(b, 'B', errB, outB);
+	int statusA = 1, statusB = 1;
+	waitpid(pa, &statusA, 0);
+	waitpid(pb, &statusB, 0);
+	FILE* const fa = fopen(errA, "r");
+	FILE* const fb = fopen(errB, "r");
+	mergeLogs(fa, fb, stderr);
+	for (int i = 0; i < 2; ++i) {
+		FILE* const out = fopen(i ? outB : outA, "r");
+		char* line = NULL;
+		size_t size = 0;
+		while (out && getline(&line, &size, out) > 0) {
+			printf("%c: %s", 'A' + i, line);
+		}
+		free(line);
+		if (out) {
+			fclose(out);
+		}
+	}
+	if (fa) {
+		fclose(fa);
+	}
+	if (fb) {
+		fclose(fb);
+	}
+	const char* const files[] = { channel, errA, errB, outA, outB };
+	for (size_t i = 0; i < 5; ++i) {
+		unlink(files[i]);
+	}
+	rmdir(dir);
+	bool const ok = WIFEXITED(statusA) && WEXITSTATUS(statusA) == 0 && WIFEXITED(statusB) && WEXITSTATUS(statusB) == 0;
+	return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
 	int textureScale = 1;
 	bool textureSmooth = false;
@@ -255,8 +457,16 @@ int main(int argc, char** argv) {
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE] [--gdb PORT] [--lua FILE] [--online DNS]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--link-host PORT] [--link-join ADDRESS] [--together ... --guest ...] [--record FILE] [--play FILE] [--gdb PORT] [--lua FILE] [--online DNS]\n", argv[0]);
 		return 1;
+	}
+	for (int i = 4; i < argc; ++i) {
+		if (!strcmp(argv[i], "--together")) {
+			return together(argc, argv);
+		}
+	}
+	if (getenv("NDS_TAG")) {
+		ndsDebug.tag = getenv("NDS_TAG")[0];
 	}
 	size_t n9, n7, nf, nr;
 	uint8_t* bios9 = systemFile(argv[1], "bios9.bin", &n9);
@@ -301,6 +511,8 @@ int main(int argc, char** argv) {
 	uint32_t wavBytes = 0;
 	const char* stateOut = NULL;
 	const char* linkPath = NULL;
+	const char* linkJoinAddress = NULL;
+	int linkHostPort = -1;
 	int linkWait = 0;
 	const char* stateIn = NULL;
 	long loadAfter = 0;
@@ -418,6 +630,10 @@ int main(int argc, char** argv) {
 			movieIn = argv[++i];
 		} else if (!strcmp(argv[i], "--link") && i + 1 < argc) {
 			linkPath = argv[++i];
+		} else if (!strcmp(argv[i], "--link-host") && i + 1 < argc) {
+			linkHostPort = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--link-join") && i + 1 < argc) {
+			linkJoinAddress = argv[++i];
 		} else if (!strcmp(argv[i], "--link-wait") && i + 1 < argc) {
 			linkWait = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--time-from") && i + 1 < argc) {
@@ -569,9 +785,11 @@ int main(int argc, char** argv) {
 	} else {
 		ndsReset(nds);
 	}
-	if (linkPath) {
+	if (linkPath || linkHostPort >= 0 || linkJoinAddress) {
 		char error[256];
-		if (!linkJoin(nds, linkPath, error, sizeof(error))) {
+		bool const joined = linkPath ? linkJoin(nds, linkPath, error, sizeof(error))
+			: linkJoinNet(nds, linkHostPort >= 0, linkJoinAddress, linkHostPort, error, sizeof(error));
+		if (!joined) {
 			fprintf(stderr, "%s\n", error);
 			return 1;
 		}

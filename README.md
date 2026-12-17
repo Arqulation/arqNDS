@@ -21,10 +21,10 @@ plainly.
 | Homebrew | Homebrew made for flashcards gets arqNDS's own DLDI driver as it loads, which reads and writes an SD card image over the card bus |
 | The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the microphone (sound the frontend gives), the power manager and the firmware |
 | GBA slot | Empty, reading back what an empty slot does at each access time; a Rumble Pak, whose motor the frontend's controller follows; a GBA cartridge, its ROM with its SRAM, FLASH or EEPROM save, for DS games that read one; the Guitar Grip; the Memory Expansion Pak; the Paddle; or the Piano |
-| Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Copies on one machine can share a channel (local wireless, below): frames pass between them, unicast frames are acknowledged, and multiplay commands get their replies |
+| Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Linked copies (local wireless, below) hear each other's frames on the channel the RF chip is set to, one frame at a time (frames over each other collide, a copy hears nothing while it sends, and it waits for a busy channel); unicast frames are acknowledged, multiplay commands get their replies, WEP frames are encrypted with the keys in the chip's RAM, and the receive counters count |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: local wireless between machines (only copies on one machine share a channel), online
+Not there yet: local wireless on Windows, online
 play for DSi titles in DSi mode, the DSi's newer wifi and the DSP's microphone input.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
@@ -184,15 +184,31 @@ cheats is as repeatable as one without, and states, run-ahead and netplay keep t
 `src/cheats.c` says how the codes GBATEK leaves open are taken. A cheat file's "Must Be On" code is
 the cartridge's hook into the game, not a cheat: leave it off.
 
-Local Wireless lets copies of arqNDS on one machine (RetroArch instances, the app, or `ndsrun --link
-FILE`) hear each other's wireless, as consoles side by side do, for games' local play, DS Download
-Play and the firmware's chat program. Every copy with it on joins the channel in `arqnds-local-
-wireless` in the save folder, up to four. The copies keep step every 32 microseconds of console
-time, so a linked run is as repeatable as one alone, and each runs at the slower one's speed. A copy
-that stops (a paused frontend) holds the others for up to two seconds, then they go on without
-waiting for it. While it's on, states can't be loaded, so run-ahead is off. Copies started from the
-same firmware get different MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md`
-says what it is built from.
+Local Wireless lets consoles hear each other's wireless, as consoles side by side do, for games'
+local play, DS Download Play and the firmware's chat program, up to four:
+
+- Same Machine: copies of arqNDS on one machine (RetroArch instances, the app, or `ndsrun --link
+  FILE`) join the channel in `arqnds-local-wireless` in the save folder. They keep step every 32
+  microseconds of console time, so a linked run is as repeatable as one alone, and each runs at the
+  slower one's speed. A copy that stops (a paused frontend) holds the others for up to two seconds,
+  then they go on without waiting for it.
+- Together: a second console beside the first, on a channel of its own, for trying local play or
+  Download Play alone. It starts the same game or the console's menu (Together Console), saves in
+  `arqNDS Together` in the save folder, and takes the controls when Together Controls says so. It is
+  a second copy of the core loaded beside the first, drawn with Software; its picture goes to the
+  right of the first console's with the Software renderer. `ndsrun ... --together ... --guest ...`
+  does the same from the command line, with both copies' wifi logs merged in console time.
+- Network Host and Network Join: copies on other machines, over TCP (port 7474). Join takes the
+  address in `arqNDS link address.txt` in the save folder, or finds a host on the local network by
+  itself (`ndsrun --link-host PORT`, `--link-join ADDRESS|auto`). They can't keep step every 32
+  microseconds over a network, so they keep it loosely: each may be up to 1 ms ahead, except that a
+  multiplay slave stays behind its master, and a copy waiting for replies or an acknowledgement waits
+  until the others have heard its frame and run past that time. A frame that comes late is judged by
+  the radio's state when it came. Each multiplay exchange costs a round trip, so a local network suits it best.
+
+While it's on, states can't be loaded, so run-ahead is off. Copies started from the same firmware get
+different MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md` says what it is built
+from.
 
 Online lets games play over the internet through a community server that stands in for Nintendo's
 Wi-Fi Connection, Wiimmfi or one of your own. The console finds an access point named arqNDS, which

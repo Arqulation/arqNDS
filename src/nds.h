@@ -689,6 +689,9 @@ extern bool ndsTracing;
 // NDS_NO_OBJ leaves OBJs out.
 extern struct NdsDebug {
 	bool cartLog, saveLog, dsiLog, ipcLog, spiLog, wifiLog, noObj;
+	// Set (A, B, ...) when copies run together (ndsrun --together): wifi log lines start with it and
+	// the channel time, so the copies' logs merge in order.
+	char tag;
 } ndsDebug;
 
 // The debugger (debug.c): GDB's remote protocol on port (the ARM9) and port + 1 (the ARM7), on this
