@@ -34,14 +34,14 @@ ring, acknowledges unicast frames and runs the multiplay command, reply and ackn
 Two test cards pass every command and frame, and the firmware's chat program works between two
 copies: a room seen, joined, and a message sent. Left: between machines, and Windows.
 
-## 11. Online wifi: done, login not checked
+## 11. Online wifi: done
 
 src/online.c: an access point of the core's own with DHCP, ARP, DNS forwarded to the chosen server
 (Wiimmfi's by default, or the host's), and UDP and TCP through host sockets; the game's https
 login addresses become http in memory, as the community servers' patchers make them. Checked on
 the Classic: a game's connection test associates, gets its address, resolves through Wiimmfi's DNS,
-gets Wiimmfi's connection-test page, and sends its login over HTTP. A full login on Wiimmfi (which
-registers the console there) is still to be tried. Windows and DSi mode don't have it.
+gets Wiimmfi's connection-test page, logs in over HTTP and says "Connection successful". Not yet
+tried: a match with other players. Windows and DSi mode don't have it.
 
 ## Input movies: done
 
