@@ -165,7 +165,7 @@ void main() {
 			// the last N lines, to stay a whole 1x pixel thick (on the bottom 1x line's finer lines too,
 			// which taper its end).
 			int from = isLine ? max(y - N + 1, y0) : ey, to = min((isLine ? y : ey) + 1, y1);
-			if (dy != 0 && (dx > dy || dx < -dy) && from < to) {
+			if (dy != 0 && abs(dx) > abs(dy) && from < to) {
 				bool down = a.y < b.y;
 				int lx = down ? a.x : b.x, ly = down ? a.y : b.y;
 				int c0 = crossing(lx, down ? dx : -dx, from - ly, down ? dy : -dy);
@@ -192,6 +192,12 @@ void main() {
 	if (found) {
 		int lx = min(left.x, coverMin), rx = max(right.x, coverMax);
 		bool shorter = !isLine && (small || (right.vertical && rx == right.x)) && rx > lx;
+		// gpu3d.c's: with anti-aliasing, an opaque polygon's left edge starts at the pixel it crosses.
+		int mode = int((shape.x >> 4) & 3u);
+		bool wire = ((shape.x >> 16) & 31u) == 0u;
+		if ((k.disp3dcnt & 0x10u) != 0u && more.w == 0u && !wire && mode != 3 && left.runMax < left.runMin && !left.vertical) {
+			lx = min(lx, int(floor(left.ex)));
+		}
 		rx = shorter ? rx - 1 : rx + N - 1;
 		x0 = max(lx, 0);
 		x1 = max(min(rx, 256 * N - 1) + 1, x0);

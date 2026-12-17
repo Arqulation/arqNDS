@@ -2530,7 +2530,8 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			}
 			int const dx = b->sx - a->sx, dy = b->sy - a->sy;
 			int runMin = 0, runMax = -1;
-			if (dy != 0 && (dx > dy || dx < -dy) && y < y1) {
+			// More than a pixel a line, whichever way the polygon's vertices go round.
+			if (dy != 0 && (dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy) && y < y1) {
 				const struct Vertex* lo = a->sy < b->sy ? a : b;
 				const struct Vertex* hi = a->sy < b->sy ? b : a;
 				double const ex0 = lo->sx + (double) (hi->sx - lo->sx) * (y - lo->sy) / (hi->sy - lo->sy);
@@ -2577,6 +2578,15 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		}
 		if (!line && (small || (right.vertical && rx == right.x)) && rx > lx) {
 			--rx;
+		}
+		// With anti-aliasing, an opaque polygon's left edge starts at the pixel it crosses, as the
+		// right edge of the neighbor sharing it ends there: rounded half up, an edge crossing past a
+		// pixel's middle would leave that pixel to the neighbor alone, its edge blending with what
+		// is behind the mesh rather than with this polygon.
+		if ((d3 & 0x10) && !p->translucent && !wire && mode != 3 && !left.xMajor && !left.vertical) {
+			int crossed = (int) left.ex;
+			crossed -= crossed > left.ex;
+			lx = crossed < lx ? crossed : lx;
 		}
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
