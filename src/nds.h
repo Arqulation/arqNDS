@@ -691,6 +691,25 @@ extern struct NdsDebug {
 	bool cartLog, saveLog, dsiLog, ipcLog, spiLog, wifiLog, noObj;
 } ndsDebug;
 
+// The debugger (debug.c): GDB's remote protocol on port (the ARM9) and port + 1 (the ARM7), on this
+// machine only, with Fast mode off. False, with why in error, when the ports couldn't be opened.
+bool ndsDebugListen(struct NDS*, int port, char* error, size_t size);
+void ndsDebugClose(void);
+// ndsDebugging is set while it listens: then each frame's start and each instruction go through it.
+extern bool ndsDebugging;
+void debugFrame(struct NDS*);
+void debugStep(struct NDS*, const struct ArmCpu*, int which) __attribute__((cold));
+// What runs before each instruction besides the counts: NDS_STEP_TRACE, NDS_STEP_DEBUG. One test of
+// it is all an instruction pays while neither is on.
+enum { NDS_STEP_TRACE = 1, NDS_STEP_DEBUG = 2 };
+extern uint8_t ndsStepHooks;
+void ndsStepHooksRun(struct NDS*, const struct ArmCpu*, int which) __attribute__((cold));
+// For it: the pipeline refilled from the PC, and the CPSR written (the mode's registers banked).
+void arm9DebugReload(struct NDS*);
+void arm7DebugReload(struct NDS*);
+void arm9DebugCpsr(struct NDS*, uint32_t cpsr);
+void arm7DebugCpsr(struct NDS*, uint32_t cpsr);
+
 // Before each instruction: counts entries to the undefined-instruction and abort vectors (for
 // --status), and traces when asked.
 static inline void ndsStepHook(struct NDS* nds, const struct ArmCpu* cpu, int which) {
@@ -707,8 +726,8 @@ static inline void ndsStepHook(struct NDS* nds, const struct ArmCpu* cpu, int wh
 			nds->aborts9++;
 		}
 	}
-	if (ndsTracing) {
-		ndsTrace(nds, cpu, which);
+	if (__builtin_expect(ndsStepHooks != 0, 0)) {
+		ndsStepHooksRun(nds, cpu, which);
 	}
 }
 

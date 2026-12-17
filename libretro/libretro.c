@@ -57,6 +57,7 @@ static struct retro_core_option_v2_category optionCategories[] = {
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
 	{ "link", "Link", "Several players sharing one console." },
 	{ "media", "Media and Saves", "The game card's backup chip." },
+	{ "advanced", "Advanced", "The debugger." },
 	{ NULL, NULL, NULL },
 };
 
@@ -236,6 +237,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 			{ "eeprom-64k", "EEPROM 64 KB" }, { "flash-256k", "FLASH 256 KB" }, { "flash-512k", "FLASH 512 KB" },
 			{ "flash-1m", "FLASH 1 MB" }, { "flash-8m", "FLASH 8 MB" }, { NULL, NULL } },
 		"auto" },
+	{ "arq_nds_debugger", "Debugger (GDB)", NULL,
+		"GDB attaches to the ARM9 at port 3333 of this machine and to the ARM7 at 3334 (target remote :3333), "
+		"for breakpoints, watchpoints, stepping, registers and memory. It needs Mode at Exact. While GDB holds "
+		"a processor stopped, the whole console waits, the frontend with it.",
+		NULL, "advanced", { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 static struct retro_core_options_v2 options = { optionCategories, optionDefinitions };
@@ -1775,6 +1781,31 @@ int arqNdsMovieMode(void) {
 	return nds ? ndsMovieMode(nds) : NDS_MOVIE_OFF;
 }
 
+// The debugger: listening while the option is on and the interpreter runs.
+static void debugger(void) {
+	bool const want = optionIs(environ_cb, "arq_nds_debugger", "on") && !nds->fast;
+	if (want == ndsDebugging) {
+		return;
+	}
+	if (!want) {
+		ndsDebugClose();
+		return;
+	}
+	static bool failed;
+	if (failed) {
+		return;
+	}
+	char error[256];
+	if (!ndsDebugListen(nds, 3333, error, sizeof(error))) {
+		failed = true;
+		if (log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: debugger: %s\n", error);
+		}
+		struct retro_message message = { "The debugger couldn't start", 240 };
+		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+	}
+}
+
 // A movie played to its end says so; the player has the game from there.
 static void movieEnded(void) {
 	if (ndsMovieMode(nds) == NDS_MOVIE_ENDED) {
@@ -1791,6 +1822,7 @@ void retro_unload_game(void) {
 		return;
 	}
 	ndsMovieStop(nds);
+	ndsDebugClose();
 	linkLeave(nds);
 	if (ndsSaveWrites(nds) != saveWritten) {
 		writeSaves();
@@ -1856,6 +1888,7 @@ void retro_run(void) {
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
 	localWireless();
+	debugger();
 	movieEnded();
 	bool const swap = !guitar && held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {

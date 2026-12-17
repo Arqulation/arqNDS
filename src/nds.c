@@ -40,10 +40,23 @@ static struct Inst* ndsDecodeSlots(void) {
 }
 
 bool ndsTracing;
+uint8_t ndsStepHooks;
+
+void ndsStepHooksRun(struct NDS* nds, const struct ArmCpu* cpu, int which) {
+	if (ndsStepHooks & NDS_STEP_TRACE) {
+		ndsTrace(nds, cpu, which);
+	}
+	if (ndsStepHooks & NDS_STEP_DEBUG) {
+		debugStep(nds, cpu, which);
+	}
+}
 struct NdsDebug ndsDebug;
 
 struct NDS* ndsCreate(void) {
 	ndsTracing = getenv("NDS_TRACE9") || getenv("NDS_TRACE7");
+	if (ndsTracing) {
+		ndsStepHooks |= NDS_STEP_TRACE;
+	}
 	ndsDebug.cartLog = getenv("NDS_CARTLOG");
 	ndsDebug.saveLog = getenv("NDS_SAVELOG");
 	ndsDebug.dsiLog = getenv("NDS_DSILOG");
@@ -716,6 +729,9 @@ void ndsSkipFrame(struct NDS* nds, bool skip, bool skipNext) {
 void ndsRunFrame(struct NDS* nds) {
 	runStart = nanosNow();
 	movieFrame(nds);
+	if (ndsDebugging) {
+		debugFrame(nds);
+	}
 	nds->frameDone = false;
 	nds->audioCount = 0;
 	nds->micStart = nds->now;

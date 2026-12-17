@@ -26,6 +26,7 @@ add_library(arq_nds STATIC
 	src/cart.c
 	src/cheats.c
 	src/crypto.c
+	src/debug.c
 	src/dsi.c
 	src/dsiboot.c
 	src/dsidsp.c

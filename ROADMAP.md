@@ -45,6 +45,13 @@ A save state, then each frame's input; ndsrun's `--record` and `--play`, and the
 Three games played back with the same hashes as their recordings, from a game's start and from a
 state.
 
+## Debugger: done
+
+GDB's remote protocol for each CPU (src/debug.c): registers, memory, breakpoints, write watchpoints,
+stepping and Ctrl-C, with the interpreter. Checked with a protocol client on the Classic: a run
+stopped, stepped and continued hashes the same as one not debugged. Exact mode, without the
+debugger on, runs within 1% of before.
+
 ## 12. Release: not started
 
 - Run the whole game set and fix what turns up.

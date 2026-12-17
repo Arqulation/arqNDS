@@ -44,6 +44,8 @@
 //                          each frame's input
 //   --play FILE            plays an input movie back: starts from its state, with its input (the
 //                          options that give input do nothing), and prints the frame it ended at
+//   --gdb PORT             the debugger (src/debug.c): GDB attaches to the ARM9 on PORT and the ARM7
+//                          on PORT + 1 ("target remote :PORT"); without --fast
 //   --load-after N         first runs N frames from the game's start, untouched, as a netplay client
 //                          does before it is sent the host's state
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
@@ -236,7 +238,7 @@ int main(int argc, char** argv) {
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE] [--gdb PORT]\n", argv[0]);
 		return 1;
 	}
 	size_t n9, n7, nf, nr;
@@ -262,6 +264,7 @@ int main(int argc, char** argv) {
 	int frameSkip = 0;
 	int runahead = 0;
 	const char* movieOut = NULL;
+	int gdbPort = 0;
 	const char* movieIn = NULL;
 	const char* gpuName = NULL;
 	int scale = 1;
@@ -384,6 +387,8 @@ int main(int argc, char** argv) {
 			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
 			timing = true;
+		} else if (!strcmp(argv[i], "--gdb") && i + 1 < argc) {
+			gdbPort = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
 			movieOut = argv[++i];
 		} else if (!strcmp(argv[i], "--play") && i + 1 < argc) {
@@ -566,6 +571,14 @@ int main(int argc, char** argv) {
 		}
 		free(state);
 		first = (long) nds->frame;
+	}
+	if (gdbPort > 0) {
+		char error[256];
+		if (!ndsDebugListen(nds, gdbPort, error, sizeof(error))) {
+			fprintf(stderr, "--gdb: %s\n", error);
+			return 1;
+		}
+		fprintf(stderr, "debugger: ARM9 on port %d, ARM7 on %d\n", gdbPort, gdbPort + 1);
 	}
 	if (movieOut || movieIn) {
 		// Run-ahead goes back and runs frames again, which a movie would take as more frames.

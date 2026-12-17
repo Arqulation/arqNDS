@@ -674,6 +674,14 @@ void arm9Refetch(struct NDS* nds) {
 	arm9_stepRefetch(nds);
 }
 
+void arm9DebugReload(struct NDS* nds) {
+	arm9_stepReload(nds);
+}
+
+void arm9DebugCpsr(struct NDS* nds, uint32_t cpsr) {
+	arm9_cpuWriteCpsr(nds, cpsr);
+}
+
 void arm9Loaded(struct NDS* nds) {
 	arm9_Loaded(nds);
 }

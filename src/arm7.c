@@ -310,6 +310,14 @@ void arm7Refetch(struct NDS* nds) {
 	arm7_stepRefetch(nds);
 }
 
+void arm7DebugReload(struct NDS* nds) {
+	arm7_stepReload(nds);
+}
+
+void arm7DebugCpsr(struct NDS* nds, uint32_t cpsr) {
+	arm7_cpuWriteCpsr(nds, cpsr);
+}
+
 void arm7Loaded(struct NDS* nds) {
 	arm7_Loaded(nds);
 }
