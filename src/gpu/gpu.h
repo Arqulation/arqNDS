@@ -39,9 +39,10 @@ void gpuDestroy(struct Gpu* gpu);
 struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu);
 int gpuScale(const struct Gpu* gpu);
 // Texture upscaling: textures go into the atlas at 1, 2 or 4 times their size, made larger with
-// Scale2x (twice for 4), and are read there at that many texels a console texel. Before the first
-// frame only. False when the larger atlas can't be made (the textures stay as they were).
-bool gpuSetTextureScale(struct Gpu* gpu, int factor);
+// Scale2x (twice for 4), or with smooth an xBR-style filter that blends along edges, and are read there
+// at that many texels a console texel. Before the first frame only. False when the larger atlas can't be
+// made (the textures stay as they were).
+bool gpuSetTextureScale(struct Gpu* gpu, int factor, bool smooth);
 
 // The largest layout gpuPicture takes, at the console's resolution.
 enum { GPU_LAYOUT_MAX_W = 1368, GPU_LAYOUT_MAX_H = 1368 };

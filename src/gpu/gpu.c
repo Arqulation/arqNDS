@@ -148,6 +148,8 @@ struct Gpu {
 	// Texture upscaling (gpuSetTextureScale): the factor (1, 2 or 4), the atlas's side, and the
 	// upscaled texels.
 	int texScale;
+	// Smoothed with xBR rather than Scale2x
+	bool texSmooth;
 	int atlasSize;
 	uint8_t* upTexels;
 	size_t upCapacity;
@@ -240,6 +242,64 @@ static void scale2x(const uint32_t* in, int width, int height, bool wrapS, bool 
 	}
 }
 
+// xBR-style smoothing, 2x: each texel becomes four, and a corner where an edge runs across it (the
+// colours differ less along the edge than across it, weighed over the texels around) takes half the
+// colour of the neighbour beyond the edge, so diagonal and curved edges come out smooth. Alpha goes with
+// the colours, and the neighbours past the edge wrap or stop as for scale2x.
+static int texelDistance(uint32_t a, uint32_t b) {
+	int const r = (int) (a & 255) - (int) (b & 255), g = (int) (a >> 8 & 255) - (int) (b >> 8 & 255);
+	int const bl = (int) (a >> 16 & 255) - (int) (b >> 16 & 255), al = (int) (a >> 24) - (int) (b >> 24);
+	// Luma weighs most; alpha (0-31 to the colours' 0-63) counts double.
+	int const y = (r * 299 + g * 587 + bl * 114) / 250;
+	int const u = r - y / 4, v = bl - y / 4;
+	return abs(y) * 2 + abs(u) + abs(v) + abs(al) * 4;
+}
+
+static uint32_t texelHalf(uint32_t a, uint32_t b) {
+	return ((a & 0xFEFEFEFEu) >> 1) + ((b & 0xFEFEFEFEu) >> 1) + (a & b & 0x01010101u);
+}
+
+static void xbr2x(const uint32_t* in, int width, int height, bool wrapS, bool wrapT, uint32_t* out) {
+	for (int y = 0; y < height; ++y) {
+		int rows[5];
+		for (int i = 0; i < 5; ++i) {
+			int const r = y + i - 2;
+			rows[i] = r >= 0 && r < height ? r : wrapT ? (r + height) % height : r < 0 ? 0 : height - 1;
+		}
+		for (int x = 0; x < width; ++x) {
+			uint32_t n[5][5];
+			for (int j = 0; j < 5; ++j) {
+				int const c = x + j - 2;
+				int const col = c >= 0 && c < width ? c : wrapS ? (c + width) % width : c < 0 ? 0 : width - 1;
+				for (int i = 0; i < 5; ++i) {
+					n[i][j] = in[rows[i] * width + col];
+				}
+			}
+			uint32_t const e = n[2][2];
+			uint32_t* o = out + (size_t) (2 * y) * (size_t) (2 * width) + (size_t) (2 * x);
+			uint32_t* const corners[4] = { &o[2 * width + 1], &o[2 * width], &o[0], &o[1] };
+			// Each corner in turn as the lower right one: (dy, dx) steps turned a quarter each time.
+			for (int k = 0; k < 4; ++k) {
+				*corners[k] = e;
+				// Rotations of the 5x5 window: (row, column) of the window for (row, column) as seen.
+#define AT(r, c) (k == 0 ? n[r][c] : k == 1 ? n[c][4 - (r)] : k == 2 ? n[4 - (r)][4 - (c)] : n[4 - (c)][r])
+				uint32_t const B = AT(1, 2), C = AT(1, 3), D = AT(2, 1), F = AT(2, 3), G = AT(3, 1), H = AT(3, 2), I = AT(3, 3);
+				uint32_t const F4 = AT(2, 4), H5 = AT(4, 2), I4 = AT(3, 4), I5 = AT(4, 3);
+#undef AT
+				if (e == F || e == H) {
+					continue;
+				}
+				int const along = texelDistance(e, C) + texelDistance(e, G) + texelDistance(I, F4) + texelDistance(I, H5) + 4 * texelDistance(H, F);
+				int const across = texelDistance(H, D) + texelDistance(H, I5) + texelDistance(F, I4) + texelDistance(F, B) + 4 * texelDistance(e, I);
+				if (along < across) {
+					uint32_t const beyond = texelDistance(e, F) <= texelDistance(e, H) ? F : H;
+					*corners[k] = texelHalf(e, beyond);
+				}
+			}
+		}
+	}
+}
+
 static void upload(struct Gpu* G, struct NDS* nds, const struct Slot* s, uint32_t param) {
 	int width = 8 << ((param >> 20) & 7), height = 8 << ((param >> 23) & 7);
 	gpu3dTexels(nds, param, s->palette, G->texels);
@@ -259,13 +319,14 @@ static void upload(struct Gpu* G, struct NDS* nds, const struct Slot* s, uint32_
 		}
 		// 2x into the first half; 4x is 2x again, into the second.
 		uint32_t* const first = (uint32_t*) G->upTexels;
-		scale2x((const uint32_t*) G->texels, width, height, wrapS, wrapT, first);
+		void (*const twice)(const uint32_t*, int, int, bool, bool, uint32_t*) = G->texSmooth ? xbr2x : scale2x;
+		twice((const uint32_t*) G->texels, width, height, wrapS, wrapT, first);
 		width *= 2;
 		height *= 2;
 		sent = G->upTexels;
 		if (G->texScale == 4) {
 			uint32_t* const second = first + (size_t) width * (size_t) height;
-			scale2x(first, width, height, wrapS, wrapT, second);
+			twice(first, width, height, wrapS, wrapT, second);
 			width *= 2;
 			height *= 2;
 			sent = (const uint8_t*) second;
@@ -635,8 +696,9 @@ static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat 
 	return gfxCreateTexture(G->device, &(struct GfxTextureInfo) { width, height, format, usage, 1 });
 }
 
-bool gpuSetTextureScale(struct Gpu* G, int factor) {
+bool gpuSetTextureScale(struct Gpu* G, int factor, bool smooth) {
 	factor = factor >= 4 ? 4 : factor >= 2 ? 2 : 1;
+	G->texSmooth = smooth;
 	if (factor == G->texScale) {
 		return true;
 	}
