@@ -415,6 +415,9 @@ static struct {
 	bool acknowledged;
 	uint16_t mask, replied;
 	int replyPhase;
+	bool replyValid, replyResend;
+	uint16_t lastCommandSeq;
+	bool haveCommandSeq;
 	int64_t replyWhen;
 	int64_t cmdCountTime;
 } air;
@@ -524,6 +527,36 @@ static uint16_t frameControl(const struct LinkFrame* f) {
 // Whether the chip takes a frame in (GBATEK's W_RXFILTER rules): addressed to it, or to a group with
 // its BSSID, or with any BSSID if W_RXFILTER bit 0 says so (beacons too with bit 10, and frames with
 // no body only with bit 8). bssid says the BSSID is its own (RX header bit 15).
+// Data frames by subtype, as W_RXFILTER lets them in: plain data and CF-Poll always; the multiplay
+// acknowledgement (CF-Ack to 03:09:BF:00:00:03) with bit 7, a reply (from 03:09:BF:00:00:10) always,
+// another CF-Ack with bit 1; CF-Poll other than the command with bit 2; Data+CF-Ack+CF-Poll with bit
+// 3; an empty reply (CF-Ack, no data) with bit 8, other CF-Ack without data with bit 4; CF-Poll
+// without data bit 5, CF-Ack+CF-Poll without data bit 6; QoS and later subtypes never.
+static bool dataWanted(const struct LinkFrame* f, uint16_t filter) {
+	static uint8_t const command[6] = { 0x03, 0x09, 0xBF, 0x00, 0x00, 0x00 }, ack[6] = { 0x03, 0x09, 0xBF, 0x00, 0x00, 0x03 },
+		reply[6] = { 0x03, 0x09, 0xBF, 0x00, 0x00, 0x10 };
+	int const subtype = (frameControl(f) >> 4) & 0xF;
+	bool const isReply = memcmp(f->data + 16, reply, 6) == 0;
+	switch (subtype) {
+	case 0:
+	case 4:
+		return true;
+	case 1:
+		return memcmp(f->data + 4, ack, 6) == 0 ? (filter & 0x80) != 0 : isReply || (filter & 0x02);
+	case 2:
+		return memcmp(f->data + 4, command, 6) == 0 || (filter & 0x04);
+	case 3:
+		return (filter & 0x08) != 0;
+	case 5:
+		return isReply ? (filter & 0x100) != 0 : (filter & 0x10) != 0;
+	case 6:
+		return (filter & 0x20) != 0;
+	case 7:
+		return (filter & 0x40) != 0;
+	}
+	return false;
+}
+
 static bool take(struct NDS* nds, const struct LinkFrame* f, bool* bssid) {
 	*bssid = false;
 	if (!(R(nds, W_RXCNT) & 0x8000) || (R(nds, W_POWERSTATE) & 0x200) || f->length < 10) {
@@ -540,14 +573,14 @@ static bool take(struct NDS* nds, const struct LinkFrame* f, bool* bssid) {
 	const uint8_t* const a1 = f->data + 4;
 	const uint8_t* const id = (fc & 0x300) == 0x200 ? f->data + 10 : (fc & 0x300) == 0x100 ? a1 : f->data + 16;
 	*bssid = same(id, ours);
+	uint16_t const filter = R(nds, W_RXFILTER);
+	if (type == 2 && !dataWanted(f, filter)) {
+		return false;
+	}
 	if (same(a1, mine)) {
 		return true;
 	}
 	if (!(a1[0] & 1)) {
-		return false;
-	}
-	uint16_t const filter = R(nds, W_RXFILTER);
-	if (type == 2 && f->length == 24 && !(filter & 0x100)) {
 		return false;
 	}
 	bool const beacon = type == 0 && ((fc >> 4) & 0xF) == 8;
@@ -557,7 +590,7 @@ static bool take(struct NDS* nds, const struct LinkFrame* f, bool* bssid) {
 // The RX header's frame type (bits 0-3).
 static uint16_t rxType(const struct LinkFrame* f) {
 	uint16_t const fc = frameControl(f);
-	switch (fc & 0xFFFC & ~0x1000) {
+	switch (fc & 0x03FC) {
 	case 0x0080:
 		return 1;
 	case 0x0228:
@@ -589,7 +622,8 @@ static bool store(struct NDS* nds, const struct LinkFrame* f, bool bssid) {
 	if (at < begin || at >= end) {
 		at = begin;
 	}
-	uint32_t const bytes = (12u + f->length + 3) & ~3u;
+	uint32_t const length = f->length;
+	uint32_t const bytes = (12u + length + 3) & ~3u;
 	uint32_t const used = read >= begin && read < end ? (at + size - read) % size : 0;
 	if (bytes >= size - used) {
 		return false;
@@ -604,8 +638,8 @@ static bool store(struct NDS* nds, const struct LinkFrame* f, bool bssid) {
 	head[5] = nds->wifi.ram[ramOffset(at + 4) + 1];
 	head[6] = (uint8_t) f->rate;
 	head[7] = 0;
-	head[8] = (uint8_t) f->length;
-	head[9] = (uint8_t) (f->length >> 8);
+	head[8] = (uint8_t) length;
+	head[9] = (uint8_t) (length >> 8);
 	// A strong signal: GBATEK gives 82h as high (bit 0 is always set).
 	head[10] = 0x83;
 	head[11] = 0x40;
@@ -639,22 +673,34 @@ static void command(struct NDS* nds, const struct LinkFrame* f, int64_t end) {
 	}
 	R(nds, W_TXBUF_REPLY2) = R(nds, W_TXBUF_REPLY1);
 	R(nds, W_TXBUF_REPLY1) = 0;
+	// The time each slave has, the command's first body halfword. A reply that wouldn't fit in it
+	// goes out empty.
+	uint16_t const time = (uint16_t) (f->data[24] | f->data[25] << 8);
 	uint16_t const reply = R(nds, W_TXBUF_REPLY2);
+	air.replyValid = false;
+	air.replyResend = false;
 	if (reply & 0x8000) {
 		uint32_t const header = (reply & 0xFFFu) * 2;
-		uint8_t* const count = &nds->wifi.ram[ramOffset(header + 4)];
-		if (*count != 0xFF) {
-			++*count;
+		uint16_t const length = (uint16_t) (ram16(nds, header + 0x0A) & 0x3FFF);
+		int const preamble = (R(nds, W_PREAMBLE) & 4) ? 96 : 192;
+		if (preamble + length * 4 <= time) {
+			air.replyValid = true;
+			// Taken for sending: the header's count goes up (its next byte cleared). The first time,
+			// the frame gets W_TX_SEQNO (unless W_TXHEADER_CNT bit 2 keeps its own); again, it keeps its
+			// number and goes as a retry.
+			uint8_t* const count = &nds->wifi.ram[ramOffset(header + 4)];
+			air.replyResend = *count != 0;
+			if (*count != 0xFF) {
+				++*count;
+			}
+			nds->wifi.ram[ramOffset(header + 4) + 1] = 0;
+			if (!air.replyResend && !(R(nds, 0x194) & 4)) {
+				ramPut16(nds, header + 12 + 22, (uint16_t) (R(nds, W_TX_SEQNO) << 4));
+				R(nds, W_TX_SEQNO) = (R(nds, W_TX_SEQNO) + 1) & 0xFFF;
+			}
 		}
-		nds->wifi.ram[ramOffset(header + 4) + 1] = 0;
-		R(nds, W_TX_SEQNO) = (R(nds, W_TX_SEQNO) + 1) & 0xFFF;
 	}
-	// Its slot: the slaves before it in the bits each take W_CMD_REPLYTIME (or, unset, the command's
-	// first body halfword, where Nintendo's code puts it too) and 10 us.
-	uint16_t time = R(nds, W_CMD_REPLYTIME);
-	if (!time) {
-		time = (uint16_t) (f->data[24] | f->data[25] << 8);
-	}
+	// Its slot: the slaves before it in the bits each take that time and 10 us.
 	int const before = __builtin_popcount(mask & ((1u << aid) - 1) & ~1u);
 	air.replyPhase = 1;
 	air.replyWhen = end + microseconds(10 + (int64_t) before * (time + 10));
@@ -668,7 +714,7 @@ static void replyStep(struct NDS* nds) {
 	}
 	switch (air.replyPhase) {
 	case 1:
-		if (reply & 0x8000) {
+		if (air.replyValid) {
 			uint32_t const header = (reply & 0xFFFu) * 2;
 			uint16_t const length = (uint16_t) (ram16(nds, header + 0x0A) & 0x3FFF);
 			f.length = length >= 4 ? (uint16_t) (length - 4) : 0;
@@ -676,6 +722,9 @@ static void replyStep(struct NDS* nds) {
 			f.rate = fastRate(nds, header) ? 0x14 : 0x0A;
 			for (uint32_t i = 0; i < f.length; ++i) {
 				f.data[i] = nds->wifi.ram[ramOffset(header + 12 + i) + (i & 1)];
+			}
+			if (air.replyResend && f.length >= 2) {
+				f.data[1] |= 0x08;
 			}
 		} else {
 			// None set up: an empty reply, to the master, from this console.
@@ -689,7 +738,7 @@ static void replyStep(struct NDS* nds) {
 			f.length = 24;
 			f.rate = 0x14;
 		}
-		if (f.length >= 24) {
+		if (!air.replyValid) {
 			uint16_t const seq = (uint16_t) (R(nds, W_TX_SEQNO) << 4);
 			f.data[22] = (uint8_t) seq;
 			f.data[23] = (uint8_t) (seq >> 8);
@@ -704,13 +753,15 @@ static void replyStep(struct NDS* nds) {
 		air.replyWhen += bytesAt(f.rate, f.length + 4);
 		break;
 	case 3:
-		if (R(nds, W_TXSTATCNT) & 0x1000) {
-			R(nds, W_TXSTAT) = 0x0401;
-			if (reply & 0x8000) {
+		// A reply from its slot is done (its header's second count byte cleared, W_TXSTAT 0401h and
+		// IRQ1 with W_TXSTATCNT bit 12); the empty one says nothing, and takes a sequence number now.
+		if (air.replyValid) {
+			nds->wifi.ram[ramOffset((reply & 0xFFFu) * 2 + 4) + 1] = 0;
+			if (R(nds, W_TXSTATCNT) & 0x1000) {
+				R(nds, W_TXSTAT) = 0x0401;
 				irq(nds, IRQ_TX_DONE);
 			}
-		}
-		if (!(reply & 0x8000)) {
+		} else {
 			R(nds, W_TX_SEQNO) = (R(nds, W_TX_SEQNO) + 1) & 0xFFF;
 		}
 		air.replyPhase = 0;
@@ -744,11 +795,31 @@ static void heardEnd(struct NDS* nds, struct Heard* h) {
 		}
 		return;
 	}
+	// A slave's reply counts for the master's command whether or not its filter keeps the frame.
+	uint16_t const replyKind = fc & 0x03FC;
+	if ((replyKind == 0x0118 || replyKind == 0x0158) && nds->wifi.txSlot == 1 && f->aid) {
+		air.replied |= (uint16_t) (1u << f->aid);
+	}
 	if (!h->taken) {
 		return;
 	}
-	if (store(nds, f, h->bssid)) {
-		irq(nds, IRQ_RX_DONE);
+	// A multiplay command heard again (the master's retry, the same sequence number) isn't stored a
+	// second time, but is answered again.
+	bool repeated = false;
+	if ((fc & 0x03FC) == 0x0228 && f->length >= 24) {
+		uint16_t const seq = (uint16_t) (f->data[22] | f->data[23] << 8);
+		repeated = air.haveCommandSeq && seq == air.lastCommandSeq;
+		air.lastCommandSeq = seq;
+		air.haveCommandSeq = true;
+	}
+	if (!repeated) {
+		if (store(nds, f, h->bssid)) {
+			irq(nds, IRQ_RX_DONE);
+		} else if (ndsDebug.wifiLog) {
+			fprintf(stderr, "wifi: frame fc %04x dropped: the RX ring is full\n", fc);
+		}
+	} else if (ndsDebug.wifiLog) {
+		fprintf(stderr, "wifi: command repeated, not stored\n");
 	}
 	// A beacon from its own network sets the microsecond counter to the sender's: its time stamp,
 	// taken as the frame started, and the frame's length since (as 802.11 stations keep time).
@@ -764,10 +835,7 @@ static void heardEnd(struct NDS* nds, struct Heard* h) {
 		w->ms = w->us >> 10;
 		w->preBeaconDone = false;
 	}
-	uint16_t const kind = fc & 0xFFFC & ~0x1000;
-	if ((kind == 0x0118 || kind == 0x0158) && nds->wifi.txSlot == 1 && f->aid) {
-		air.replied |= (uint16_t) (1u << f->aid);
-	}
+	uint16_t const kind = fc & 0x03FC;
 	if (kind == 0x0228) {
 		command(nds, f, f->end);
 	}
@@ -857,6 +925,11 @@ static void cmdStep(struct NDS* nds) {
 		ack.data[22] = (uint8_t) seq;
 		ack.data[23] = (uint8_t) (seq >> 8);
 		uint16_t const missing = air.mask & (uint16_t) ~air.replied;
+		// The time the multiplay period has left (W_CMD_COUNT, 10 us units), and the slaves that
+		// didn't reply.
+		uint16_t const left = cmdCount(nds, w->txWhen);
+		ack.data[24] = (uint8_t) left;
+		ack.data[25] = (uint8_t) (left >> 8);
 		ack.data[26] = (uint8_t) missing;
 		ack.data[27] = (uint8_t) (missing >> 8);
 		ack.length = 28;
@@ -879,8 +952,14 @@ static void cmdStep(struct NDS* nds) {
 			irq(nds, IRQ_TX_DONE);
 		}
 		uint16_t const missing = air.mask & (uint16_t) ~air.replied;
+		if (ndsDebug.wifiLog) {
+			fprintf(stderr, "wifi: command ends at %lld, slaves %04x, missing %04x\n", (long long) end, air.mask, missing);
+		}
 		ramPut16(nds, header, missing ? 0x0005 : 0x0001);
 		ramPut16(nds, header + 2, missing);
+		if (!missing && w->ram[ramOffset(header + 4)] != 0xFF) {
+			++w->ram[ramOffset(header + 4)];
+		}
 		R(nds, W_TX_SEQNO) = (R(nds, W_TX_SEQNO) + 1) & 0xFFF;
 		R(nds, W_TXBUF_CMD) &= 0x7FFF;
 		R(nds, W_TXBUSY) &= (uint16_t) ~2u;
