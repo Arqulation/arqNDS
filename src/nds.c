@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include "nds.h"
+#include "script.h"
 
 #include "arm.h"
 
@@ -728,6 +729,10 @@ void ndsSkipFrame(struct NDS* nds, bool skip, bool skipNext) {
 
 void ndsRunFrame(struct NDS* nds) {
 	runStart = nanosNow();
+	// A script's input first, so a movie being recorded takes it, and one being played wins over it.
+	if (ndsScripting) {
+		scriptFrameStart(nds);
+	}
 	movieFrame(nds);
 	if (ndsDebugging) {
 		debugFrame(nds);
@@ -754,6 +759,9 @@ void ndsRunFrame(struct NDS* nds) {
 	video2dSync(nds);
 	// The frontend gives each frame its own sound.
 	nds->micCount = 0;
+	if (ndsScripting) {
+		scriptFrameEnd(nds);
+	}
 	busyNanos += nanosNow() - runStart;
 }
 

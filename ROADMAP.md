@@ -52,6 +52,12 @@ stepping and Ctrl-C, with the interpreter. Checked with a protocol client on the
 stopped, stepped and continued hashes the same as one not debugged. Exact mode, without the
 debugger on, runs within 1% of before.
 
+## Lua scripts: done
+
+Lua 5.4.7 vendored in deps/lua; src/script.c gives memory, input, per-frame callbacks and drawing
+over the screens. Checked: a script's key presses hash the same as ndsrun's --keys, a movie
+recorded from them plays back the same, and its drawing shows in pictures but not in hashes.
+
 ## 12. Release: not started
 
 - Run the whole game set and fix what turns up.

@@ -139,7 +139,7 @@ The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, 
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
-microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls and Local Wireless under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
+microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls and Local Wireless under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
@@ -209,6 +209,13 @@ memory (not the I/O registers, where reading changes things), breakpoints, write
 stepping and Ctrl-C. While GDB holds a processor stopped, the whole console waits, the other
 processor and the frontend with it, so a run that was stopped and continued is the same run. Windows
 builds don't have it yet.
+
+Lua scripts (Lua 5.4, in `deps/lua` with its licence) can read and write memory, give each frame's
+input and draw over the screens. With the Lua Script option on, the core runs the script named as
+the game with `.lua` in the save folder; `ndsrun --lua FILE` runs one too. The top of `src/script.c`
+lists what a script can call. What a script draws goes over the picture, never into the screens the
+console makes, and shows with the Software renderer. Input a script gives goes into a movie being
+recorded, and a movie being played wins over it.
 
 ## The built-in BIOS
 

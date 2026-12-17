@@ -11,6 +11,7 @@
 #include "gpu3d-scene.h"
 #include "video.h"
 #include "link.h"
+#include "script.h"
 
 #if defined(ARQ_NDS_GPU)
 #include "gfx-egl.h"
@@ -44,6 +45,8 @@
 //                          each frame's input
 //   --play FILE            plays an input movie back: starts from its state, with its input (the
 //                          options that give input do nothing), and prints the frame it ended at
+//   --lua FILE             runs a Lua script (src/script.c); what it draws shows in --ppm-every's
+//                          pictures, not in --hash
 //   --gdb PORT             the debugger (src/debug.c): GDB attaches to the ARM9 on PORT and the ARM7
 //                          on PORT + 1 ("target remote :PORT"); without --fast
 //   --load-after N         first runs N frames from the game's start, untouched, as a netplay client
@@ -178,8 +181,19 @@ static void writePpm(const struct NDS* nds, const char* prefix, unsigned frame) 
 	fprintf(f, "P6\n256 384\n255\n");
 	for (int s = 0; s < 2; ++s) {
 		const uint32_t* screen = s ? nds->screenBottom : nds->screenTop;
+		// A script's drawing over it (the hash leaves it out).
+		const uint32_t* over = ndsScriptOverlay(s);
 		for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
-			uint8_t rgb[3] = { (uint8_t) (screen[i] >> 16), (uint8_t) (screen[i] >> 8), (uint8_t) screen[i] };
+			uint32_t c = screen[i];
+			if (over && over[i] >> 24) {
+				uint32_t const a = over[i] >> 24;
+				uint32_t mixed = 0;
+				for (int shift = 0; shift < 24; shift += 8) {
+					mixed |= (((over[i] >> shift & 255) * a + (c >> shift & 255) * (255 - a)) / 255) << shift;
+				}
+				c = mixed;
+			}
+			uint8_t rgb[3] = { (uint8_t) (c >> 16), (uint8_t) (c >> 8), (uint8_t) c };
 			fwrite(rgb, 1, 3, f);
 		}
 	}
@@ -238,7 +252,7 @@ int main(int argc, char** argv) {
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE] [--gdb PORT]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE] [--record FILE] [--play FILE] [--gdb PORT] [--lua FILE]\n", argv[0]);
 		return 1;
 	}
 	size_t n9, n7, nf, nr;
@@ -265,6 +279,7 @@ int main(int argc, char** argv) {
 	int runahead = 0;
 	const char* movieOut = NULL;
 	int gdbPort = 0;
+	const char* luaPath = NULL;
 	const char* movieIn = NULL;
 	const char* gpuName = NULL;
 	int scale = 1;
@@ -387,6 +402,8 @@ int main(int argc, char** argv) {
 			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
 			timing = true;
+		} else if (!strcmp(argv[i], "--lua") && i + 1 < argc) {
+			luaPath = argv[++i];
 		} else if (!strcmp(argv[i], "--gdb") && i + 1 < argc) {
 			gdbPort = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--record") && i + 1 < argc) {
@@ -571,6 +588,13 @@ int main(int argc, char** argv) {
 		}
 		free(state);
 		first = (long) nds->frame;
+	}
+	if (luaPath) {
+		char error[512];
+		if (!ndsScriptLoad(nds, luaPath, error, sizeof(error))) {
+			fprintf(stderr, "--lua: %s\n", error);
+			return 1;
+		}
 	}
 	if (gdbPort > 0) {
 		char error[256];

@@ -36,6 +36,7 @@ add_library(arq_nds STATIC
 	src/io.c
 	src/link.c
 	src/movie.c
+	src/script.c
 	src/ndma.c
 	src/nds.c
 	src/rtc.c
@@ -67,7 +68,15 @@ else()
 endif()
 target_sources(arq_nds PRIVATE src/cpu/jit.c ${BACKEND})
 find_package(Threads REQUIRED)
-target_link_libraries(arq_nds PUBLIC arqulators-arm arqulators-emit Threads::Threads m)
+# Lua 5.4 (deps/lua, MIT) for scripts, built as it comes, with its own warnings.
+file(GLOB ARQ_NDS_LUA_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/deps/lua/src/*.c)
+add_library(arq_nds_lua STATIC ${ARQ_NDS_LUA_SOURCES})
+target_include_directories(arq_nds_lua PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/deps/lua/src)
+target_compile_options(arq_nds_lua PRIVATE -w)
+if(NOT WIN32)
+	target_compile_definitions(arq_nds_lua PRIVATE LUA_USE_POSIX)
+endif()
+target_link_libraries(arq_nds PUBLIC arqulators-arm arqulators-emit arq_nds_lua Threads::Threads m)
 target_compile_options(arq_nds PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # Position-independent code without assuming a function could be swapped at load time, so calls
 # within the emulator stay direct and can be inlined, and its names hidden outside the core.

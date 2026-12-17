@@ -6,6 +6,7 @@
 // arqNDS as a libretro core: DS and DSi game cards, and DSiware.
 
 #include "link.h"
+#include "script.h"
 #include "nds.h"
 #include "png.h"
 #include "dsi.h"
@@ -57,7 +58,7 @@ static struct retro_core_option_v2_category optionCategories[] = {
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
 	{ "link", "Link", "Several players sharing one console." },
 	{ "media", "Media and Saves", "The game card's backup chip." },
-	{ "advanced", "Advanced", "The debugger." },
+	{ "advanced", "Advanced", "Lua scripts and the debugger." },
 	{ NULL, NULL, NULL },
 };
 
@@ -237,6 +238,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 			{ "eeprom-64k", "EEPROM 64 KB" }, { "flash-256k", "FLASH 256 KB" }, { "flash-512k", "FLASH 512 KB" },
 			{ "flash-1m", "FLASH 1 MB" }, { "flash-8m", "FLASH 8 MB" }, { NULL, NULL } },
 		"auto" },
+	{ "arq_nds_lua", "Lua Script", NULL,
+		"Runs the game's Lua script: a file named as the game with .lua, in the save folder. It can read and "
+		"write memory, give the input and draw over the screens (with the Software renderer). It loads when this "
+		"is turned on or the game starts.",
+		NULL, "advanced", { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_debugger", "Debugger (GDB)", NULL,
 		"GDB attaches to the ARM9 at port 3333 of this machine and to the ARM7 at 3334 (target remote :3333), "
 		"for breakpoints, watchpoints, stepping, registers and memory. It needs Mode at Exact. While GDB holds "
@@ -1285,6 +1291,28 @@ static void compose(void) {
 			}
 		}
 	}
+	// A Lua script's drawing, over each screen where it is.
+	for (int s = 0; s < 2; ++s) {
+		const uint32_t* const over = ndsScriptOverlay(s);
+		const struct Place* at = screens[s].at;
+		if (!over || !at->shown) {
+			continue;
+		}
+		for (int y = 0; y < NDS_HEIGHT * at->zoom; ++y) {
+			const uint32_t* from = over + (y / at->zoom) * NDS_WIDTH;
+			uint32_t* to = out + (size_t) (at->y + y) * outW + at->x;
+			for (int x = 0; x < NDS_WIDTH * at->zoom; ++x) {
+				uint32_t const c = from[x / at->zoom], a = c >> 24;
+				if (a) {
+					uint32_t mixed = 0;
+					for (int shift = 0; shift < 24; shift += 8) {
+						mixed |= (((c >> shift & 255) * a + (to[x] >> shift & 255) * (255 - a)) / 255) << shift;
+					}
+					to[x] = mixed;
+				}
+			}
+		}
+	}
 	if (copyAt.shown) {
 		const uint32_t* pixels = screens[copyIsTop ? 0 : 1].pixels;
 		for (int y = 0; y < NDS_HEIGHT; ++y) {
@@ -1308,6 +1336,8 @@ static void compose(void) {
 // writing for a second, and when it unloads.
 
 static char savePaths[2][4096];
+// The game's Lua script, beside its save.
+static char scriptPath[4096];
 // The homebrew SD card's image, which all homebrew shares as it would a flashcard's card.
 static char sdPath[4096];
 static uint32_t saveSeen, saveWritten, gbaSaveWritten;
@@ -1393,6 +1423,7 @@ static void namesaves(const char* gamePath) {
 	snprintf(savePaths[0], sizeof(savePaths[0]), "%s/%s.sav", dir, stem);
 	snprintf(savePaths[1], sizeof(savePaths[1]), "%s/%s.private.sav", dir, stem);
 	snprintf(sdPath, sizeof(sdPath), "%s/arqNDS SD card.img", dir);
+	snprintf(scriptPath, sizeof(scriptPath), "%s/%s.lua", dir, stem);
 }
 
 // ---- Loading
@@ -1781,6 +1812,32 @@ int arqNdsMovieMode(void) {
 	return nds ? ndsMovieMode(nds) : NDS_MOVIE_OFF;
 }
 
+// The Lua script: loaded when the option turns on (once: one that fails or stops waits for the option
+// to go off and on again).
+static void luaScript(void) {
+	static bool tried;
+	bool const want = optionIs(environ_cb, "arq_nds_lua", "on");
+	if (!want) {
+		if (ndsScripting) {
+			ndsScriptStop();
+		}
+		tried = false;
+		return;
+	}
+	if (tried) {
+		return;
+	}
+	tried = true;
+	char error[512];
+	if (!ndsScriptLoad(nds, scriptPath, error, sizeof(error))) {
+		if (log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: Lua script: %s\n", error);
+		}
+		struct retro_message message = { "The Lua script couldn't run (see the log)", 240 };
+		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+	}
+}
+
 // The debugger: listening while the option is on and the interpreter runs.
 static void debugger(void) {
 	bool const want = optionIs(environ_cb, "arq_nds_debugger", "on") && !nds->fast;
@@ -1822,6 +1879,7 @@ void retro_unload_game(void) {
 		return;
 	}
 	ndsMovieStop(nds);
+	ndsScriptStop();
 	ndsDebugClose();
 	linkLeave(nds);
 	if (ndsSaveWrites(nds) != saveWritten) {
@@ -1889,6 +1947,7 @@ void retro_run(void) {
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
 	localWireless();
 	debugger();
+	luaScript();
 	movieEnded();
 	bool const swap = !guitar && held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {
