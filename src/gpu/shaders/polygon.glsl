@@ -35,6 +35,10 @@ layout(location = 2) flat in vec3 vLeftB;
 layout(location = 3) flat in vec4 vRightA;
 layout(location = 4) flat in vec3 vRightB;
 layout(location = 5) flat in uvec4 vShape;
+// For anti-aliasing: where the left and right edges cross the line exactly, and the pixels each passes
+// on the line where it's x-major (left first, last; then right's), first above last where it isn't.
+layout(location = 6) flat in vec2 vEx;
+layout(location = 7) flat in ivec4 vRuns;
 layout(location = 0) out uvec4 o;
 
 // A value truncated as gpu3d.c converts it, nudged away from 0 first: a whole number that 32-bit
@@ -60,6 +64,9 @@ void main() {
 	uint id = (attr >> 24) & 63u;
 	bool wire = polyAlpha == 0;
 	bool edge = x < leftX + N || x >= rightX || (vSpan.w & 1) != 0;
+	// Anti-aliasing, for opaque polygons (bit 3: translucent by its alpha or its texture's format)
+	bool aa = (k.disp3dcnt & 0x10u) != 0u && (vSpan.w & 8) == 0 && !wire && mode != 3;
+	bool toBelow = false;
 	if (wire && !edge) {
 		discard;
 	}
@@ -74,10 +81,12 @@ void main() {
 		depth = uint(min(w, 16777215.0));
 	}
 #ifdef OPAQUE
+	uvec4 whole = uvec4(0u);
 	uvec2 under = uvec2(0u);
 	bool pass = true;
 #else
-	uvec2 under = subpassLoad(target).xy;
+	uvec4 whole = subpassLoad(target);
+	uvec2 under = whole.xy;
 	uint old = under.y & 0xFFFFFFu;
 	bool pass = (attr & (1u << 14)) != 0u ? depth + 0x200u >= old && depth <= old + 0x200u : depth < old;
 #endif
@@ -88,18 +97,24 @@ void main() {
 			if (!pass) {
 				discard;
 			}
-			put(uvec4(under.x, under.y | F_SHADOW, 0u, 0u));
+			put(uvec4(under.x, under.y | F_SHADOW, whole.zw));
 			return;
 		}
 		if ((under.y & F_SHADOW) != 0u) {
-			put(uvec4(under.x, under.y & ~F_SHADOW, 0u, 0u));
+			put(uvec4(under.x, under.y & ~F_SHADOW, whole.zw));
 			return;
 		}
 		if (!pass || ((under.y >> 24) & 63u) == id) {
 			discard;
 		}
 	} else if (!pass) {
-		discard;
+		// With anti-aliasing, an opaque polygon's pixel behind an edge pixel but in front of the layer
+		// under it goes into that layer instead, so a mesh's edges blend with their neighbors rather than
+		// with what is behind the mesh.
+		if (!aa || ((whole.z >> 24) & 31u) >= 31u || depth >= (whole.w & 0xFFFFFFu)) {
+			discard;
+		}
+		toBelow = true;
 	}
 	float iw = vLeftA.y + (vRightA.y - vLeftA.y) * f;
 	iw = iw == 0.0 ? 1e-9 : iw;
@@ -154,6 +169,13 @@ void main() {
 		discard;
 	}
 	bool fog = (attr & (1u << 15)) != 0u;
+	if (toBelow) {
+		if (alpha < 31) {
+			discard;
+		}
+		put(uvec4(under.x, under.y, packColor(uvec3(c), 31u) | (whole.z & (31u << 24)), depth));
+		return;
+	}
 #ifndef OPAQUE
 	if (alpha < 31) {
 		if ((under.x & F_TRANS) != 0u && (under.x >> 26) == id) {
@@ -167,10 +189,33 @@ void main() {
 		}
 		uint flags = (under.x & (F_EDGE | (fog ? F_FOG : 0u))) | F_TRANS | id << 26;
 		uint depthWord = (attr & (1u << 11)) != 0u ? (under.y & ~0xFFFFFFu) | depth : under.y;
-		put(uvec4(packColor(uvec3(c), uint(alpha)) | flags, depthWord, 0u, 0u));
+		put(uvec4(packColor(uvec3(c), uint(alpha)) | flags, depthWord, COVERED, whole.w));
 		return;
 	}
 #endif
 	uint flags = (fog ? F_FOG : 0u) | (edge ? F_EDGE : 0u);
-	put(uvec4(packColor(uvec3(c), 31u) | flags, depth | id << 24 | (under.y & F_SHADOW), 0u, 0u));
+	uvec2 below = uvec2(COVERED, 0u);
+	if (aa) {
+		// How much of the pixel the polygon covers, in 32nds: beside an edge that moves a pixel or less
+		// a line, the share on the polygon's side of where it crosses the line; along an x-major edge's
+		// pixels on the line, rising from the outside in. What the pixel showed before goes below it.
+		float cover = 1.0;
+		if (vRuns.x <= vRuns.y) {
+			if (x >= vRuns.x && x <= vRuns.y) {
+				cover = float(x - vRuns.x + 1) / float(vRuns.y - vRuns.x + 2);
+			}
+		} else {
+			cover = min(cover, float(x) + 1.0 - vEx.x);
+		}
+		if (vRuns.z <= vRuns.w) {
+			if (x >= vRuns.z && x <= vRuns.w) {
+				cover = min(cover, float(vRuns.w - x + 1) / float(vRuns.w - vRuns.z + 2));
+			}
+		} else {
+			cover = min(cover, vEx.y - float(x));
+		}
+		uint c32 = uint(clamp(int(cover * 31.0 + 0.5), 1, 31));
+		below = uvec2((under.x & 0x7FFFFFu) | c32 << 24, under.y & 0xFFFFFFu);
+	}
+	put(uvec4(packColor(uvec3(c), 31u) | flags, depth | id << 24 | (under.y & F_SHADOW), below));
 }

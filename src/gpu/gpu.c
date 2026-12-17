@@ -42,7 +42,9 @@ enum {
 struct Shape {
 	uint32_t attr, texParam, origin, info;
 	int32_t minY, maxY;
-	uint32_t depthBase, unused;
+	uint32_t depthBase;
+	// Translucent by its alpha or its texture's format (not anti-aliased)
+	uint32_t translucent;
 };
 
 enum { S_TEXTURED = 1 << 4, S_SMALL = 1 << 5, S_LINE = 1 << 6, S_WBUFFER = 1 << 7 };
@@ -473,14 +475,15 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 			*point++ = (struct Point) { ((uint32_t) v->sx & 0xFFFF) | (uint32_t) v->sy << 16, (float) (v->depth - base), (float) iw,
 				                        (float) (v->r * iw), (float) (v->g * iw), (float) (v->b * iw), (float) (v->s * iw), (float) (v->t * iw) };
 		}
-		shapes[i] = (struct Shape) { p->attr, p->texParam, origin, info, p->minY, p->maxY, base, 0 };
+		shapes[i] = (struct Shape) { p->attr, p->texParam, origin, info, p->minY, p->maxY, base, p->translucent };
 		at += (uint32_t) n * 2;
 		// Its lines, but none where it's off the screen's sides.
 		int top;
 		int const count = linesOf(p, small, &top);
 		if (n && maxX >= 0 && minX < WIDTH && count) {
-			// Translucent and shadow polygons, and opaque ones with the depth test for equal, read the target.
-			bool const fetch = p->translucent || ((p->attr >> 4) & 3) == 3 || (p->attr & (1u << 14));
+			// Translucent and shadow polygons, and opaque ones with the depth test for equal, read the target;
+			// with anti-aliasing every polygon does, for the layer under the edges.
+			bool const fetch = p->translucent || ((p->attr >> 4) & 3) == 3 || (p->attr & (1u << 14)) || (d3 & 0x10);
 			struct Run* run = G->runCount ? &G->runs[G->runCount - 1] : NULL;
 			if (!run || run->fetch != fetch) {
 				run = &G->runs[G->runCount++];
@@ -593,15 +596,16 @@ static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* s
 		gfxDraw(D, 3, 0);
 		gfxEndPass(D);
 	}
-	// NDS_GPU_DUMP=frame: that frame's pixels (ds.glsl's two words each, at scale) into gpu-state.bin.
+	// NDS_GPU_DUMP=frame: that frame's pixels (ds.glsl's first two words each, at scale) into
+	// gpu-state.bin.
 	if (G->dumpFrame == (int64_t) r->frame) {
-		size_t const bytes = (size_t) WIDTH * HEIGHT * G->scale * G->scale * 8;
-		GfxReadback* rb = gfxCreateReadback(D, bytes);
+		size_t const pixels = (size_t) WIDTH * HEIGHT * G->scale * G->scale;
+		GfxReadback* rb = gfxCreateReadback(D, pixels * 16);
 		gfxReadTexture(D, rb, G->state, 0, 0, WIDTH * G->scale, HEIGHT * G->scale);
-		const void* words = gfxReadbackWait(D, rb);
+		const uint32_t* words = gfxReadbackWait(D, rb);
 		FILE* f = fopen("gpu-state.bin", "wb");
-		if (f && words) {
-			fwrite(words, 1, bytes, f);
+		for (size_t i = 0; f && words && i < pixels; ++i) {
+			fwrite(words + i * 4, 4, 2, f);
 		}
 		if (f) {
 			fclose(f);
@@ -751,7 +755,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	G->picture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(picture_vert), .fragment = GFX_CODE(picture_frag),
 	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                              .constantBytes = sizeof(struct PictureConstants), .name = "arqNDS picture" });
-	G->state = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RG32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | GFX_TEXTURE_FETCHED);
+	G->state = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RGBA32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | GFX_TEXTURE_FETCHED);
 	G->depth = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
 	G->data = texture(G, 2048, DATA_ROWS, GFX_FORMAT_RG32UI, GFX_TEXTURE_SAMPLED);
 	G->out = texture(G, WIDTH, HEIGHT, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET);

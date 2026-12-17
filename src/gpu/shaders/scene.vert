@@ -36,6 +36,10 @@ layout(location = 3) flat out vec4 vRightA;
 layout(location = 4) flat out vec3 vRightB;
 // The polygon's attributes, texture parameters, texture's place in the atlas and least depth.
 layout(location = 5) flat out uvec4 vShape;
+// For anti-aliasing (polygon.glsl): where the left and right edges cross the line exactly, and the
+// pixels each passes on the line where it's x-major (first and last; first above last where not).
+layout(location = 6) flat out vec2 vEx;
+layout(location = 7) flat out ivec4 vRuns;
 
 // A corner: its position on the grid, its depth above the polygon's least, its 1/W, and its color and
 // texture coordinates times 1/W.
@@ -44,11 +48,14 @@ struct Point {
 	float depth, iw, r, g, b, s, t;
 };
 
-// Where an edge crosses the line, whether the edge is vertical, and its values there.
+// Where an edge crosses the line (rounded, and exactly), whether the edge is vertical, the pixels it
+// passes on the line where it's x-major, and its values there.
 struct Span {
 	int x;
 	bool vertical;
 	float depth, iw, r, g, b, s, t;
+	float ex;
+	int runMin, runMax;
 };
 
 uvec4 word(uint i) {
@@ -96,6 +103,9 @@ Span spanAt(Point a, Point b, int y) {
 	Span s;
 	s.x = dy != 0 ? crossing(a.x, b.x - a.x, y - a.y, dy) : a.x;
 	s.vertical = false;
+	s.ex = float(a.x) + float(b.x - a.x) * f;
+	s.runMin = 0;
+	s.runMax = -1;
 	s.depth = a.depth + (b.depth - a.depth) * f;
 	s.iw = a.iw + (b.iw - a.iw) * f;
 	s.r = a.r + (b.r - a.r) * f;
@@ -149,6 +159,7 @@ void main() {
 		int y0 = min(a.y, b.y), y1 = max(a.y, b.y);
 		if (ey >= y0 && ey <= y1) {
 			int dx = b.x - a.x, dy = b.y - a.y;
+			int runMin = 0, runMax = -1;
 			// An edge moving more than a pixel a line covers every pixel it passes on the line. A line
 			// polygon has nothing between its edges, so on the finer grid it covers what it passes over
 			// the last N lines, to stay a whole 1x pixel thick (on the bottom 1x line's finer lines too,
@@ -161,6 +172,8 @@ void main() {
 				int c1 = crossing(lx, down ? dx : -dx, to - ly, down ? dy : -dy);
 				coverMin = min(coverMin, min(c0, c1));
 				coverMax = max(coverMax, max(c0, c1));
+				runMin = min(c0, c1);
+				runMax = max(c0, c1);
 			}
 			if (y0 == y1) {
 				add(spanAt(a, a, ey));
@@ -168,6 +181,8 @@ void main() {
 			} else {
 				Span s = spanAt(a, b, ey);
 				s.vertical = a.x == b.x;
+				s.runMin = runMin;
+				s.runMax = runMax;
 				add(s);
 			}
 		}
@@ -181,7 +196,7 @@ void main() {
 		x0 = max(lx, 0);
 		x1 = max(min(rx, 256 * N - 1) + 1, x0);
 	} else {
-		left = Span(0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+		left = Span(0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, -1);
 		right = left;
 	}
 	// Corners 0 to 5: top left, bottom left, bottom right, top left, bottom right, top right. A line with
@@ -189,7 +204,9 @@ void main() {
 	bool toRight = corner == 2 || corner == 4 || corner == 5, below = corner == 1 || corner == 2 || corner == 4;
 	vec2 at = vec2(toRight ? x1 : x0, below && x1 > x0 ? y + 1 : y);
 	gl_Position = vec4(at / vec2(128.0 * float(N), 96.0 * float(N)) - 1.0, 0.5, 1.0);
-	vSpan = ivec4(int(polygon), left.x, right.x, (y < minY * N + N || y >= maxY * N ? 1 : 0) | int(info & 16u) >> 3 | int(info & 128u) >> 5);
+	vSpan = ivec4(int(polygon), left.x, right.x, (y < minY * N + N || y >= maxY * N ? 1 : 0) | int(info & 16u) >> 3 | int(info & 128u) >> 5 | (more.w != 0u ? 8 : 0));
+	vEx = vec2(left.ex, right.ex);
+	vRuns = ivec4(left.runMin, left.runMax, right.runMin, right.runMax);
 	vShape = uvec4(shape.xyz, more.z);
 	vLeftA = vec4(left.depth, left.iw, left.r, left.g);
 	vLeftB = vec3(left.b, left.s, left.t);

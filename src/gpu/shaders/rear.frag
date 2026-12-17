@@ -25,7 +25,7 @@ void main() {
 	uint id = ((cc >> 24) & 63u) << 24;
 	if ((k.disp3dcnt & 0x4000u) == 0u) {
 		uint fog = (cc & 0x8000u) != 0u ? F_FOG : 0u;
-		o = uvec4(packColor(expandColor(cc), (cc >> 16) & 31u) | fog, k.rearDepth | id, 0u, 0u);
+		o = uvec4(packColor(expandColor(cc), (cc >> 16) & 31u) | fog, k.rearDepth | id, COVERED, 0u);
 		gl_FragDepth = depthOf(k.rearDepth);
 		return;
 	}
@@ -35,6 +35,6 @@ void main() {
 	uint c = w & 0xFFFFu, dd = w >> 16, d = dd & 0x7FFFu;
 	uint depth = d * 0x200u + ((d + 1u) / 0x8000u) * 0x1FFu;
 	uint fog = (dd & 0x8000u) != 0u ? F_FOG : 0u;
-	o = uvec4(packColor(expandColor(c), (c & 0x8000u) != 0u ? 31u : 0u) | fog, depth | id, 0u, 0u);
+	o = uvec4(packColor(expandColor(c), (c & 0x8000u) != 0u ? 31u : 0u) | fog, depth | id, COVERED, 0u);
 	gl_FragDepth = depthOf(depth);
 }

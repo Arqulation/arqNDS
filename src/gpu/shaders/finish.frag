@@ -25,13 +25,13 @@ layout(push_constant) uniform Constants {
 
 layout(location = 0) out uvec4 o;
 
-uvec2 at(ivec2 p) {
-	return texelFetch(state, p * k.scale + k.scale / 2, 0).xy;
+uvec4 at(ivec2 p) {
+	return texelFetch(state, p * k.scale + k.scale / 2, 0);
 }
 
 void main() {
 	ivec2 p = ivec2(gl_FragCoord.xy);
-	uvec2 px = at(p);
+	uvec4 px = at(p);
 	uvec3 c = uvec3(px.x & 63u, (px.x >> 6) & 63u, (px.x >> 12) & 63u);
 	uint a = (px.x >> 18) & 31u;
 	uint d3 = k.disp3dcnt;
@@ -62,6 +62,19 @@ void main() {
 			c = (expandColor(k.fogColor) * d + c * inv) >> 7;
 		}
 		a = (((k.fogColor >> 16) & 31u) * d + a * inv) >> 7;
+	}
+	// Anti-aliasing: an opaque polygon's edge pixels mixed with what they covered, by how much of each
+	// the polygon covers. Over a transparent pixel the color stays and the coverage becomes the alpha.
+	uint cover = (px.z >> 24) & 31u;
+	if ((d3 & 0x10u) != 0u && cover < 31u) {
+		uint ba = (px.z >> 18) & 31u;
+		if (ba == 0u) {
+			a = a * cover / 31u;
+		} else {
+			uvec3 bc = uvec3(px.z & 63u, (px.z >> 6) & 63u, (px.z >> 12) & 63u);
+			c = (c * cover + bc * (31u - cover)) / 31u;
+			a = (a * cover + ba * (31u - cover)) / 31u;
+		}
 	}
 	o = uvec4(c.r | c.g << 6 | c.b << 12 | a << 24, 0u, 0u, 0u);
 }

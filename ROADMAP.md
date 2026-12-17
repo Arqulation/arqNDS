@@ -43,5 +43,6 @@ server side first.
 
 The GBA slot's Memory Expansion Pak, Paddle and Piano; GBA cartridges that save to EEPROM, and GBA
 saves written back to their files; the 3D engine's anti-aliasing (in the software renderer); the
-DSi's microphone port; and the frontend's camera for the DSi's cameras. Left: the DSP's microphone
-input, and anti-aliasing in the Vulkan and OpenGL renderers.
+DSi's microphone port; the frontend's camera for the DSi's cameras; and anti-aliasing in the Vulkan
+and OpenGL renderers too (the same pixels as Software at 1x, finer edges above it). Left: the DSP's
+microphone input.

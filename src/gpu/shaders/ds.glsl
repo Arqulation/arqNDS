@@ -5,11 +5,17 @@
 // then flags: drawn by a translucent polygon (23), fogged (24), on an opaque polygon's edge (25); and
 // the translucent polygon's ID at bits 26-31, which only counts with flag 23. The second word is the
 // depth (24 bits), the opaque polygon's ID at bits 24-29, and bit 30 marks a shadow polygon's mask.
+//
+// For anti-aliasing (DISP3DCNT bit 4), as gpu3d.c's coverage, below and belowDepth: the third word is
+// the layer under an opaque polygon's edge pixel, color and alpha as in the first, and at bits 24-28
+// how much of the pixel the polygon covers (31 all of it); the fourth, that layer's depth.
 
 const uint F_TRANS = 1u << 23;
 const uint F_FOG = 1u << 24;
 const uint F_EDGE = 1u << 25;
 const uint F_SHADOW = 1u << 30;
+// The third word of a pixel no edge covers in part.
+const uint COVERED = 31u << 24;
 
 // A 24-bit depth as the depth target has it, exactly: a float from 0 to just under 1.
 float depthOf(uint depth) {

@@ -25,7 +25,7 @@ plainly.
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
 Not there yet: wifi with other consoles (local play between two emulators, or the internet), the
-DSi's newer wifi, the DSP's microphone input, and anti-aliasing in the Vulkan and OpenGL renderers.
+DSi's newer wifi and the DSP's microphone input.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
