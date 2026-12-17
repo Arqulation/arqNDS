@@ -39,6 +39,9 @@ enum {
 	// A direct color bitmap BG's pixel from a VRAM texel that holds what a capture wrote (the
 	// GPU renderer has it at its own resolution, video2dSourceInfo)
 	PX_CAPTURED = 1u << 27,
+	// A rotated or scaled BG's pixel that the GPU renderer samples again at its own resolution
+	// (video2dAffine)
+	PX_AFFINE = 1u << 26,
 	PX_ALPHA_SHIFT = 18,
 	PX_RGB = 0x3FFFF,
 };
@@ -62,6 +65,11 @@ struct Line {
 	// words, bits 0-18).
 	uint32_t bgSource[2][256];
 	uint32_t objSource[256];
+	// Where a turned or scaled OBJ's box is (video2dAffine): its number plus 1, its priority in bits
+	// 8-9, bit 10 for a semi-transparent OBJ and bit 11 for a bitmap one with its alpha in bits 12-15;
+	// the first OBJ at the best priority keeps the pixel.
+	uint32_t objEdge[256];
+	uint8_t objEdgePriority[256];
 	bool bgOn[4];
 	// Bit n: an opaque OBJ pixel of priority n was drawn on the line (maybe covered later).
 	uint8_t objPriorities;
@@ -454,7 +462,123 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 
 enum { AFFINE, AFFINE_EXT, BITMAP256, BITMAP_DIRECT, BITMAP_LARGE };
 
-static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int kind, uint32_t* out) {
+// What the GPU renderer needs to sample the rotated and scaled BGs again (video.h's video2dAffine): each
+// line's registers and BG palette, and the BG VRAM and extended palettes when the frame's last line
+// is drawn. A BG VRAM write or a new VRAM mapping after a line leaves it at the console's resolution.
+static struct Video2dAffine affine;
+static uint32_t bgWrites[2], objWrites[2];
+
+static void affineRecord(struct NDS* nds, bool b, const struct Engine2D* e, int bg, int kind, int line, uint32_t charBase,
+                         uint32_t screenBase, uint32_t bitmapBase, uint32_t* out) {
+	int const i = bg - 2;
+	uint32_t* const w = affine.rows[b][line] + 256 + i * 16;
+	w[0] = (uint32_t) e->bgxNow[i];
+	w[1] = (uint32_t) e->bgyNow[i];
+	w[2] = (uint32_t) (int32_t) e->bgpa[i];
+	w[3] = (uint32_t) (int32_t) e->bgpb[i];
+	w[4] = (uint32_t) (int32_t) e->bgpc[i];
+	w[5] = (uint32_t) (int32_t) e->bgpd[i];
+	w[6] = e->bgcnt[bg] | (uint32_t) kind << 16 | ((e->dispcnt >> 30) & 1) << 20 | 1u << 31;
+	w[7] = charBase;
+	w[8] = screenBase;
+	w[9] = bitmapBase;
+	w[10] = bgWrites[b];
+	w[11] = nds->vramMaps;
+	const uint8_t* const palette = nds->palette + (b ? 0x400 : 0);
+	for (int c = 0; c < 256; ++c) {
+		affine.rows[b][line][c] = read16(palette + c * 2);
+	}
+	for (int px = 0; px < 256; ++px) {
+		if ((out[px] & (PX_OPAQUE | PX_CAPTURED)) == PX_OPAQUE) {
+			out[px] |= PX_AFFINE;
+		}
+	}
+}
+
+// Which VRAM page each 16K page of video2dAffine's memory has, as which generation (vramGen); a page
+// copied again is marked dirty for the GPU renderer.
+static int32_t snapPhys[VIDEO2D_AFFINE_MEMORY >> 14];
+static uint32_t snapGen[VIDEO2D_AFFINE_MEMORY >> 14];
+static bool snapValid[VIDEO2D_AFFINE_MEMORY >> 14];
+
+static void snapPage(struct NDS* nds, uint32_t at, const uint8_t* from) {
+	int const page = (int) (at >> 14);
+	int32_t const phys = from ? (int32_t) ((from - nds->vram) >> 14) : -1;
+	uint32_t const gen = from ? nds->vramGen[phys] : 0;
+	if (snapValid[page] && snapPhys[page] == phys && snapGen[page] == gen) {
+		return;
+	}
+	if (from) {
+		memcpy(affine.memory + at, from, 0x4000);
+	} else {
+		memset(affine.memory + at, 0, 0x4000);
+	}
+	snapPhys[page] = phys;
+	snapGen[page] = gen;
+	snapValid[page] = true;
+	affine.dirty[page >> 5] |= 1u << (page & 31);
+}
+
+// An extended palette slot (8K), where it differs.
+static void snapSlot(uint32_t at, const uint8_t* from) {
+	static const uint8_t none[0x2000];
+	from = from ? from : none;
+	if (memcmp(affine.memory + at, from, 0x2000)) {
+		memcpy(affine.memory + at, from, 0x2000);
+		affine.dirty[at >> 19] |= 1u << ((at >> 14) & 31);
+	}
+}
+
+// At the frame's last line: the memory the lines read, and which lines still have it.
+static void affineSnapshot(struct NDS* nds, bool b) {
+	bool any = false;
+	for (int line = 0; line < 192; ++line) {
+		for (int i = 0; i < 2; ++i) {
+			uint32_t* const w = affine.rows[b][line] + 256 + i * 16;
+			if (w[6] >> 31) {
+				if (w[10] != bgWrites[b] || w[11] != nds->vramMaps) {
+					w[6] = 0;
+				} else {
+					any = true;
+				}
+			}
+		}
+	}
+	affine.any[b] = any;
+	bool objAny = false;
+	for (int line = 0; line < 192; ++line) {
+		uint32_t* const w = affine.rows[b][line] + VIDEO2D_AFFINE_OBJ_LINE;
+		if (w[1] >> 31) {
+			if (w[2] != objWrites[b] || w[3] != nds->vramMaps) {
+				w[1] = 0;
+			} else {
+				objAny = true;
+			}
+		}
+	}
+	affine.objAny[b] = objAny;
+	if (objAny) {
+		uint32_t const to = b ? VIDEO2D_AFFINE_OBJ_B : VIDEO2D_AFFINE_OBJ_A;
+		int const pages = b ? 8 : 16;
+		for (int page = 0; page < pages; ++page) {
+			snapPage(nds, to + (uint32_t) page * 0x4000, (b ? nds->vramPageObjB : nds->vramPageObjA)[page]);
+		}
+		snapSlot(VIDEO2D_AFFINE_OBJ_EXT + (b ? 0x2000 : 0), vramSlot(nds, b ? nds->vramObjExtB : nds->vramObjExtA, 0));
+	}
+	if (!any) {
+		return;
+	}
+	uint32_t const to = b ? VIDEO2D_AFFINE_VRAM_B : 0;
+	int const pages = b ? 8 : 32;
+	for (int page = 0; page < pages; ++page) {
+		snapPage(nds, to + (uint32_t) page * 0x4000, (b ? nds->vramPageBgB : nds->vramPageBgA)[page]);
+	}
+	for (int slot = 2; slot < 4; ++slot) {
+		snapSlot(VIDEO2D_AFFINE_EXT + (uint32_t) (b * 2 + slot - 2) * 0x2000, vramSlot(nds, (b ? nds->vramBgExtB : nds->vramBgExtA)[slot], slot));
+	}
+}
+
+static void affineDraw(struct NDS* nds, bool b, struct Engine2D* e, int bg, int kind, uint32_t* out) {
 	uint16_t const control = e->bgcnt[bg];
 	int const i = bg - 2;
 	int const pa = e->bgpa[i], pc = e->bgpc[i];
@@ -608,6 +732,22 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 	}
 }
 
+static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int kind, int line, uint32_t* out) {
+	affineDraw(nds, b, e, bg, kind, out);
+	if (!keepInfo3d) {
+		return;
+	}
+	int const i = bg - 2;
+	uint16_t const control = e->bgcnt[bg];
+	// Sampled again by the GPU renderer: a BG turned, scaled or between pixels, without mosaic.
+	if (!(control & 0x40) && (e->bgpa[i] != 256 || e->bgpc[i] != 0 || e->bgpb[i] != 0 || e->bgpd[i] != 256 || ((e->bgxNow[i] | e->bgyNow[i]) & 0xFF))) {
+		uint32_t const charBase = ((control >> 2) & 0xF) * 0x4000 + (b ? 0 : ((e->dispcnt >> 24) & 7) * 0x10000);
+		uint32_t const screenBase = ((control >> 8) & 0x1F) * 0x800 + (b ? 0 : ((e->dispcnt >> 27) & 7) * 0x10000);
+		uint32_t const bitmapBase = ((control >> 8) & 0x1F) * 0x4000;
+		affineRecord(nds, b, e, bg, kind, line, charBase, screenBase, bitmapBase, out);
+	}
+}
+
 // 3D as engine A's BG0: 256 pixels then 256 transparent, scrolled by BG0HOFS ("DS 3D Final 2D
 // Output").
 static void bg3d(struct NDS* nds, struct Engine2D* e, int line, uint32_t* out, int buffer) {
@@ -650,12 +790,19 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 	memset(l->objPriority, 4, sizeof(l->objPriority));
 	memset(l->objWindow, 0, sizeof(l->objWindow));
 	l->objPriorities = 0;
+	if (keepInfo3d) {
+		affine.rows[b][line][VIDEO2D_AFFINE_OBJ_LINE + 1] = 0;
+		memset(l->objEdge, 0, sizeof(l->objEdge));
+		memset(l->objEdgePriority, 4, sizeof(l->objEdgePriority));
+	}
 	if (!(e->dispcnt & 0x1000) || ndsDebug.noObj) {
 		return;
 	}
 	const uint8_t* oam = nds->oam + (b ? 0x400 : 0);
 	uint32_t const dispcnt = e->dispcnt;
 	bool const ext = dispcnt & (1u << 31);
+	// The line's turned and scaled OBJs, for the GPU renderer to sample again (video2dAffine).
+	bool resampled = false;
 	const uint8_t* extSlot = ext ? vramSlot(nds, b ? nds->vramObjExtB : nds->vramObjExtA, 0) : NULL;
 	int const omh = (e->mosaic >> 8) & 0xF;
 	int const omv = (e->mosaic >> 12) & 0xF;
@@ -757,6 +904,12 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 			if (sx < 0 || sx >= 256) {
 				continue;
 			}
+			if (keepInfo3d && affine && !mosaic && mode != 2 && priority < l->objEdgePriority[sx]) {
+				l->objEdge[sx] = (uint32_t) (n + 1) | (uint32_t) priority << 8 | (mode == 1 ? 1u << 10 : 0) | (mode == 3 ? 1u << 11 : 0) |
+				                 (a2 >> 12) << 12;
+				l->objEdgePriority[sx] = (uint8_t) priority;
+				resampled = true;
+			}
 			int fx = bx;
 			if (mosaic && omh) {
 				fx = bx - sx % (omh + 1);
@@ -840,10 +993,29 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 			}
 			// Priority, then OAM order: the first OBJ at a priority keeps the pixel.
 			if (priority < l->objPriority[sx]) {
+				if (keepInfo3d && affine && !mosaic && !(color & PX_CAPTURED)) {
+					color |= PX_AFFINE;
+					l->objSource[sx] = 1u << 17 | (uint32_t) n;
+					resampled = true;
+				}
 				l->obj[sx] = color;
 				l->objPriority[sx] = (uint8_t) priority;
 				l->objPriorities |= (uint8_t) ((color & PX_OPAQUE) ? 1u << priority : 0);
 			}
+		}
+	}
+	if (resampled) {
+		uint32_t* const w = affine.rows[b][line] + VIDEO2D_AFFINE_OBJ_LINE;
+		w[0] = dispcnt;
+		w[1] = 1u << 31;
+		w[2] = objWrites[b];
+		w[3] = nds->vramMaps;
+		uint32_t* const oamWords = affine.rows[b][line] + VIDEO2D_AFFINE_OAM;
+		uint32_t* const palette = affine.rows[b][line] + VIDEO2D_AFFINE_OBJ_PALETTE;
+		const uint8_t* const objPalette = nds->palette + (b ? 0x600 : 0x200);
+		for (int k = 0; k < 256; ++k) {
+			oamWords[k] = read16(oam + k * 4) | (uint32_t) read16(oam + k * 4 + 2) << 16;
+			palette[k] = read16(objPalette + k * 2);
 		}
 	}
 }
@@ -869,6 +1041,9 @@ void video2dWindowLine(struct NDS* nds, int line) {
 static void layers(struct NDS* nds, bool b, struct Engine2D* e, int line, struct Line* l) {
 	uint32_t const dispcnt = e->dispcnt;
 	int const mode = dispcnt & 7;
+	if (keepInfo3d) {
+		affine.rows[b][line][256 + 6] = affine.rows[b][line][272 + 6] = 0;
+	}
 	for (int bg = 0; bg < 4; ++bg) {
 		l->bgOn[bg] = false;
 		if (!(dispcnt & (0x100u << bg))) {
@@ -904,7 +1079,7 @@ static void layers(struct NDS* nds, bool b, struct Engine2D* e, int line, struct
 			uint16_t c = e->bgcnt[bg];
 			kind = !(c & 0x80) ? AFFINE_EXT : (c & 4) ? BITMAP_DIRECT : BITMAP256;
 		}
-		affineBg(nds, b, e, bg, kind, buf);
+		affineBg(nds, b, e, bg, kind, line, buf);
 		l->bgOn[bg] = true;
 	}
 	objects(nds, b, e, line, l);
@@ -960,6 +1135,7 @@ void video2dKeep3dInfo(struct NDS* nds, bool on) {
 		memset(info3d, 0, sizeof(info3d));
 		memset(infoSource, 0, sizeof(infoSource));
 		memset(capturedSet, 0, sizeof(capturedSet));
+	memset(snapValid, 0, sizeof(snapValid));
 		// Every line of both engines is drawn again, to fill them in.
 		nds->video2dGen[0]++;
 		nds->video2dGen[1]++;
@@ -979,6 +1155,58 @@ static struct Video2dCapture captureFrame;
 
 struct Video2dCapture* video2dCapture(void) {
 	return &captureFrame;
+}
+
+struct Video2dAffine* video2dAffine(void) {
+	return &affine;
+}
+
+// A pixel next to a turned or scaled BG or OBJ: where the layer is transparent at the console's
+// resolution but would be on top if it showed, the GPU renderer samples it again (video2dAffine), over
+// what's there (top, of topLayer) as it would go over it; where it's still transparent, the pixel stays
+// as it is, or for an OBJ over a turned or scaled BG shown as it is (overAffine), that BG sampled again.
+// Source bit 16 marks it.
+static void affineEdge(bool b, int line, const struct Line* l, int x, uint8_t win, int order[4][4], const int count[4], bool objOn,
+                       uint32_t topLayer, uint32_t top, int effect, uint32_t eva, uint32_t evb, const uint32_t* target1,
+                       const uint32_t* target2, bool overAffine, uint32_t* info, uint32_t* source) {
+	int layer = -1;
+	uint32_t edge = 0;
+	for (int p = 0; p < 4 && layer < 0; ++p) {
+		if (objOn && (win & 0x10) && l->objEdge[x] && ((l->objEdge[x] >> 8) & 3) == (uint32_t) p) {
+			layer = 4;
+			edge = l->objEdge[x];
+			break;
+		}
+		for (int i = 0; i < count[p]; ++i) {
+			int const bg = order[p][i];
+			if ((uint32_t) bg == topLayer) {
+				return;
+			}
+			if (bg >= 2 && (win & (1u << bg)) && (affine.rows[b][line][256 + (bg - 2) * 16 + 6] >> 31) && !(l->bg[bg][x] & PX_OPAQUE)) {
+				layer = bg;
+				break;
+			}
+		}
+	}
+	if (layer < 0) {
+		return;
+	}
+	bool const effects = win & 0x20;
+	uint32_t op = 1, fa = eva, fb = evb;
+	if (layer == 4 && (edge & (3u << 10)) && effects && target2[topLayer]) {
+		op = 5;
+		if (edge & (1u << 11)) {
+			fa = ((edge >> 12) & 15) + 1;
+			fb = 16 - fa;
+		}
+	} else if (effects && effect == 1 && target1[layer] && target2[topLayer]) {
+		op = 5;
+	} else if (effects && effect >= 2 && target1[layer]) {
+		op = effect == 2 ? 3 : 4;
+	}
+	// Over a turned or scaled BG as it is: bit 24, and which in bit 25, for the GPU to sample it too.
+	*info = op << 18 | (top & PX_RGB) | (overAffine && layer == 4 ? 1u << 24 | (topLayer - 2) << 25 : 0);
+	*source = 1u << 31 | 1u << 16 | (layer == 4 ? 1u << 17 | ((edge & 0xFF) - 1) : (uint32_t) (layer - 2) << 30) | fa << 19 | fb << 24;
 }
 
 static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l, uint32_t* info, uint32_t* source) {
@@ -1083,18 +1311,27 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 			// The 3D on top, or a captured texel: how it goes, and what is below it.
 			u32x4 const on3d = anySet(top, (uint32_t) PX_3D);
 			u32x4 const onCaptured = anySet(top, (uint32_t) PX_CAPTURED) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4));
+			u32x4 const onAffine = anySet(top, (uint32_t) PX_AFFINE) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4)) & ~onCaptured;
 			u32x4 op = zero + 1;
 			if (effect >= 2) {
 				op = pick(special, zero + (effect == 2 ? 3u : 4u), op);
 			}
 			op = pick(blend3d, zero + 2, op);
 			// A captured texel blended over the layer below (a bitmap OBJ by its alpha) by fa and fb.
-			op = pick(onCaptured & blended, zero + 5, op);
-			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & (on3d | onCaptured);
+			op = pick((onCaptured | onAffine) & blended, zero + 5, op);
+			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & (on3d | onCaptured | onAffine);
 			store4(info + x, word);
 			for (int i = 0; i < 4; ++i) {
 				uint32_t const from = !onCaptured[i] ? 0 : topLayer[i] == 4 ? l->objSource[x + i] : l->bgSource[topLayer[i] - 2][x + i];
-				source[x + i] = onCaptured[i] ? from | fa[i] << 19 | fb[i] << 24 : 0;
+				source[x + i] = onCaptured[i] ? from | fa[i] << 19 | fb[i] << 24
+				              : onAffine[i]  ? 1u << 31 | (topLayer[i] == 4 ? l->objSource[x + i] : (topLayer[i] - 2) << 30) | fa[i] << 19 | fb[i] << 24
+				                             : 0;
+				// Next to a turned or scaled layer, over anything but the 3D, a capture or an OBJ.
+				bool const overAffine = onAffine[i] && topLayer[i] != 4;
+				if ((!word[i] || overAffine) && topLayer[i] != 4) {
+					affineEdge(b, line, l, x + i, win[x + i], order, count, objOn, topLayer[i], top[i], effect, eva, evb, target1, target2,
+					           overAffine && op[i] == 1, info + x + i, source + x + i);
+				}
 			}
 		}
 	}
@@ -1299,6 +1536,9 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 	if (job->capturing) {
 		capture(nds, job->dispcapcnt, line, graphics, vramLine, job->buffer3d);
 	}
+	if (keepInfo3d && line == 191) {
+		affineSnapshot(nds, false);
+	}
 	masterBright(&e, a);
 	toRgb888(a, outA);
 }
@@ -1324,6 +1564,9 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 		uint32_t const evy = (e.bldy & 0x1F) > 16 ? 16 : e.bldy & 0x1F;
 		uint32_t const bright = (e.masterBright & 0x1F) > 16 ? 16 : e.masterBright & 0x1F;
 		info3d[1][192][line] = evy | bright << 5 | (uint32_t) ((e.masterBright >> 14) & 3) << 10;
+		if (line == 191) {
+			affineSnapshot(nds, true);
+		}
 	}
 	masterBright(&e, bl);
 	toRgb888(bl, outB);
@@ -1393,6 +1636,8 @@ static struct WriteLog {
 
 static void writeNow(struct NDS* nds, int engine, int kind, uint32_t offset, uint32_t value, int size) {
 	if (kind == VIDEO2D_BG || kind == VIDEO2D_OBJ) {
+		bgWrites[engine] += kind == VIDEO2D_BG;
+		objWrites[engine] += kind == VIDEO2D_OBJ;
 		const uint16_t* const pages = kind == VIDEO2D_BG ? (engine ? nds->vramBgB : nds->vramBgA) : (engine ? nds->vramObjB : nds->vramObjA);
 		vramStore(nds, pages, offset, value, size, engine);
 		return;
@@ -1552,6 +1797,7 @@ void video2dReset(struct NDS* nds) {
 	memset(lineKeys, 0, sizeof(lineKeys));
 	memset(lines, 0, sizeof(lines));
 	memset(capturedSet, 0, sizeof(capturedSet));
+	memset(snapValid, 0, sizeof(snapValid));
 	memset(nds->winVertical, 0, sizeof(nds->winVertical));
 	nds->capturing = false;
 	if (!queue.nds) {
@@ -1580,6 +1826,7 @@ void video2dForget(struct NDS* nds) {
 	memset(lineKeys, 0, sizeof(lineKeys));
 	// The renderer's copies of captured texels are of what VRAM held before.
 	memset(capturedSet, 0, sizeof(capturedSet));
+	memset(snapValid, 0, sizeof(snapValid));
 }
 
 void video2dStop(void) {

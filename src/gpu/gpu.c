@@ -157,6 +157,9 @@ struct Gpu {
 	GfxTexture* captureInfo;
 	GfxTexture* captureGraphics;
 	GfxTexture* captureSourceB;
+	// video2dAffine's memory and lines, made at the first frame with a BG to sample again
+	GfxTexture* affineMemory;
+	GfxTexture* affineRows;
 	GfxReadback* readback;
 	GfxTexture* atlas;
 	GfxTexture* fog;
@@ -662,8 +665,11 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
 
 // ---- The picture
 
+static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage);
+
 void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
-                const uint32_t (*sources)[256], const int top[3], const int bottom[3], const int copy[3], int turns) {
+                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
+                int turns) {
 	GfxDevice* D = G->device;
 	if (!G->pictures) {
 		// The frames are drawn from the next one on; until then there are none.
@@ -675,12 +681,56 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 	height = height > GPU_LAYOUT_MAX_H ? GPU_LAYOUT_MAX_H : height;
 	gfxUploadTexture(D, G->layout, 0, 0, width, height, layout, (size_t) width * sizeof(uint32_t));
 	gfxUploadTexture(D, G->info, 0, 0, 256, 386, info, 0);
-	if (G->captures) {
+	bool const resampled = affine && (affine->any[0] || affine->any[1] || affine->objAny[0] || affine->objAny[1]);
+	if (resampled && !G->affineMemory) {
+		G->affineMemory = texture(G, 256, VIDEO2D_AFFINE_MEMORY / 1024, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		G->affineRows = texture(G, VIDEO2D_AFFINE_ROW, 384, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		if (!G->affineMemory || !G->affineRows) {
+			if (G->affineMemory) {
+				gfxDestroyTexture(D, G->affineMemory);
+			}
+			if (G->affineRows) {
+				gfxDestroyTexture(D, G->affineRows);
+			}
+			G->affineMemory = G->affineRows = NULL;
+		} else {
+			// All of the memory, the first time.
+			memset(affine->dirty, 0xFF, sizeof(affine->dirty));
+		}
+	}
+	int images = (G->images[0] ? 1 : 0) | (G->images[1] ? 2 : 0) | (G->captures ? 4 : 0);
+	if (resampled && G->affineMemory) {
+		images |= (affine->any[0] ? 8 : 0) | (affine->any[1] ? 16 : 0) | (affine->objAny[0] ? 64 : 0) | (affine->objAny[1] ? 128 : 0);
+		// The memory's pages copied again since, in runs (16 rows a page).
+		int const pages = VIDEO2D_AFFINE_MEMORY >> 14;
+		for (int page = 0; page < pages;) {
+			if (!(affine->dirty[page >> 5] & (1u << (page & 31)))) {
+				++page;
+				continue;
+			}
+			int end = page + 1;
+			while (end < pages && (affine->dirty[end >> 5] & (1u << (end & 31)))) {
+				++end;
+			}
+			gfxUploadTexture(D, G->affineMemory, 0, page * 16, 256, (end - page) * 16, affine->memory + (size_t) page * 0x4000, 0);
+			page = end;
+		}
+		memset(affine->dirty, 0, sizeof(affine->dirty));
+		// The lines of the engines that have them: the BGs' words, the OBJs', or both.
+		for (int e = 0; e < 2; ++e) {
+			int const from = affine->any[e] ? 0 : VIDEO2D_AFFINE_OAM;
+			int const to = affine->objAny[e] ? VIDEO2D_AFFINE_ROW : VIDEO2D_AFFINE_OAM;
+			if (to > from) {
+				gfxUploadTexture(D, G->affineRows, from, e * 192, to - from, 192, &affine->rows[e][0][from], VIDEO2D_AFFINE_ROW * sizeof(uint32_t));
+			}
+		}
+	}
+	if (images & (4 | 8 | 16 | 64 | 128)) {
+		images |= 32;
 		gfxUploadTexture(D, G->sources, 0, 0, 256, 384, sources, 0);
 	}
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { target, GFX_DISCARD, false, { 0, 0, 0, 1 } } } });
 	gfxUse(D, G->picture, &(struct GfxState) { 0 });
-	int const images = (G->images[0] ? 1 : 0) | (G->images[1] ? 2 : 0) | (G->captures ? 4 : 0);
 	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns, images };
 	gfxConstants(D, &pk, sizeof(pk));
 	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
@@ -692,13 +742,13 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 		gfxBindTexture(D, 4 + i, G->images[i] ? G->images[i] : G->layout, (struct GfxSampler) { GFX_LINEAR, GFX_CLAMP, GFX_CLAMP });
 	}
 	// Before the first capture, the info stands in, unread.
-	gfxBindTexture(D, 6, G->captures ? G->sources : G->info, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 6, G->sources, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 7, G->captures ? G->captures : G->info, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 8, G->affineMemory ? G->affineMemory : G->info, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 9, G->affineRows ? G->affineRows : G->info, (struct GfxSampler) { 0 });
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 }
-
-static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage);
 
 void gpuCapture(struct Gpu* G, struct Video2dCapture* c) {
 	GfxDevice* D = G->device;
@@ -711,12 +761,11 @@ void gpuCapture(struct Gpu* G, struct Video2dCapture* c) {
 	if (!G->captures) {
 		G->captures = texture(G, 512 * N, 512 * N, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 		G->captureBefore = texture(G, 256 * N, 256 * N, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
-		G->sources = texture(G, 256, 384, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 		G->captureInfo = texture(G, 256, 193, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 		G->captureGraphics = texture(G, 256, 192, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 		G->captureSourceB = texture(G, 256, 192, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
-		if (!G->captures || !G->captureBefore || !G->sources || !G->captureInfo || !G->captureGraphics || !G->captureSourceB) {
-			GfxTexture** made[] = { &G->captures, &G->captureBefore, &G->sources, &G->captureInfo, &G->captureGraphics, &G->captureSourceB };
+		if (!G->captures || !G->captureBefore || !G->captureInfo || !G->captureGraphics || !G->captureSourceB) {
+			GfxTexture** made[] = { &G->captures, &G->captureBefore, &G->captureInfo, &G->captureGraphics, &G->captureSourceB };
 			for (unsigned i = 0; i < sizeof(made) / sizeof(made[0]); ++i) {
 				if (*made[i]) {
 					gfxDestroyTexture(D, *made[i]);
@@ -839,7 +888,8 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	                                                             .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                             .constantBytes = sizeof(struct FinishConstants), .name = "arqNDS edges and fog" });
 	G->picture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(picture_vert), .fragment = GFX_CODE(picture_frag),
-	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE,
+	                                                                            GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                              .constantBytes = sizeof(struct PictureConstants), .name = "arqNDS picture" });
 	G->capture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(capture_frag),
 	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
@@ -853,6 +903,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	}
 	G->layout = texture(G, GPU_LAYOUT_MAX_W, GPU_LAYOUT_MAX_H, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->info = texture(G, 256, 386, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+	G->sources = texture(G, 256, 384, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->atlas = texture(G, ATLAS, ATLAS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
 	G->atlasSize = ATLAS;
 	G->texScale = 1;
@@ -863,7 +914,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	G->bitmapWords = malloc(256 * 256 * sizeof(uint32_t));
 	G->bitmapColors = malloc(256 * 256 * sizeof(uint16_t));
 	G->bitmapDepths = malloc(256 * 256 * sizeof(uint16_t));
-	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->picture || !G->capture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
+	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->picture || !G->capture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->sources || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
 	    !G->bitmapWords || !G->bitmapColors || !G->bitmapDepths) {
 		snprintf(error, errorSize, "%s", gfxError(device) ? gfxError(device) : "out of memory");
 		gpuDestroy(G);
@@ -892,7 +943,8 @@ void gpuDestroy(struct Gpu* G) {
 		        (double) G->polygonCount / (double) G->frames, (double) G->lineCount / (double) G->frames);
 	}
 	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info, G->images[0], G->images[1], G->sources,
-		                       G->captures, G->captureBefore, G->captureInfo, G->captureGraphics, G->captureSourceB };
+		                       G->captures, G->captureBefore, G->captureInfo, G->captureGraphics, G->captureSourceB,
+		                       G->affineMemory, G->affineRows };
 	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
 		if (textures[i]) {
 			gfxDestroyTexture(D, textures[i]);

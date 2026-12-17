@@ -57,4 +57,40 @@ struct Video2dCapture {
 };
 struct Video2dCapture* video2dCapture(void);
 
+// The rotated and scaled BGs (BG2 and BG3 in their affine, extended and bitmap modes) and OBJs, for
+// the GPU renderer to sample again at its resolution, while video2dKeep3dInfo is on. Where one is on
+// top, video2dSourceInfo has bit 31 set, which BG in bit 30 (BG2 or BG3) or for an OBJ bit 17 set and
+// its number in bits 0-6, and EVA and EVB in bits 19-23 and 24-28, with video2dKeep3dInfo's words as
+// for a captured texel.
+//
+// Each engine's lines (rows, engine B's after engine A's) have the BG palette's 256 colors (BGR555),
+// then BG2's and BG3's registers from word 256 and 272: X and Y as the line starts, PA, PB, PC and PD,
+// BGxCNT with the kind in bits 16-18 (0 rotated tiles, 1 extended tiles, 2 256-color bitmap, 3 direct
+// color bitmap, 4 large bitmap), DISPCNT's extended palette bit in bit 20 and bit 31 set where the GPU
+// can sample it, then the character, screen and bitmap bases. From VIDEO2D_AFFINE_OAM the OAM (a
+// word for each two halfwords) and the OBJ palette, then DISPCNT and bit 31 of the next word set where
+// the GPU can sample the line's OBJs. memory has each engine's BG VRAM and BG2's and BG3's extended
+// palette slots (A's, then B's), then the OBJ VRAM and OBJ extended palettes, as the frame's last line
+// saw them. any and objAny say which engines have lines to sample.
+enum {
+	VIDEO2D_AFFINE_VRAM_B = 0x80000,
+	VIDEO2D_AFFINE_EXT = 0xA0000,
+	VIDEO2D_AFFINE_OBJ_A = 0xA8000,
+	VIDEO2D_AFFINE_OBJ_B = 0xE8000,
+	VIDEO2D_AFFINE_OBJ_EXT = 0x108000,
+	VIDEO2D_AFFINE_MEMORY = 0x10C000,
+	VIDEO2D_AFFINE_OAM = 288,
+	VIDEO2D_AFFINE_OBJ_PALETTE = 544,
+	VIDEO2D_AFFINE_OBJ_LINE = 800,
+	VIDEO2D_AFFINE_ROW = 804,
+};
+struct Video2dAffine {
+	uint32_t rows[2][192][VIDEO2D_AFFINE_ROW];
+	bool any[2], objAny[2];
+	uint8_t memory[VIDEO2D_AFFINE_MEMORY];
+	// A bit for each 16K page of memory copied again since the renderer took it (it clears them)
+	uint32_t dirty[3];
+};
+struct Video2dAffine* video2dAffine(void);
+
 #endif

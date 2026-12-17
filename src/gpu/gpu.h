@@ -58,9 +58,12 @@ enum { GPU_LAYOUT_MAX_W = 1368, GPU_LAYOUT_MAX_H = 1368 };
 // (which 1), over everything: width by height 0xAARRGGBB words stretched over the picture as shown, or
 // NULL for none. False when the texture can't be made (then there's none).
 bool gpuSetImage(struct Gpu* gpu, int which, const uint32_t* pixels, int width, int height);
-// sources is video2dSourceInfo's words, for the screens' captured texels.
+// sources is video2dSourceInfo's words, for the screens' captured texels, and affine video2dAffine's
+// (or NULL), for the rotated and scaled BGs sampled again at the render's resolution.
+struct Video2dAffine;
 void gpuPicture(struct Gpu* gpu, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
-                const uint32_t (*sources)[256], const int top[3], const int bottom[3], const int copy[3], int turns);
+                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
+                int turns);
 // The frame's display capture (video2dCapture's, which it marks taken) made again at the render's
 // resolution, into the renderer's copy of the bank, for the pictures after this one.
 struct Video2dCapture;

@@ -164,8 +164,11 @@ their own resolution.
 
 The Renderer is Software by default: the 3D drawn on the CPU at the console's resolution. Vulkan and
 OpenGL (or Auto, the frontend's own) draw the 3D on the GPU at 1 to 8 times that (Resolution), and the
-picture comes out at that size, with the 2D layers at the console's resolution and the 3D at the GPU's
-wherever it shows, blended and brightened as the console does. The GPU has to read back the pixels it
+picture comes out at that size, with the 3D at the GPU's resolution wherever it shows, blended and
+brightened as the console does. Turned and scaled BGs and OBJs are sampled again at that resolution too,
+edges included, so they turn smoothly; the other 2D layers have nothing between their pixels to
+show, so they stay as they are (and so does a layer with mosaic, or one whose VRAM a game rewrites
+while the screen is being drawn). The GPU has to read back the pixels it
 draws over, in order (framebuffer fetch: on OpenGL the GL_EXT_shader_framebuffer_fetch extension, on
 Vulkan rasterization order); one that can't leaves the 3D to Software.
 A display capture is made again on the GPU at its resolution, and where a screen shows what it wrote

@@ -1085,7 +1085,8 @@ static void present(void) {
 		int const top[3] = { topAt.shown ? topAt.x : -1, topAt.y, topAt.zoom };
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
 		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
-		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, video2dSourceInfo(), top, bottom, copy, rotation);
+		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, video2dSourceInfo(), video2dAffine(), top, bottom, copy,
+		           rotation);
 		// The frame's capture, for the pictures after this one.
 		gpuCapture(gpu, video2dCapture());
 		pictureGiven(target);
