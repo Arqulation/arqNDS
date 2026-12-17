@@ -538,8 +538,8 @@ static void addPolygon(struct NDS* nds, struct Vertex* in, int count);
 // result keeps 4.
 static void texCoordTransform(struct Gpu3D* g, int32_t x, int32_t y, int32_t z) {
 	const int32_t* m = g->m.texture;
-	int64_t s = ((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8]) >> 20;
-	int64_t t = ((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9]) >> 20;
+	int64_t s = ((int64_t) x * m[0] + (int64_t) y * m[4] + (int64_t) z * m[8]) >> 24;
+	int64_t t = ((int64_t) x * m[1] + (int64_t) y * m[5] + (int64_t) z * m[9]) >> 24;
 	g->texS = (int16_t) (s + g->rawS);
 	g->texT = (int16_t) (t + g->rawT);
 }
