@@ -134,12 +134,18 @@ game is closed.
 | L3 | Blows into the microphone |
 | L3 and R3 together | Closes the lid, and opens it again |
 | A mouse or touchscreen | Touches the bottom screen where it points |
+| A touch button (Input: Touch Buttons) | Touches the bottom screen at the place set for it |
+
+Input: Touch Buttons gives up to four RetroPad buttons a place each on the bottom screen, set across
+(X, 0 to 252) and down (Y, 0 to 188) in steps of 4 pixels: holding the button touches there, for a
+game's own buttons on the screen. A button chosen for one only touches, so its usual job (a DS button,
+the screen swap, the microphone) is off while it is.
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
-microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls, Local Wireless and Online under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
+microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, up to four touch buttons under Input: Touch Buttons, Shared Controls, Local Wireless and Online under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to

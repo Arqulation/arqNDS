@@ -66,6 +66,7 @@ static struct retro_core_option_v2_category optionCategories[] = {
 	{ "video", "Video", "Where the two screens go." },
 	{ "audio", "Audio", "How the sound is smoothed." },
 	{ "input", "Input", "Touching the bottom screen without a touchscreen." },
+	{ "input_touch", "Input: Touch Buttons", "Buttons that touch a chosen place on the bottom screen." },
 	{ "link", "Link", "Several players sharing one console." },
 	{ "media", "Media and Saves", "The game card's backup chip." },
 	{ "advanced", "Advanced", "Lua scripts and the debugger." },
@@ -229,6 +230,46 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		{ { "0", "0 (Dark)" }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { "4", NULL }, { "5", NULL }, { "6", NULL },
 			{ "7", NULL }, { "8", NULL }, { "9", NULL }, { "10", "10 (Full Sun)" }, { NULL, NULL } },
 		"0" },
+	{ "arq_nds_touch_button_1", "Touch Button 1", "Button 1",
+		"A button that touches the bottom screen where X and Y say, as a finger would, for a game's button on "
+		"the screen. While it is chosen here it touches instead of doing its own job.",
+		NULL, "input_touch", { { NULL, NULL } }, "off" },
+	{ "arq_nds_touch_button_1_x", "Touch Button 1 X", "Button 1 X",
+		"Where Touch Button 1 touches, across the bottom screen: 0 is its left edge, 128 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "128" },
+	{ "arq_nds_touch_button_1_y", "Touch Button 1 Y", "Button 1 Y",
+		"Where Touch Button 1 touches, down the bottom screen: 0 is its top edge, 96 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "96" },
+	{ "arq_nds_touch_button_2", "Touch Button 2", "Button 2",
+		"A button that touches the bottom screen where X and Y say, as a finger would, for a game's button on "
+		"the screen. While it is chosen here it touches instead of doing its own job.",
+		NULL, "input_touch", { { NULL, NULL } }, "off" },
+	{ "arq_nds_touch_button_2_x", "Touch Button 2 X", "Button 2 X",
+		"Where Touch Button 2 touches, across the bottom screen: 0 is its left edge, 128 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "128" },
+	{ "arq_nds_touch_button_2_y", "Touch Button 2 Y", "Button 2 Y",
+		"Where Touch Button 2 touches, down the bottom screen: 0 is its top edge, 96 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "96" },
+	{ "arq_nds_touch_button_3", "Touch Button 3", "Button 3",
+		"A button that touches the bottom screen where X and Y say, as a finger would, for a game's button on "
+		"the screen. While it is chosen here it touches instead of doing its own job.",
+		NULL, "input_touch", { { NULL, NULL } }, "off" },
+	{ "arq_nds_touch_button_3_x", "Touch Button 3 X", "Button 3 X",
+		"Where Touch Button 3 touches, across the bottom screen: 0 is its left edge, 128 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "128" },
+	{ "arq_nds_touch_button_3_y", "Touch Button 3 Y", "Button 3 Y",
+		"Where Touch Button 3 touches, down the bottom screen: 0 is its top edge, 96 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "96" },
+	{ "arq_nds_touch_button_4", "Touch Button 4", "Button 4",
+		"A button that touches the bottom screen where X and Y say, as a finger would, for a game's button on "
+		"the screen. While it is chosen here it touches instead of doing its own job.",
+		NULL, "input_touch", { { NULL, NULL } }, "off" },
+	{ "arq_nds_touch_button_4_x", "Touch Button 4 X", "Button 4 X",
+		"Where Touch Button 4 touches, across the bottom screen: 0 is its left edge, 128 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "128" },
+	{ "arq_nds_touch_button_4_y", "Touch Button 4 Y", "Button 4 Y",
+		"Where Touch Button 4 touches, down the bottom screen: 0 is its top edge, 96 the middle.",
+		NULL, "input_touch", { { NULL, NULL } }, "96" },
 	{ "arq_nds_shared_controls", "Shared Controls", NULL,
 		"How several players share the one console, as in netplay: Everyone's buttons, sticks and touches all "
 		"count, or Off plays player 1's alone.",
@@ -979,7 +1020,105 @@ static void geometry(struct retro_game_geometry* g) {
 enum { PLAYERS_MOST = 4 };
 static unsigned players = 1;
 
+// ---- Touch buttons: up to four RetroPad buttons that each touch a place on the bottom screen the
+// options choose. A button given to one does only that: its own job (a DS button, the screen swap, the
+// microphone) is left out while it is.
+
+enum { TOUCH_BUTTONS = 4 };
+static const struct TouchButtonId {
+	const char* value;
+	const char* label;
+	unsigned id;
+} touchButtonIds[] = {
+	{ "a", "A", RETRO_DEVICE_ID_JOYPAD_A }, { "b", "B", RETRO_DEVICE_ID_JOYPAD_B }, { "x", "X", RETRO_DEVICE_ID_JOYPAD_X },
+	{ "y", "Y", RETRO_DEVICE_ID_JOYPAD_Y }, { "l", "L", RETRO_DEVICE_ID_JOYPAD_L }, { "r", "R", RETRO_DEVICE_ID_JOYPAD_R },
+	{ "l2", "L2", RETRO_DEVICE_ID_JOYPAD_L2 }, { "r2", "R2", RETRO_DEVICE_ID_JOYPAD_R2 },
+	{ "l3", "L3", RETRO_DEVICE_ID_JOYPAD_L3 }, { "r3", "R3", RETRO_DEVICE_ID_JOYPAD_R3 },
+	{ "select", "Select", RETRO_DEVICE_ID_JOYPAD_SELECT }, { "start", "Start", RETRO_DEVICE_ID_JOYPAD_START },
+};
+enum { TOUCH_STEP = 4 };
+static struct {
+	bool on;
+	unsigned id;
+	int x, y;
+} touchButtons[TOUCH_BUTTONS];
+// The RetroPad buttons given to touch buttons, a bit for each.
+static unsigned touchTaken;
+
+// Fills in the touch buttons' choices: Off and the buttons, and every TOUCH_STEP pixels across and down.
+static void touchButtonChoices(void) {
+	static char across[NDS_WIDTH / TOUCH_STEP][4], down[NDS_HEIGHT / TOUCH_STEP][4];
+	for (int i = 0; i < NDS_WIDTH / TOUCH_STEP; ++i) {
+		snprintf(across[i], sizeof(across[i]), "%d", i * TOUCH_STEP);
+	}
+	for (int i = 0; i < NDS_HEIGHT / TOUCH_STEP; ++i) {
+		snprintf(down[i], sizeof(down[i]), "%d", i * TOUCH_STEP);
+	}
+	for (struct retro_core_option_v2_definition* d = optionDefinitions; d->key; ++d) {
+		if (strncmp(d->key, "arq_nds_touch_button_", 21)) {
+			continue;
+		}
+		size_t const length = strlen(d->key);
+		int n = 0;
+		if (d->key[length - 2] == '_') {
+			char const axis = d->key[length - 1];
+			int const count = axis == 'x' ? NDS_WIDTH / TOUCH_STEP : NDS_HEIGHT / TOUCH_STEP;
+			for (int i = 0; i < count; ++i) {
+				d->values[n].value = axis == 'x' ? across[i] : down[i];
+				d->values[n++].label = NULL;
+			}
+		} else {
+			d->values[n].value = "off";
+			d->values[n++].label = "Off";
+			for (size_t i = 0; i < sizeof(touchButtonIds) / sizeof(touchButtonIds[0]); ++i) {
+				d->values[n].value = touchButtonIds[i].value;
+				d->values[n++].label = touchButtonIds[i].label;
+			}
+		}
+		d->values[n].value = NULL;
+		d->values[n].label = NULL;
+	}
+}
+
+// Once a frame: which buttons touch where.
+static void readTouchButtons(void) {
+	touchTaken = 0;
+	for (int b = 0; b < TOUCH_BUTTONS; ++b) {
+		char key[40];
+		snprintf(key, sizeof(key), "arq_nds_touch_button_%d", b + 1);
+		const char* const button = optionValue(environ_cb, key);
+		touchButtons[b].on = false;
+		for (size_t i = 0; button && i < sizeof(touchButtonIds) / sizeof(touchButtonIds[0]); ++i) {
+			if (!strcmp(button, touchButtonIds[i].value)) {
+				touchButtons[b].on = true;
+				touchButtons[b].id = touchButtonIds[i].id;
+				touchTaken |= 1u << touchButtonIds[i].id;
+			}
+		}
+		snprintf(key, sizeof(key), "arq_nds_touch_button_%d_x", b + 1);
+		const char* const x = optionValue(environ_cb, key);
+		snprintf(key, sizeof(key), "arq_nds_touch_button_%d_y", b + 1);
+		const char* const y = optionValue(environ_cb, key);
+		int const tx = x ? atoi(x) : NDS_WIDTH / 2, ty = y ? atoi(y) : NDS_HEIGHT / 2;
+		touchButtons[b].x = tx < 0 ? 0 : tx > NDS_WIDTH - 1 ? NDS_WIDTH - 1 : tx;
+		touchButtons[b].y = ty < 0 ? 0 : ty > NDS_HEIGHT - 1 ? NDS_HEIGHT - 1 : ty;
+	}
+}
+
+// Whether any player holds the button, whatever job it has.
+static bool heldRaw(unsigned id) {
+	for (unsigned port = 0; port < players; ++port) {
+		if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool held(unsigned id) {
+	if (touchTaken & (1u << id)) {
+		return false;
+	}
 	for (unsigned port = 0; port < players; ++port) {
 		if (input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id)) {
 			return true;
@@ -1024,6 +1163,15 @@ static void touch(bool* touching, int* x, int* y) {
 			*x = tx;
 			*y = ty;
 			cursorShown = 0;
+			return;
+		}
+	}
+	// Then the first touch button held.
+	for (int b = 0; b < TOUCH_BUTTONS; ++b) {
+		if (touchButtons[b].on && heldRaw(touchButtons[b].id)) {
+			*touching = true;
+			*x = touchButtons[b].x;
+			*y = touchButtons[b].y;
 			return;
 		}
 	}
@@ -2449,6 +2597,7 @@ void retro_run(void) {
 		{ "cosine", SPU_INTERPOLATE_COSINE }, { "cubic", SPU_INTERPOLATE_CUBIC }, { "gaussian", SPU_INTERPOLATE_GAUSSIAN } };
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
+	readTouchButtons();
 	localWireless();
 	online();
 	debugger();
@@ -2662,6 +2811,7 @@ void retro_set_environment(retro_environment_t cb) {
 	}
 	bool noGame = false;
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+	touchButtonChoices();
 	optionsGive(cb, &options);
 }
 
