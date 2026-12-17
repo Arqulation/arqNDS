@@ -26,10 +26,13 @@ its link to the ARM9, DMA and its sound. The titles in the test sets that waited
 one card's sound effects play through it. Waits are skipped, so it costs 2-6 ms a frame on a
 handheld's big core.
 
-## 10. Local wireless between two running copies: not started
+## 10. Local wireless between two running copies: done
 
-The wifi chip finds nobody today. Frames need to pass between two copies while their timing
-stays repeatable, as every mode is now.
+Copies on one machine share a channel through a file they all map, in lockstep every 32
+microseconds, so a linked run is as repeatable as one alone. The wifi chip receives into its RX
+ring, acknowledges unicast frames and runs the multiplay command, reply and acknowledgement flow.
+Two test cards pass every command and frame, and the firmware's chat program works between two
+copies: a room seen, joined, and a message sent. Left: between machines, and Windows.
 
 ## 11. Online wifi: not started
 

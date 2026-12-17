@@ -5,6 +5,7 @@
 
 // arqNDS as a libretro core: DS and DSi game cards, and DSiware.
 
+#include "link.h"
 #include "nds.h"
 #include "png.h"
 #include "dsi.h"
@@ -220,6 +221,11 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"How several players share the one console, as in netplay: Everyone's buttons, sticks and touches all "
 		"count, or Off plays player 1's alone.",
 		NULL, "link", { { "off", "Off" }, { "everyone", "Everyone" }, { NULL, NULL } }, "off" },
+	{ "arq_nds_local_wireless", "Local Wireless", NULL,
+		"Copies of arqNDS on this machine with this on hear each other's wireless, as consoles side by side do: "
+		"for games' local play and DS Download Play. They keep step with each other, so one that pauses holds "
+		"the others for up to two seconds. While it's on, states can't be loaded, so run-ahead is off.",
+		NULL, "link", { { "off", "Off" }, { "on", "On" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_save_chip", "Save Chip", NULL,
 		"The game card's backup chip. Auto works it out from how the game uses it, which suits nearly every "
 		"game; choose one if a game can't save or says its save is damaged. With Auto a save file already "
@@ -1719,10 +1725,43 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 	return false;
 }
 
+// Local wireless: the channel is a file in the save folder (or the system folder), shared by every copy
+// that has the option on.
+static void localWireless(void) {
+	bool const want = optionIs(environ_cb, "arq_nds_local_wireless", "on");
+	if (want == linkJoined(nds)) {
+		return;
+	}
+	if (!want) {
+		linkLeave(nds);
+		return;
+	}
+	static bool failed;
+	if (failed) {
+		return;
+	}
+	const char* folder = NULL;
+	if ((!environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) || !folder || !*folder)
+	    && (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &folder) || !folder || !*folder)) {
+		folder = ".";
+	}
+	char path[1024], error[256];
+	snprintf(path, sizeof(path), "%s/arqnds-local-wireless", folder);
+	if (!linkJoin(nds, path, error, sizeof(error))) {
+		failed = true;
+		if (log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: local wireless: %s\n", error);
+		}
+		struct retro_message message = { "Local wireless couldn't start", 240 };
+		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+	}
+}
+
 void retro_unload_game(void) {
 	if (!nds) {
 		return;
 	}
+	linkLeave(nds);
 	if (ndsSaveWrites(nds) != saveWritten) {
 		writeSaves();
 	}
@@ -1784,6 +1823,7 @@ void retro_run(void) {
 		{ "cosine", SPU_INTERPOLATE_COSINE }, { "cubic", SPU_INTERPOLATE_CUBIC }, { "gaussian", SPU_INTERPOLATE_GAUSSIAN } };
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
+	localWireless();
 	bool const swap = !guitar && held(RETRO_DEVICE_ID_JOYPAD_L2);
 	if (swap && !swapHeld) {
 		swapped = !swapped;
@@ -1928,7 +1968,8 @@ bool retro_serialize(void* data, size_t size) {
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	if (!nds || !ndsLoadState(nds, data, size)) {
+	// Linked, a copy that went back in time would be out of step with the others.
+	if (!nds || linkJoined(nds) || !ndsLoadState(nds, data, size)) {
 		return false;
 	}
 	size_t const used = ndsStateSize(nds);

@@ -10,6 +10,7 @@
 #include "spu.h"
 #include "gpu3d-scene.h"
 #include "video.h"
+#include "link.h"
 
 #if defined(ARQ_NDS_GPU)
 #include "gfx-egl.h"
@@ -223,7 +224,7 @@ int main(int argc, char** argv) {
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast]\n", argv[0]);
+		fprintf(stderr, "usage: %s <bios dir> <game.nds> <frames> [--ppm-every N PREFIX] [--hash] [--keys ...] [--touch ...] [--status] [--fast] [--link FILE]\n", argv[0]);
 		return 1;
 	}
 	size_t n9, n7, nf, nr;
@@ -263,6 +264,8 @@ int main(int argc, char** argv) {
 	FILE* wav = NULL;
 	uint32_t wavBytes = 0;
 	const char* stateOut = NULL;
+	const char* linkPath = NULL;
+	int linkWait = 0;
 	const char* stateIn = NULL;
 	long loadAfter = 0;
 	long stateAt = -1;
@@ -367,6 +370,10 @@ int main(int argc, char** argv) {
 			cheats[cheatCount++] = argv[++i];
 		} else if (!strcmp(argv[i], "--time")) {
 			timing = true;
+		} else if (!strcmp(argv[i], "--link") && i + 1 < argc) {
+			linkPath = argv[++i];
+		} else if (!strcmp(argv[i], "--link-wait") && i + 1 < argc) {
+			linkWait = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--time-from") && i + 1 < argc) {
 			timing = true;
 			timeFrom = atol(argv[++i]);
@@ -515,6 +522,18 @@ int main(int argc, char** argv) {
 		}
 	} else {
 		ndsReset(nds);
+	}
+	if (linkPath) {
+		char error[256];
+		if (!linkJoin(nds, linkPath, error, sizeof(error))) {
+			fprintf(stderr, "%s\n", error);
+			return 1;
+		}
+		// --link-wait N: start once N copies are on the channel, so they all start at the same time.
+		while (linkPeers(nds) < linkWait) {
+			struct timespec const ms = {0, 1000000};
+			nanosleep(&ms, NULL);
+		}
 	}
 	long first = 0;
 	if (stateIn) {

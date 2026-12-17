@@ -21,11 +21,11 @@ plainly.
 | Homebrew | Homebrew made for flashcards gets arqNDS's own DLDI driver as it loads, which reads and writes an SD card image over the card bus |
 | The rest of the DS | DMA, timers, the IPC FIFOs, the divider and square root unit, the real-time clock, the SPI bus with the touchscreen, the microphone (sound the frontend gives), the power manager and the firmware |
 | GBA slot | Empty, reading back what an empty slot does at each access time; a Rumble Pak, whose motor the frontend's controller follows; a GBA cartridge, its ROM with its SRAM, FLASH or EEPROM save, for DS games that read one; the Guitar Grip; the Memory Expansion Pak; the Paddle; or the Piano |
-| Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. It is alone on its channel: a game's wireless mode starts, hosts or searches, and finds nobody |
+| Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Copies on one machine can share a channel (local wireless, below): frames pass between them, unicast frames are acknowledged, and multiplay commands get their replies |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: wifi with other consoles (local play between two emulators, or the internet), the
-DSi's newer wifi and the DSP's microphone input.
+Not there yet: wifi over the internet, local wireless between machines (only copies on one machine
+share a channel), the DSi's newer wifi and the DSP's microphone input.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -139,7 +139,7 @@ The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, 
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
 resolution, the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
-microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
+microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls and Local Wireless under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
@@ -183,6 +183,15 @@ the VBlank starts, through the ARM7's view of memory as the cartridge's own hook
 cheats is as repeatable as one without, and states, run-ahead and netplay keep their counters.
 `src/cheats.c` says how the codes GBATEK leaves open are taken. A cheat file's "Must Be On" code is
 the cartridge's hook into the game, not a cheat: leave it off.
+
+Local Wireless lets copies of arqNDS on one machine (RetroArch instances, the app, or `ndsrun --link
+FILE`) hear each other's wireless, as consoles side by side do, for games' local play, DS Download
+Play and the firmware's chat program. Every copy with it on joins the channel in `arqnds-local-wireless` in the save
+folder, up to four. The copies keep step every 32 microseconds of console time, so a linked run is as
+repeatable as one alone, and each runs at the slower one's speed. A copy that stops (a paused
+frontend) holds the others for up to two seconds, then they go on without waiting for it. While it's
+on, states can't be loaded, so run-ahead is off. Copies started from the same firmware get different
+MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md` says what it is built from.
 
 ## The built-in BIOS
 

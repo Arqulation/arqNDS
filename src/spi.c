@@ -39,6 +39,14 @@ static void putCrc(uint8_t* at, uint16_t crc) {
 	at[1] = (uint8_t) (crc >> 8);
 }
 
+void firmwareSetMacLow(uint8_t* firmware, uint8_t value) {
+	bool const intact = crc16From(0, firmware + 0x2C, 0x138) == (firmware[0x2A] | firmware[0x2B] << 8);
+	firmware[0x3B] = value;
+	if (intact) {
+		putCrc(firmware + 0x2A, crc16From(0, firmware + 0x2C, 0x138));
+	}
+}
+
 void firmwareSetLanguage(uint8_t* settings, int language) {
 	for (int i = 0; i < 2; ++i) {
 		uint8_t* u = settings + i * 0x100;

@@ -182,7 +182,8 @@ struct Inst;
 struct Gpu3D;
 struct Spu;
 
-// The wifi chip (wifi.c), alone on its channel: what it sends nobody hears, and nothing comes in.
+// The wifi chip (wifi.c): alone on its channel, what it sends nobody hears and nothing comes in;
+// linked with other copies (link.c), it sends to them and hears them.
 struct Wifi {
 	// The registers by halfword (offsets 000h-FFEh), the 8K of wifi RAM, and the baseband and RF
 	// chips' registers, which go through serial ports.
@@ -802,6 +803,9 @@ void firmwareSetLanguage(uint8_t* settings, int language);
 // A firmware image for a console without the dump: an original DS's header and wifi settings (no
 // access points set up), and user settings in both copies for a new owner, in English.
 void firmwareMake(uint8_t* firmware);
+// Sets the last byte of the console's MAC address (firmware 36h-3Bh), with the wifi settings' CRC
+// if it was right.
+void firmwareSetMacLow(uint8_t* firmware, uint8_t value);
 // Sets the owner's details given (ndsSetOwner) the same way.
 void firmwareSetOwner(uint8_t* settings, const struct NdsOwner*);
 // A nickname as the settings hold it: UTF-16, at most 10 characters (others than the 16-bit ones

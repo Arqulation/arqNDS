@@ -33,6 +33,7 @@ add_library(arq_nds STATIC
 	src/dsp/teak.c
 	src/gpu3d.c
 	src/io.c
+	src/link.c
 	src/ndma.c
 	src/nds.c
 	src/rtc.c
