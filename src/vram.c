@@ -10,7 +10,9 @@
 
 // VRAM banks A-I and where VRAMCNT puts them ("DS Memory Control - VRAM"). Each area is a list of
 // 16K pages, each holding a mask of the banks mapped there; where banks overlap, reads OR them
-// together and writes go to all of them.
+// together and writes go to all of them. A bank smaller than its area is seen again in places in it
+// (bank F or G 32K on; bank H 64K on; bank I in each 32K's second half, or all through the OBJ area),
+// and the last place() of a bank is its base for bankOffset.
 
 enum { BANK_A, BANK_B, BANK_C, BANK_D, BANK_E, BANK_F, BANK_G, BANK_H, BANK_I, BANKS };
 
@@ -142,9 +144,12 @@ void vramRemap(struct NDS* nds) {
 				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
 				break;
 			case 1:
+				// Seen again 32K on.
+				place(nds, nds->vramBgA, 32, bank, page + 2);
 				place(nds, nds->vramBgA, 32, bank, page);
 				break;
 			case 2:
+				place(nds, nds->vramObjA, 16, bank, page + 2);
 				place(nds, nds->vramObjA, 16, bank, page);
 				break;
 			case 3:
@@ -166,6 +171,8 @@ void vramRemap(struct NDS* nds) {
 				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
 				break;
 			case 1:
+				// Seen again 64K on, where games put their tiles with a character base of 64K.
+				place(nds, nds->vramBgB, 8, bank, 4);
 				place(nds, nds->vramBgB, 8, bank, 0);
 				break;
 			case 2:
@@ -179,10 +186,17 @@ void vramRemap(struct NDS* nds) {
 				place(nds, nds->vramLcdc, 41, bank, lcdcPage[bank]);
 				break;
 			case 1:
+				// In the second 16K of each 32K: seen at 32K, 48K, 96K and 112K.
+				place(nds, nds->vramBgB, 8, bank, 7);
+				place(nds, nds->vramBgB, 8, bank, 6);
+				place(nds, nds->vramBgB, 8, bank, 3);
 				place(nds, nds->vramBgB, 8, bank, 2);
 				break;
 			case 2:
-				place(nds, nds->vramObjB, 8, bank, 0);
+				// All through the area.
+				for (int page = 7; page >= 0; --page) {
+					place(nds, nds->vramObjB, 8, bank, page);
+				}
 				break;
 			case 3:
 				nds->vramObjExtB |= (uint16_t) (1u << bank);
