@@ -36,6 +36,9 @@ enum {
 	PX_3D = 1u << 30,
 	PX_SEMI = 1u << 29,
 	PX_BITMAP = 1u << 28,
+	// A direct color bitmap BG's pixel from a VRAM texel that holds what a capture wrote (the
+	// GPU renderer has it at its own resolution, video2dSourceInfo)
+	PX_CAPTURED = 1u << 27,
 	PX_ALPHA_SHIFT = 18,
 	PX_RGB = 0x3FFFF,
 };
@@ -55,6 +58,10 @@ struct Line {
 	uint32_t obj[256];
 	uint8_t objPriority[256];
 	uint8_t objWindow[256];
+	// For BG2 and BG3's PX_CAPTURED pixels, and the OBJs': the bank and texel (video2dSourceInfo's
+	// words, bits 0-18).
+	uint32_t bgSource[2][256];
+	uint32_t objSource[256];
 	bool bgOn[4];
 	// Bit n: an opaque OBJ pixel of priority n was drawn on the line (maybe covered later).
 	uint8_t objPriorities;
@@ -66,6 +73,30 @@ struct Line {
 
 // Each drawing thread has its own.
 static _Thread_local struct Line lines[2];
+
+// video2dKeep3dInfo's words: each engine's 193 rows, and video2dSourceInfo's, 192 rows each.
+static uint32_t info3d[2][193][256];
+static uint32_t infoSource[2][192][256];
+static bool keepInfo3d;
+
+// What the captures wrote to each of banks A-D, a halfword a texel, and which texels they wrote: a
+// texel whose VRAM still holds it is shown from the GPU renderer's copy at its own resolution.
+static uint16_t captured[4][0x10000];
+static uint8_t capturedSet[4][0x10000 / 8];
+
+// The bank and texel a BG's VRAM byte is (bits 16-17 and 0-15, with bit 18 set) where it's a texel a
+// capture wrote that still holds it, else 0.
+static uint32_t capturedSource(const struct NDS* nds, const uint8_t* p) {
+	if (!p || p < nds->vram || p >= nds->vram + 4 * 0x20000) {
+		return 0;
+	}
+	size_t const at = (size_t) (p - nds->vram);
+	unsigned const bank = (unsigned) (at >> 17), texel = (unsigned) ((at & 0x1FFFF) >> 1);
+	if (!(capturedSet[bank][texel >> 3] & (1u << (texel & 7))) || read16(nds->vram + (at & ~(size_t) 1)) != captured[bank][texel]) {
+		return 0;
+	}
+	return 1u << 18 | bank << 16 | texel;
+}
 
 // A line as the renderer needs it: the registers when its HBlank began. The VRAM mapping doesn't
 // change while lines wait (see video2dSync); the memories they read (VRAM, palette, OAM) are written
@@ -459,6 +490,7 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 		int32_t const iy0 = e->bgyNow[i] >> 8;
 		int32_t const ix0 = e->bgxNow[i] >> 8;
 		uint32_t c[256];
+		uint32_t* const source = keepInfo3d ? lines[b].bgSource[i] : NULL;
 		for (int px = 0; px < 256; ++px) {
 			int32_t ix = ix0 + px, iy = iy0;
 			if (wrap) {
@@ -468,13 +500,18 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 				c[px] = 0;
 				continue;
 			}
-			c[px] = bgVram16(nds, b, bitmapBase + ((unsigned) iy * width + (unsigned) ix) * 2);
+			const uint8_t* const p = bgVram(nds, b, (bitmapBase + ((unsigned) iy * width + (unsigned) ix) * 2) & ~1u);
+			c[px] = p ? read16(p) : 0;
+			if (source) {
+				source[px] = capturedSource(nds, p);
+				c[px] |= source[px] && (c[px] & 0x8000) ? 0x10000u : 0;
+			}
 		}
 		for (int px = 0; px < 256; px += 4) {
 			u32x4 const v = load4(c + px);
 			u32x4 const rgb = (v & 31) << 1 | ((v >> 5) & 31) << 7 | ((v >> 10) & 31) << 13;
 			u32x4 const shown = anySet(v, 0x8000);
-			u32x4 const result = (rgb | (uint32_t) PX_OPAQUE) & shown;
+			u32x4 const result = (rgb | (uint32_t) PX_OPAQUE | ((v >> 16) & 1) << 27) & shown;
 			store4(out + px, result);
 		}
 		return;
@@ -553,8 +590,13 @@ static void affineBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int ki
 			break;
 		}
 		case BITMAP_DIRECT: {
-			uint16_t c = bgVram16(nds, b, bitmapBase + (uy * width + ux) * 2);
-			out[px] = (c & 0x8000) ? PX_OPAQUE | rgb6(c) : 0;
+			const uint8_t* const p = bgVram(nds, b, (bitmapBase + (uy * width + ux) * 2) & ~1u);
+			uint16_t const c = p ? read16(p) : 0;
+			uint32_t const source = keepInfo3d && (c & 0x8000) ? capturedSource(nds, p) : 0;
+			if (keepInfo3d) {
+				lines[b].bgSource[i][px] = source;
+			}
+			out[px] = (c & 0x8000) ? PX_OPAQUE | rgb6(c) | (source ? PX_CAPTURED : 0) : 0;
 			break;
 		}
 		case BITMAP_LARGE: {
@@ -753,6 +795,11 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 					continue;
 				}
 				color = PX_OPAQUE | PX_BITMAP | (uint32_t) alpha << PX_ALPHA_SHIFT | rgb6(c);
+				uint32_t const source = keepInfo3d ? capturedSource(nds, p) : 0;
+				if (source && priority < l->objPriority[sx]) {
+					color |= PX_CAPTURED;
+					l->objSource[sx] = source;
+				}
 			} else {
 				uint32_t offset;
 				unsigned index;
@@ -907,16 +954,15 @@ static void windowLine(const struct Engine2D* e, bool b, const struct Line* l, u
 // One engine's graphics line, before master brightness.
 // l is the drawing thread's lines[b], given by the caller: worked out here, the compiler would
 // work out the thread-local's address again at each use, a call each time on 32-bit ARM.
-// video2dKeep3dInfo's words.
-static uint32_t info3d[193][256];
-static bool keepInfo3d;
-
 void video2dKeep3dInfo(struct NDS* nds, bool on) {
 	video2dSync(nds);
 	if (on && !keepInfo3d) {
 		memset(info3d, 0, sizeof(info3d));
-		// Every line of engine A is drawn again, to fill them in.
+		memset(infoSource, 0, sizeof(infoSource));
+		memset(capturedSet, 0, sizeof(capturedSet));
+		// Every line of both engines is drawn again, to fill them in.
 		nds->video2dGen[0]++;
+		nds->video2dGen[1]++;
 	}
 	keepInfo3d = on;
 }
@@ -925,7 +971,17 @@ const uint32_t (*video2d3dInfo(void))[256] {
 	return (const uint32_t (*)[256]) info3d;
 }
 
-static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l, uint32_t* info) {
+const uint32_t (*video2dSourceInfo(void))[256] {
+	return (const uint32_t (*)[256]) infoSource;
+}
+
+static struct Video2dCapture captureFrame;
+
+struct Video2dCapture* video2dCapture(void) {
+	return &captureFrame;
+}
+
+static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l, uint32_t* info, uint32_t* source) {
 	layers(nds, b, e, line, l);
 	uint32_t const dispcnt = e->dispcnt;
 	uint32_t const backdrop = PX_OPAQUE | paletteRgb(nds, b, false, 0);
@@ -1024,15 +1080,22 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		}
 		store4(out + x, color);
 		if (info) {
-			// The 3D on top: how it goes, and what is below it.
+			// The 3D on top, or a captured texel: how it goes, and what is below it.
 			u32x4 const on3d = anySet(top, (uint32_t) PX_3D);
+			u32x4 const onCaptured = anySet(top, (uint32_t) PX_CAPTURED) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4));
 			u32x4 op = zero + 1;
 			if (effect >= 2) {
 				op = pick(special, zero + (effect == 2 ? 3u : 4u), op);
 			}
 			op = pick(blend3d, zero + 2, op);
-			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & on3d;
+			// A captured texel blended over the layer below (a bitmap OBJ by its alpha) by fa and fb.
+			op = pick(onCaptured & blended, zero + 5, op);
+			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & (on3d | onCaptured);
 			store4(info + x, word);
+			for (int i = 0; i < 4; ++i) {
+				uint32_t const from = !onCaptured[i] ? 0 : topLayer[i] == 4 ? l->objSource[x + i] : l->bgSource[topLayer[i] - 2][x + i];
+				source[x + i] = onCaptured[i] ? from | fa[i] << 19 | fb[i] << 24 : 0;
+			}
 		}
 	}
 }
@@ -1110,6 +1173,10 @@ static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graph
 		uint32_t at = (writeOffset + (uint32_t) (line * widths[size] + x) * 2) & 0x1FFFF;
 		dest[at] = (uint8_t) out;
 		dest[at + 1] = (uint8_t) (out >> 8);
+		if (keepInfo3d) {
+			captured[bank][at >> 1] = out;
+			capturedSet[bank][at >> 4] |= (uint8_t) (1u << ((at >> 1) & 7));
+		}
 	}
 }
 
@@ -1151,19 +1218,64 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		memcpy((uint8_t*) vramLine + first, bank, 512 - first);
 	}
 	bool const shown3d = keepInfo3d && displayMode == 1 && (job->powcnt1 & 2);
+	// A capture's line, for the GPU renderer to make again at its resolution.
+	bool const record = keepInfo3d && job->capturing;
+	struct Video2dCapture* const cf = &captureFrame;
 	if ((displayMode == 1 || job->capturing) && (job->powcnt1 & 2)) {
-		compose(nds, false, &e, line, graphics, &lines[0], shown3d ? info3d[line] : NULL);
+		uint32_t source[256];
+		compose(nds, false, &e, line, graphics, &lines[0], shown3d ? info3d[0][line] : record ? cf->info[line] : NULL,
+		        shown3d ? infoSource[0][line] : source);
+		if (record) {
+			// The capture's own: the 3D's words alone, as captured texels in the graphics are taken as
+			// they are.
+			for (int x = 0; x < 256; ++x) {
+				uint32_t const word = shown3d ? info3d[0][line][x] : cf->info[line][x];
+				cf->info[line][x] = (shown3d ? infoSource[0][line][x] : source[x]) ? 0 : word;
+			}
+		}
 	} else {
 		fill4(graphics, 0x3FFFF);
+		if (record) {
+			memset(cf->info[line], 0, sizeof(cf->info[line]));
+		}
 	}
 	if (keepInfo3d) {
 		if (!shown3d) {
-			memset(info3d[line], 0, sizeof(info3d[line]));
+			memset(info3d[0][line], 0, sizeof(info3d[0][line]));
+			memset(infoSource[0][line], 0, sizeof(infoSource[0][line]));
+		}
+		if (displayMode == 2) {
+			// VRAM display: each texel a capture wrote that still holds it shows at the GPU's resolution.
+			const uint8_t* bank = nds->vram + readBank * 0x20000;
+			for (int x = 0; x < 256; ++x) {
+				uint32_t const source = capturedSource(nds, bank + ((readOffset + (uint32_t) line * 512 + (uint32_t) x * 2) & 0x1FFFF));
+				infoSource[0][line][x] = source;
+				info3d[0][line][x] = source ? 1u << 18 : 0;
+			}
 		}
 		uint32_t const evy = (e.bldy & 0x1F) > 16 ? 16 : e.bldy & 0x1F;
 		uint32_t const bright = (e.masterBright & 0x1F) > 16 ? 16 : e.masterBright & 0x1F;
-		info3d[192][line] = evy | bright << 5 | (uint32_t) ((e.masterBright >> 14) & 3) << 10 | (uint32_t) (e.bghofs[0] & 511) << 12
-		                    | (uint32_t) (job->buffer3d & 1) << 21 | (swap ? 1u << 22 : 0) | (shown3d ? 1u << 23 : 0);
+		info3d[0][192][line] = evy | bright << 5 | (uint32_t) ((e.masterBright >> 14) & 3) << 10 | (uint32_t) (e.bghofs[0] & 511) << 12
+		                       | (uint32_t) (job->buffer3d & 1) << 21 | (swap ? 1u << 22 : 0) | (shown3d ? 1u << 23 : 0);
+	}
+	if (record) {
+		memcpy(cf->graphics[line], graphics, sizeof(cf->graphics[line]));
+		uint32_t const evy = (e.bldy & 0x1F) > 16 ? 16 : e.bldy & 0x1F;
+		cf->lineWords[line] = evy | (uint32_t) (e.bghofs[0] & 511) << 12 | (uint32_t) (job->buffer3d & 1) << 21;
+		const uint8_t* bank = nds->vram + readBank * 0x20000;
+		uint32_t const readTexel = readOffset / 2;
+		for (int x = 0; x < 256; ++x) {
+			uint32_t const texel = (readTexel + (uint32_t) line * 256 + (uint32_t) x) & 0xFFFF;
+			cf->sourceB[line][x] = vramLine[x] | (capturedSource(nds, bank + texel * 2) ? 0x10000u : 0);
+		}
+		cf->dispcapcnt = job->dispcapcnt;
+		cf->buffer3d = job->buffer3d;
+		cf->readBank = readBank;
+		cf->readTexel = readTexel;
+		// Engine A's lines may be drawn by two threads.
+		int seen = __atomic_load_n(&cf->lines, __ATOMIC_RELAXED);
+		while (line + 1 > seen && !__atomic_compare_exchange_n(&cf->lines, &seen, line + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		}
 	}
 	uint32_t a[256];
 	switch (displayMode) {
@@ -1198,10 +1310,20 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 	uint32_t* outB = (swap ? nds->screenBottom : nds->screenTop) + line * NDS_WIDTH;
 	struct Engine2D e = job->b;
 	uint32_t bl[256];
-	if (((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200)) {
-		compose(nds, true, &e, line, bl, &lines[1], NULL);
+	bool const shown = ((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200);
+	if (shown) {
+		compose(nds, true, &e, line, bl, &lines[1], keepInfo3d ? info3d[1][line] : NULL, keepInfo3d ? infoSource[1][line] : NULL);
 	} else {
 		fill4(bl, 0x3FFFF);
+	}
+	if (keepInfo3d) {
+		if (!shown) {
+			memset(info3d[1][line], 0, sizeof(info3d[1][line]));
+			memset(infoSource[1][line], 0, sizeof(infoSource[1][line]));
+		}
+		uint32_t const evy = (e.bldy & 0x1F) > 16 ? 16 : e.bldy & 0x1F;
+		uint32_t const bright = (e.masterBright & 0x1F) > 16 ? 16 : e.masterBright & 0x1F;
+		info3d[1][192][line] = evy | bright << 5 | (uint32_t) ((e.masterBright >> 14) & 3) << 10;
 	}
 	masterBright(&e, bl);
 	toRgb888(bl, outB);
@@ -1429,6 +1551,7 @@ void video2dReset(struct NDS* nds) {
 	video2dSync(nds);
 	memset(lineKeys, 0, sizeof(lineKeys));
 	memset(lines, 0, sizeof(lines));
+	memset(capturedSet, 0, sizeof(capturedSet));
 	memset(nds->winVertical, 0, sizeof(nds->winVertical));
 	nds->capturing = false;
 	if (!queue.nds) {
@@ -1455,6 +1578,8 @@ void video2dReset(struct NDS* nds) {
 void video2dForget(struct NDS* nds) {
 	video2dSync(nds);
 	memset(lineKeys, 0, sizeof(lineKeys));
+	// The renderer's copies of captured texels are of what VRAM held before.
+	memset(capturedSet, 0, sizeof(capturedSet));
 }
 
 void video2dStop(void) {

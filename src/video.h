@@ -24,7 +24,37 @@ const uint8_t* vramSlot(const struct NDS*, uint16_t mask, int slot);
 // 0-17). Row 192 has a word per line: BLDY's factor (bits 0-4), the master brightness's factor (5-9)
 // and mode (10-11), BG0HOFS (12-20), the 3D frame's buffer (21), whether engine A is on the top
 // screen (22) and whether the line shows engine A's graphics (23). It's only read between frames.
+//
+// Engine B has the same from row 193 on (its row 385 with BLDY and the master brightness alone). Each engine's
+// words also say where its screen shows a texel that a display capture wrote and that still holds it,
+// for the renderer's own copy of it at its resolution: a direct color bitmap BG's (op 1, 3 or 4 as for
+// the 3D, or 5 blended by BLDALPHA over the layer below), or with VRAM display (op 1). Then
+// video2dSourceInfo has, in rows 0-191 for engine A and 192-383 for engine B, bit 18 set, the bank in
+// bits 16-17, the texel (its halfword's offset in the bank) in bits 0-15, and EVA and EVB in bits 19-23
+// and 24-28.
 void video2dKeep3dInfo(struct NDS*, bool on);
 const uint32_t (*video2d3dInfo(void))[256];
+const uint32_t (*video2dSourceInfo(void))[256];
+
+// The display capture of the frame drawn last, while video2dKeep3dInfo is on, for the renderer to make
+// again at its resolution (lines is 0 for none; the renderer sets it back to 0 once it has it).
+struct Video2dCapture {
+	int lines;
+	// DISPCAPCNT, and the 3D frame's buffer the capture saw
+	uint32_t dispcapcnt;
+	int buffer3d;
+	// Engine A's graphics before master brightness (RGB666), the capture's source A, and its words
+	// as video2dKeep3dInfo's, for the 3D alone
+	uint32_t graphics[192][256];
+	uint32_t info[192][256];
+	// Each line's word as video2dKeep3dInfo's row 192 has it (BLDY, BG0HOFS and the 3D buffer)
+	uint32_t lineWords[192];
+	// Source B: the VRAM halfword, with bit 16 set where it's a texel a capture wrote that still holds
+	// it, which is texel (readTexel + line * 256 + x) & 0xFFFF of bank readBank
+	uint32_t sourceB[192][256];
+	int readBank;
+	uint32_t readTexel;
+};
+struct Video2dCapture* video2dCapture(void);
 
 #endif

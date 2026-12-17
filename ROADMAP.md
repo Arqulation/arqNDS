@@ -9,12 +9,13 @@ Homebrew gets arqNDS's own DLDI driver as it loads, and reads and writes an SD c
 README). Game cards are left alone, including the few that carry a DLDI stub. Still to check when
 the mini PC is back: the four games in the set with a stub, and the full set's regression.
 
-## 8. GPU upscaling: 3D done, 2D not started
+## 8. GPU upscaling: 3D and display capture done, 2D not started
 
 The core and the app draw the 3D on the GPU (Vulkan or OpenGL) at 1x to 8x, with the 2D layers
-at the console's resolution around it (Renderer and Resolution under Video). Still to do: the 2D
-layers at the GPU's resolution too, and the GPU's 3D through display capture (it reads the
-console-resolution frame). Line polygons are drawn on the GPU, a 1x pixel thick at every scale.
+at the console's resolution around it (Renderer and Resolution under Video). Display captures are
+made again at the GPU's resolution and shown from its copy where VRAM display, a direct color bitmap
+background or a bitmap OBJ shows them. Still to do: the 2D layers at the GPU's resolution too. Line
+polygons are drawn on the GPU, a 1x pixel thick at every scale.
 
 ## 9. DSi DSP: done
 

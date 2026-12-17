@@ -9,6 +9,7 @@
 #include "cart.h"
 #include "spu.h"
 #include "gpu3d-scene.h"
+#include "video.h"
 
 #if defined(ARQ_NDS_GPU)
 #include "gfx-egl.h"
@@ -67,6 +68,8 @@
 //                          context of EGL's own, with no window), at --scale N times the resolution
 //   --texture-scale N      with --gpu, the textures upscaled 2 or 4 times (Scale2x)
 //   --texture-xbr          with --texture-scale, upscaled with the xBR-style filter instead
+//   --picture              with --gpu, --ppm-every gives the GPU's picture of the two screens (top over
+//                          bottom) at its resolution, as the frontends show it, captures included
 
 static double clockMilliseconds(clockid_t clock) {
 	struct timespec t;
@@ -216,6 +219,7 @@ static const char* addToList(const char* list, const char* more) {
 int main(int argc, char** argv) {
 	int textureScale = 1;
 	bool textureSmooth = false;
+	bool picture = false;
 	bool dsiConsole = false;
 	bool powerOn = false;
 	if (argc < 4) {
@@ -321,6 +325,8 @@ int main(int argc, char** argv) {
 			textureScale = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--texture-xbr")) {
 			textureSmooth = true;
+		} else if (!strcmp(argv[i], "--picture")) {
+			picture = true;
 		} else if (!strcmp(argv[i], "--scale") && i + 1 < argc) {
 			scale = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--language") && i + 1 < argc) {
@@ -424,6 +430,8 @@ int main(int argc, char** argv) {
 	GfxDevice* device = NULL;
 	struct GfxEgl* egl = NULL;
 	struct Gpu* gpu = NULL;
+	GfxTexture* pictureTarget = NULL;
+	GfxReadback* pictureRead = NULL;
 #endif
 	if (gpuName) {
 #if defined(ARQ_NDS_GPU)
@@ -447,6 +455,12 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "GPU renderer on %s, at %dx\n", gfxCaps(device)->renderer, scale);
 		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);
 		gpu3dSetRenderer(nds, &renderer);
+		if (picture) {
+			int const n = gpuScale(gpu);
+			pictureTarget = gfxCreateTexture(device, &(struct GfxTextureInfo) { 256 * n, 384 * n, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET, 1 });
+			pictureRead = gfxCreateReadback(device, (size_t) 256 * n * 384 * n * 4);
+			video2dKeep3dInfo(nds, true);
+		}
 #else
 		fprintf(stderr, "built without the GPU renderer (ARQ_NDS_GPU)\n");
 		return 1;
@@ -649,7 +663,35 @@ int main(int argc, char** argv) {
 		if (hash && drawn) {
 			printf("%ld %016llx\n", f, (unsigned long long) hashScreens(nds));
 		}
-		if (every && prefix && (f + 1) % every == 0 && drawn) {
+		bool const shot = every && prefix && (f + 1) % every == 0 && drawn;
+#if defined(ARQ_NDS_GPU)
+		if (pictureTarget && drawn) {
+			// The two screens stacked, as libretro.c's present gives them to gpuPicture.
+			static uint32_t layout[384][256];
+			memcpy(layout[0], nds->screenTop, sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
+			memcpy(layout[192], nds->screenBottom, sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
+			int const top[3] = { 0, 0, 1 }, bottom[3] = { 0, 192, 1 }, copy[3] = { -1, 0, 0 };
+			gpuPicture(gpu, pictureTarget, layout[0], 256, 384, video2d3dInfo(), video2dSourceInfo(), top, bottom, copy, 0);
+			gpuCapture(gpu, video2dCapture());
+			if (shot) {
+				int const n = gpuScale(gpu);
+				gfxReadTexture(device, pictureRead, pictureTarget, 0, 0, 256 * n, 384 * n);
+				const uint8_t* px = gfxReadbackWait(device, pictureRead);
+				char path[4096];
+				snprintf(path, sizeof(path), "%s-%05u.ppm", prefix, (unsigned) (f + 1));
+				FILE* out = px ? fopen(path, "wb") : NULL;
+				if (out) {
+					fprintf(out, "P6\n%d %d\n255\n", 256 * n, 384 * n);
+					for (size_t i = 0; i < (size_t) 256 * n * 384 * n; ++i) {
+						fwrite(px + i * 4, 1, 3, out);
+					}
+					fclose(out);
+				}
+			}
+			continue;
+		}
+#endif
+		if (shot) {
 			writePpm(nds, prefix, (unsigned) (f + 1));
 		}
 	}
@@ -740,6 +782,10 @@ int main(int argc, char** argv) {
 #if defined(ARQ_NDS_GPU)
 	if (gpu) {
 		gpu3dSetRenderer(nds, NULL);
+		if (pictureTarget) {
+			gfxDestroyTexture(device, pictureTarget);
+			gfxDestroyReadback(device, pictureRead);
+		}
 		gpuDestroy(gpu);
 		gfxDestroy(device);
 		gfxEglDestroy(egl);

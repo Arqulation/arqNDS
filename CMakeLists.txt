@@ -96,7 +96,7 @@ if(ARQ_NDS_GPU)
 	target_compile_options(arq_nds_gpu PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 	target_compile_definitions(arq_nds_gpu PUBLIC ARQ_NDS_GPU)
 	arqulators_spirv(arq_nds_gpu src/gpu/shaders/scene.vert src/gpu/shaders/scene.frag src/gpu/shaders/opaque.frag src/gpu/shaders/full.vert
-		src/gpu/shaders/rear.frag src/gpu/shaders/finish.frag src/gpu/shaders/picture.vert src/gpu/shaders/picture.frag)
+		src/gpu/shaders/rear.frag src/gpu/shaders/finish.frag src/gpu/shaders/picture.vert src/gpu/shaders/picture.frag src/gpu/shaders/capture.frag)
 	set(ARQ_NDS_LINKER_LANGUAGE CXX)
 endif()
 

@@ -1050,9 +1050,9 @@ static void present(void) {
 #ifdef ARQ_NDS_GPU
 	GfxTexture* target = gpu ? pictureTarget((int) shownW() * scale, (int) shownH() * scale) : NULL;
 	if (target) {
-		// The cursor goes over the 3D too: where engine A is on the bottom screen (row 192 says which
-		// screen it's on, line by line), the 3D is left out under the cursor's cross.
-		static uint32_t info[193][256];
+		// The cursor goes over the 3D and captured texels too: on the engine on the bottom screen (row
+		// 192 says which screen engine A is on, line by line), they're left out under the cursor's cross.
+		static uint32_t info[386][256];
 		if (lidClosed) {
 			memset(info, 0, sizeof(info));
 		} else {
@@ -1061,12 +1061,13 @@ static void present(void) {
 		if (cursorShown && (bottomAt.shown || (copyAt.shown && !copyIsTop))) {
 			int const cx = cursorX >> 8, cy = cursorY >> 8;
 			for (int y = cy - 6; y <= cy + 6; ++y) {
-				if (y < 0 || y >= NDS_HEIGHT || (info[192][y] & 0x400000u)) {
+				if (y < 0 || y >= NDS_HEIGHT) {
 					continue;
 				}
+				int const row = info[192][y] & 0x400000u ? 193 + y : y;
 				for (int x = cx - 6; x <= cx + 6; ++x) {
 					if (x >= 0 && x < NDS_WIDTH && (abs(x - cx) <= 1 || abs(y - cy) <= 1)) {
-						info[y][x] = 0;
+						info[row][x] = 0;
 					}
 				}
 			}
@@ -1084,7 +1085,9 @@ static void present(void) {
 		int const top[3] = { topAt.shown ? topAt.x : -1, topAt.y, topAt.zoom };
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
 		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
-		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, top, bottom, copy, rotation);
+		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, video2dSourceInfo(), top, bottom, copy, rotation);
+		// The frame's capture, for the pictures after this one.
+		gpuCapture(gpu, video2dCapture());
 		pictureGiven(target);
 		video_cb(RETRO_HW_FRAME_BUFFER_VALID, shownW() * (unsigned) scale, shownH() * (unsigned) scale, 0);
 		return;

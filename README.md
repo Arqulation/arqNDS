@@ -168,9 +168,11 @@ picture comes out at that size, with the 2D layers at the console's resolution a
 wherever it shows, blended and brightened as the console does. The GPU has to read back the pixels it
 draws over, in order (framebuffer fetch: on OpenGL the GL_EXT_shader_framebuffer_fetch extension, on
 Vulkan rasterization order); one that can't leaves the 3D to Software.
-Display capture and the 2D engines still see the 3D at the console's resolution, so a game runs the
-same, but the GPU's pixels can differ from Software's in a few places: netplay players should pick the
-same renderer.
+A display capture is made again on the GPU at its resolution, and where a screen shows what it wrote
+(VRAM display, a direct color bitmap background or a bitmap OBJ, as motion blur and the 3D on both
+screens use it) the picture shows the GPU's copy. The game itself still reads the capture at the
+console's resolution, so it runs the same, but the GPU's pixels can differ from Software's in a few
+places: netplay players should pick the same renderer.
 
 Cheats are Action Replay DS codes, as RetroArch's cheat files and the app's cheat menu give them:
 lines of two 8-digit hex words (encrypted CodeBreaker codes aren't read). They run once a frame as

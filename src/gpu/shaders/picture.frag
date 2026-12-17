@@ -1,14 +1,18 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 // The frontend's picture at the render's resolution: the screens as the core laid them out at the
 // console's (the 2D engines' pixels, the cursor and the gap), with the 3D drawn at the render's
 // resolution wherever engine A showed it. video.h's video2dKeep3dInfo says where and how: the 3D pixel
 // as it is, blended by its alpha over the layer below it, or brightened or darkened by BLDY, then the
 // master brightness, as video2d.c's compose and masterBright work them. Where the 3D at the render's
-// resolution has no pixel, the layer below shows. Background and overlay images (gpuSetImage) go behind
-// the screens, in the space around them, and over everything, at their own resolution.
+// resolution has no pixel, the layer below shows. Where a screen shows a texel a display capture wrote
+// (video2dSourceInfo), the renderer's copy of it at the render's resolution (gpuCapture) shows instead,
+// blended and brightened the same way. Background and overlay images (gpuSetImage) go behind the
+// screens, in the space around them, and over everything, at their own resolution.
 
 layout(set = 0, binding = 0) uniform sampler2D layout2d;
-// video2dKeep3dInfo's words: rows 0-191 a word per pixel, row 192 a word per line
+// video2dKeep3dInfo's words: for each engine (A from row 0, B from row 193), rows of a word per pixel,
+// then a row of a word per line
 layout(set = 0, binding = 1) uniform usampler2D info;
 // The two 3D frames (gpu3d.c's buffers) at the render's resolution, RGB666 with alpha in bits 24-28
 layout(set = 0, binding = 2) uniform usampler2D frame0;
@@ -16,6 +20,10 @@ layout(set = 0, binding = 3) uniform usampler2D frame1;
 // The background and overlay images, 0xAARRGGBB, stretched over the picture as shown
 layout(set = 0, binding = 4) uniform sampler2D background;
 layout(set = 0, binding = 5) uniform sampler2D overlay;
+// video2dSourceInfo's words (engine A's rows 0-191, B's from 192), and the captured banks at the
+// render's resolution (gpuCapture's: a quarter a bank, a texel scale by scale pixels, 256 to a row)
+layout(set = 0, binding = 6) uniform usampler2D sources;
+layout(set = 0, binding = 7) uniform usampler2D captures;
 layout(push_constant) uniform Constants {
 	// The layout's size at the console's resolution
 	ivec2 size;
@@ -31,20 +39,29 @@ layout(push_constant) uniform Constants {
 	int copyIsTop;
 	// Quarter turns clockwise of the picture as shown
 	int turns;
-	// 1 with a background image, 2 with an overlay image
+	// 1 with a background image, 2 with an overlay image, 4 with captures
 	int images;
 } k;
 
 layout(location = 0) in vec2 at;
 layout(location = 0) out vec4 o;
 
-uvec3 rgb(uint c) {
-	return uvec3(c & 63u, (c >> 6) & 63u, (c >> 12) & 63u);
-}
+#include "engine.glsl"
 
-// video2d.c's brighten4: up towards white, or down towards black, by y sixteenths.
-uvec3 brighten(uvec3 c, uint y, bool up) {
-	return up ? c + (((uvec3(63u) - c) * y) >> 4) : c - ((c * y) >> 4);
+// A captured texel at the render's resolution (sub, the pixel's place in it), as the word's op has it:
+// as it is, brightened or darkened by BLDY, or blended by EVA and EVB over the layer below.
+uvec3 captured(uint source, uint word, uint line, ivec2 sub) {
+	uint bank = (source >> 16) & 3u, texel = source & 0xFFFFu, op = (word >> 18) & 7u;
+	ivec2 q = (ivec2(int(bank & 1u), int(bank >> 1)) * 256 + ivec2(int(texel & 255u), int(texel >> 8))) * k.scale + clamp(sub, ivec2(0), ivec2(k.scale - 1));
+	uint w = texelFetch(captures, q, 0).r;
+	uvec3 c = uvec3(w & 31u, (w >> 5) & 31u, (w >> 10) & 31u) << 1;
+	if (op == 5u) {
+		return min((c * ((source >> 19) & 31u) + rgb(word) * ((source >> 24) & 31u)) >> 4, uvec3(63u));
+	}
+	if (op == 3u || op == 4u) {
+		return brighten(c, line & 31u, op == 3u);
+	}
+	return c;
 }
 
 vec4 screens() {
@@ -68,38 +85,25 @@ vec4 screens() {
 		zoom = 1;
 	}
 	ivec2 s = (l - origin) / zoom;
-	uint line = texelFetch(info, ivec2(s.y, 192), 0).r;
-	// Engine A's graphics on this screen, on this line
-	if ((line & 0x800000u) == 0u || ((line & 0x400000u) != 0u) != onTop) {
-		return o;
-	}
-	uint word = texelFetch(info, s, 0).r;
-	uint op = (word >> 18) & 7u;
-	if (op == 0u) {
-		return o;
-	}
-	// The pixel's place on the 3D frame, at the render's resolution.
+	// The pixel's place on the screen at the render's resolution.
 	ivec2 h = (p - origin * k.scale) / zoom;
-	int x = (h.x + int((line >> 12) & 511u) * k.scale) % (512 * k.scale);
-	uvec3 c = rgb(word);
-	if (x < 256 * k.scale) {
-		ivec2 q = ivec2(x, h.y);
-		uint px = (line & 0x200000u) != 0u ? texelFetch(frame1, q, 0).r : texelFetch(frame0, q, 0).r;
-		uint a = (px >> 24) & 31u;
-		if (a != 0u) {
-			uvec3 c3 = rgb(px);
-			uint y = line & 31u;
-			if (op == 2u) {
-				uint fa = a >> 1;
-				c = min((c3 * fa + c * (16u - fa)) >> 4, uvec3(63u));
-			} else if (op == 3u) {
-				c = brighten(c3, y, true);
-			} else if (op == 4u) {
-				c = brighten(c3, y, false);
-			} else {
-				c = c3;
-			}
-		}
+	// The engine on this screen.
+	uint lineA = texelFetch(info, ivec2(s.y, 192), 0).r;
+	int engine = ((lineA & 0x400000u) != 0u) == onTop ? 0 : 1;
+	uint line = engine == 0 ? lineA : texelFetch(info, ivec2(s.y, 385), 0).r;
+	uint word = texelFetch(info, s + ivec2(0, 193 * engine), 0).r;
+	if (((word >> 18) & 7u) == 0u) {
+		return o;
+	}
+	uint source = (k.images & 4) != 0 ? texelFetch(sources, s + ivec2(0, 192 * engine), 0).r : 0u;
+	uvec3 c;
+	if ((source & (1u << 18)) != 0u) {
+		c = captured(source, word, line, h - s * k.scale);
+	} else if (engine == 0 && (line & 0x800000u) != 0u) {
+		// Engine A's graphics, with its 3D
+		c = over3d(word, line, h, k.scale);
+	} else {
+		return o;
 	}
 	uint mode = (line >> 10) & 3u, factor = (line >> 5) & 31u;
 	if ((mode == 1u || mode == 2u) && factor != 0u) {

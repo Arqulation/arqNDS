@@ -11,9 +11,11 @@
 #include <time.h>
 
 #include "gpu3d.h"
+#include "video.h"
 
 #include "finish.frag.h"
 #include "picture.frag.h"
+#include "capture.frag.h"
 #include "picture.vert.h"
 #include "full.vert.h"
 #include "rear.frag.h"
@@ -100,6 +102,13 @@ struct PictureConstants {
 	int32_t images;
 };
 
+struct CaptureConstants {
+	uint32_t dispcapcnt;
+	int32_t scale;
+	int32_t bank, lines;
+	uint32_t readTexel;
+};
+
 // A texture in the atlas: by its parameters but the repeat and flip bits, and its palette, with the
 // stamp of what it was decoded from (gpu3dTextureStamp).
 struct Slot {
@@ -123,6 +132,7 @@ struct Gpu {
 	GfxProgram* rear;
 	GfxProgram* finish;
 	GfxProgram* picture;
+	GfxProgram* capture;
 	struct GfxState sceneState, opaqueState, rearState;
 	// The render's pixels (ds.glsl's two words), at scale; the frame at 1x, and where it's read back.
 	GfxTexture* state;
@@ -138,6 +148,15 @@ struct Gpu {
 	GfxTexture* info;
 	// The background and overlay images (gpuSetImage), or NULL.
 	GfxTexture* images[2];
+	// video2dSourceInfo's words; the captured banks at the render's resolution (gpuCapture's, made at the
+	// first capture) and a copy of one bank's quarter of them; and a capture's info, graphics and
+	// source B (video.h's Video2dCapture).
+	GfxTexture* sources;
+	GfxTexture* captures;
+	GfxTexture* captureBefore;
+	GfxTexture* captureInfo;
+	GfxTexture* captureGraphics;
+	GfxTexture* captureSourceB;
 	GfxReadback* readback;
 	GfxTexture* atlas;
 	GfxTexture* fog;
@@ -643,8 +662,8 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
 
 // ---- The picture
 
-void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[3],
-                const int bottom[3], const int copy[3], int turns) {
+void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
+                const uint32_t (*sources)[256], const int top[3], const int bottom[3], const int copy[3], int turns) {
 	GfxDevice* D = G->device;
 	if (!G->pictures) {
 		// The frames are drawn from the next one on; until then there are none.
@@ -655,10 +674,13 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 	width = width > GPU_LAYOUT_MAX_W ? GPU_LAYOUT_MAX_W : width;
 	height = height > GPU_LAYOUT_MAX_H ? GPU_LAYOUT_MAX_H : height;
 	gfxUploadTexture(D, G->layout, 0, 0, width, height, layout, (size_t) width * sizeof(uint32_t));
-	gfxUploadTexture(D, G->info, 0, 0, 256, 193, info, 0);
+	gfxUploadTexture(D, G->info, 0, 0, 256, 386, info, 0);
+	if (G->captures) {
+		gfxUploadTexture(D, G->sources, 0, 0, 256, 384, sources, 0);
+	}
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { target, GFX_DISCARD, false, { 0, 0, 0, 1 } } } });
 	gfxUse(D, G->picture, &(struct GfxState) { 0 });
-	int const images = (G->images[0] ? 1 : 0) | (G->images[1] ? 2 : 0);
+	int const images = (G->images[0] ? 1 : 0) | (G->images[1] ? 2 : 0) | (G->captures ? 4 : 0);
 	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns, images };
 	gfxConstants(D, &pk, sizeof(pk));
 	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
@@ -669,6 +691,70 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 	for (int i = 0; i < 2; ++i) {
 		gfxBindTexture(D, 4 + i, G->images[i] ? G->images[i] : G->layout, (struct GfxSampler) { GFX_LINEAR, GFX_CLAMP, GFX_CLAMP });
 	}
+	// Before the first capture, the info stands in, unread.
+	gfxBindTexture(D, 6, G->captures ? G->sources : G->info, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 7, G->captures ? G->captures : G->info, (struct GfxSampler) { 0 });
+	gfxDraw(D, 3, 0);
+	gfxEndPass(D);
+}
+
+static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage);
+
+void gpuCapture(struct Gpu* G, struct Video2dCapture* c) {
+	GfxDevice* D = G->device;
+	int const lines = c->lines;
+	c->lines = 0;
+	if (!lines || !G->pictures) {
+		return;
+	}
+	int const N = G->scale;
+	if (!G->captures) {
+		G->captures = texture(G, 512 * N, 512 * N, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
+		G->captureBefore = texture(G, 256 * N, 256 * N, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		G->sources = texture(G, 256, 384, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		G->captureInfo = texture(G, 256, 193, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		G->captureGraphics = texture(G, 256, 192, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		G->captureSourceB = texture(G, 256, 192, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+		if (!G->captures || !G->captureBefore || !G->sources || !G->captureInfo || !G->captureGraphics || !G->captureSourceB) {
+			GfxTexture** made[] = { &G->captures, &G->captureBefore, &G->sources, &G->captureInfo, &G->captureGraphics, &G->captureSourceB };
+			for (unsigned i = 0; i < sizeof(made) / sizeof(made[0]); ++i) {
+				if (*made[i]) {
+					gfxDestroyTexture(D, *made[i]);
+					*made[i] = NULL;
+				}
+			}
+			return;
+		}
+		// Texels a capture wrote before there was a copy show black rather than whatever was there.
+		gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->captures, GFX_CLEAR, false, { 0, 0, 0, 0 } } } });
+		gfxEndPass(D);
+	}
+	gfxUploadTexture(D, G->captureInfo, 0, 0, 256, lines, c->info, 0);
+	gfxUploadTexture(D, G->captureInfo, 0, 192, lines, 1, c->lineWords, 0);
+	gfxUploadTexture(D, G->captureGraphics, 0, 0, 256, lines, c->graphics, 0);
+	gfxUploadTexture(D, G->captureSourceB, 0, 0, 256, lines, c->sourceB, 0);
+	int const bank = (int) ((c->dispcapcnt >> 16) & 3);
+	// Source B from the copy: the read bank's quarter as it was, which the capture may write over.
+	bool before = false;
+	for (int y = 0; y < lines && !before && ((c->dispcapcnt >> 29) & 3); ++y) {
+		for (int x = 0; x < 256 && !before; ++x) {
+			before = c->sourceB[y][x] & 0x10000u;
+		}
+	}
+	if (before) {
+		gfxCopyTexture(D, G->captureBefore, 0, 0, G->captures, (c->readBank & 1) * 256 * N, (c->readBank >> 1) * 256 * N, 256 * N, 256 * N);
+	}
+	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->captures, GFX_LOAD, false, { 0, 0, 0, 0 } } },
+	                                    .area = { (bank & 1) * 256 * N, (bank >> 1) * 256 * N, 256 * N, 256 * N } });
+	gfxUse(D, G->capture, &(struct GfxState) { 0 });
+	struct CaptureConstants const ck = { c->dispcapcnt, N, bank, lines, c->readTexel };
+	gfxConstants(D, &ck, sizeof(ck));
+	gfxBindTexture(D, 0, G->captureInfo, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 1, G->captureGraphics, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 2, G->frame3d[0], (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 3, G->frame3d[1], (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 4, G->captureSourceB, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 5, G->captureBefore, (struct GfxSampler) { 0 });
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 }
@@ -753,8 +839,11 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	                                                             .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                             .constantBytes = sizeof(struct FinishConstants), .name = "arqNDS edges and fog" });
 	G->picture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(picture_vert), .fragment = GFX_CODE(picture_frag),
-	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                              .constantBytes = sizeof(struct PictureConstants), .name = "arqNDS picture" });
+	G->capture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(capture_frag),
+	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                              .constantBytes = sizeof(struct CaptureConstants), .name = "arqNDS capture" });
 	G->state = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RGBA32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | GFX_TEXTURE_FETCHED);
 	G->depth = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
 	G->data = texture(G, 2048, DATA_ROWS, GFX_FORMAT_RG32UI, GFX_TEXTURE_SAMPLED);
@@ -763,7 +852,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 		G->frame3d[i] = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 	}
 	G->layout = texture(G, GPU_LAYOUT_MAX_W, GPU_LAYOUT_MAX_H, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
-	G->info = texture(G, 256, 193, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
+	G->info = texture(G, 256, 386, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->atlas = texture(G, ATLAS, ATLAS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);
 	G->atlasSize = ATLAS;
 	G->texScale = 1;
@@ -774,7 +863,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	G->bitmapWords = malloc(256 * 256 * sizeof(uint32_t));
 	G->bitmapColors = malloc(256 * 256 * sizeof(uint16_t));
 	G->bitmapDepths = malloc(256 * 256 * sizeof(uint16_t));
-	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->picture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
+	if (!G->scene || !G->opaque || !G->rear || !G->finish || !G->picture || !G->capture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
 	    !G->bitmapWords || !G->bitmapColors || !G->bitmapDepths) {
 		snprintf(error, errorSize, "%s", gfxError(device) ? gfxError(device) : "out of memory");
 		gpuDestroy(G);
@@ -802,13 +891,14 @@ void gpuDestroy(struct Gpu* G) {
 		        (double) G->drawTime / 1e6 / (double) G->frames, (double) G->waitTime / 1e6 / (double) G->frames,
 		        (double) G->polygonCount / (double) G->frames, (double) G->lineCount / (double) G->frames);
 	}
-	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info, G->images[0], G->images[1] };
+	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info, G->images[0], G->images[1], G->sources,
+		                       G->captures, G->captureBefore, G->captureInfo, G->captureGraphics, G->captureSourceB };
 	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
 		if (textures[i]) {
 			gfxDestroyTexture(D, textures[i]);
 		}
 	}
-	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish, G->picture };
+	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish, G->picture, G->capture };
 	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
 		if (programs[i]) {
 			gfxDestroyProgram(D, programs[i]);
