@@ -4,7 +4,8 @@
 // resolution wherever engine A showed it. video.h's video2dKeep3dInfo says where and how: the 3D pixel
 // as it is, blended by its alpha over the layer below it, or brightened or darkened by BLDY, then the
 // master brightness, as video2d.c's compose and masterBright work them. Where the 3D at the render's
-// resolution has no pixel, the layer below shows.
+// resolution has no pixel, the layer below shows. Background and overlay images (gpuSetImage) go behind
+// the screens, in the space around them, and over everything, at their own resolution.
 
 layout(set = 0, binding = 0) uniform sampler2D layout2d;
 // video2dKeep3dInfo's words: rows 0-191 a word per pixel, row 192 a word per line
@@ -12,6 +13,9 @@ layout(set = 0, binding = 1) uniform usampler2D info;
 // The two 3D frames (gpu3d.c's buffers) at the render's resolution, RGB666 with alpha in bits 24-28
 layout(set = 0, binding = 2) uniform usampler2D frame0;
 layout(set = 0, binding = 3) uniform usampler2D frame1;
+// The background and overlay images, 0xAARRGGBB, stretched over the picture as shown
+layout(set = 0, binding = 4) uniform sampler2D background;
+layout(set = 0, binding = 5) uniform sampler2D overlay;
 layout(push_constant) uniform Constants {
 	// The layout's size at the console's resolution
 	ivec2 size;
@@ -27,6 +31,8 @@ layout(push_constant) uniform Constants {
 	int copyIsTop;
 	// Quarter turns clockwise of the picture as shown
 	int turns;
+	// 1 with a background image, 2 with an overlay image
+	int images;
 } k;
 
 layout(location = 0) in vec2 at;
@@ -41,38 +47,39 @@ uvec3 brighten(uvec3 c, uint y, bool up) {
 	return up ? c + (((uvec3(63u) - c) * y) >> 4) : c - ((c * y) >> 4);
 }
 
-void main() {
+vec4 screens() {
 	// Where on the layout, before it turns, this pixel of the shown picture is.
 	vec2 a = k.turns == 1 ? vec2(at.y, 1.0 - at.x) : k.turns == 2 ? 1.0 - at : k.turns == 3 ? vec2(1.0 - at.y, at.x) : at;
 	ivec2 p = clamp(ivec2(a * vec2(k.size * k.scale)), ivec2(0), k.size * k.scale - 1);
 	ivec2 l = p / k.scale;
-	o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
+	vec4 o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
 	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));
 	bool inBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192) * k.bottomZoom));
 	bool onTop = inTop && (!inBottom || k.topZoom <= k.bottomZoom);
-	ivec2 at = onTop ? k.top : k.bottom;
+	ivec2 origin = onTop ? k.top : k.bottom;
 	int zoom = onTop ? k.topZoom : k.bottomZoom;
 	if (!onTop && !inBottom) {
 		if (k.copy.x < 0 || any(lessThan(l, k.copy)) || any(greaterThanEqual(l, k.copy + ivec2(256, 192)))) {
-			return;
+			// The space around the screens.
+			return (k.images & 1) != 0 ? vec4(texture(background, at).rgb, 1.0) : o;
 		}
 		onTop = k.copyIsTop != 0;
-		at = k.copy;
+		origin = k.copy;
 		zoom = 1;
 	}
-	ivec2 s = (l - at) / zoom;
+	ivec2 s = (l - origin) / zoom;
 	uint line = texelFetch(info, ivec2(s.y, 192), 0).r;
 	// Engine A's graphics on this screen, on this line
 	if ((line & 0x800000u) == 0u || ((line & 0x400000u) != 0u) != onTop) {
-		return;
+		return o;
 	}
 	uint word = texelFetch(info, s, 0).r;
 	uint op = (word >> 18) & 7u;
 	if (op == 0u) {
-		return;
+		return o;
 	}
 	// The pixel's place on the 3D frame, at the render's resolution.
-	ivec2 h = (p - at * k.scale) / zoom;
+	ivec2 h = (p - origin * k.scale) / zoom;
 	int x = (h.x + int((line >> 12) & 511u) * k.scale) % (512 * k.scale);
 	uvec3 c = rgb(word);
 	if (x < 256 * k.scale) {
@@ -98,5 +105,13 @@ void main() {
 	if ((mode == 1u || mode == 2u) && factor != 0u) {
 		c = brighten(c, factor, mode == 1u);
 	}
-	o = vec4(vec3(c << 2 | c >> 4) / 255.0, 1.0);
+	return vec4(vec3(c << 2 | c >> 4) / 255.0, 1.0);
+}
+
+void main() {
+	o = screens();
+	if ((k.images & 2) != 0) {
+		vec4 v = texture(overlay, at);
+		o = vec4(mix(o.rgb, v.rgb, v.a), 1.0);
+	}
 }

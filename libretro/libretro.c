@@ -6,6 +6,7 @@
 // arqNDS as a libretro core: DS and DSi game cards, and DSiware.
 
 #include "nds.h"
+#include "png.h"
 #include "dsi.h"
 #include "files.h"
 #include "libretro.h"
@@ -148,6 +149,16 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 			{ "top-inset", "Top, Bottom Inset" }, { "bottom-inset", "Bottom, Top Inset" },
 			{ "top-hybrid", "Hybrid, Top Large" }, { "bottom-hybrid", "Hybrid, Bottom Large" }, { NULL, NULL } },
 		"top-bottom" },
+	{ "arq_nds_screen_sizes", "Screen Sizes", NULL,
+		"For the layouts with one screen over the other or side by side: Even shows both at the same size, or "
+		"one screen is shown larger (Large Screen Size) with the other beside it at the console's. L2 swaps the "
+		"screens and which is larger.",
+		NULL, "video", { { "even", "Even" }, { "top", "Top Screen Larger" }, { "bottom", "Bottom Screen Larger" }, { NULL, NULL } },
+		"even" },
+	{ "arq_nds_large_size", "Large Screen Size", NULL,
+		"How large the large screen is, in the inset and hybrid layouts and with a larger screen in Screen Sizes: "
+		"twice or three times the console's size. The other screens stay at the console's.",
+		NULL, "video", { { "2x", NULL }, { "3x", NULL }, { NULL, NULL } }, "2x" },
 	{ "arq_nds_gap", "Screen Gap", NULL,
 		"Black space between the screens, in the console's pixels. 90 is about the gap on the console itself.",
 		NULL, "video", { { "0", NULL }, { "16", NULL }, { "32", NULL }, { "48", NULL }, { "64", NULL }, { "90", NULL }, { NULL, NULL } },
@@ -157,6 +168,18 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"with it doesn't stretch them: 4:3 for most handhelds, 1:1 for square displays. Free leaves the picture "
 		"the shape of the layout.",
 		NULL, "video", { { "free", "Free" }, { "4:3", NULL }, { "16:9", NULL }, { "3:2", NULL }, { "1:1", NULL }, { NULL, NULL } }, "free" },
+	{ "arq_nds_background", "Background Image", NULL,
+		"A picture behind the screens, filling the space around them (Screen Gap, Picture Shape and the larger "
+		"layouts leave some): background.png in the arqNDS folder of the frontend's system folder, or "
+		"background-LAYOUT.png for one layout, LAYOUT being its name in the options file (such as top-bottom). "
+		"It's stretched over the whole picture as shown. With the Vulkan and OpenGL renderers it's drawn at its "
+		"own resolution.",
+		NULL, "video", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
+	{ "arq_nds_overlay", "Overlay Image", NULL,
+		"A picture over the screens and the space around them, such as a bezel or a frame, where it isn't "
+		"transparent: overlay.png in the same folder, or overlay-LAYOUT.png for one layout. It's stretched over "
+		"the whole picture as shown. Touches go through it.",
+		NULL, "video", { { "disabled", "Off" }, { "enabled", "On" }, { NULL, NULL } }, "disabled" },
 	{ "arq_nds_rotation", "Screen Rotation", NULL,
 		"Turns the whole picture, for games held sideways like a book, or a display on its side: Left puts the "
 		"top of the layout on the left, Right on the right. Touches and the stick's cursor turn with it; the "
@@ -453,6 +476,8 @@ static struct retro_hw_render_callback hw;
 static const struct retro_hw_render_interface_vulkan* vulkan;
 static GfxDevice* device;
 static struct Gpu* gpu;
+// Set when the images must go to a new GPU (readImages).
+static bool imagesNewForGpu;
 // Compiled programs are kept in system/arqNDS/cache, so a game started again doesn't compile them again.
 static char cacheDir[4096];
 
@@ -486,6 +511,7 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	char why[256] = "";
 	device = made;
 	gpu = made ? gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	imagesNewForGpu = true;
 	if (!gpu) {
 		if (log_cb) {
 			log_cb(RETRO_LOG_ERROR, "arqNDS: GPU renderer: %s; the software renderer draws\n", made ? why : error);
@@ -646,9 +672,9 @@ static void askRenderer(void) {
 
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
 
-// The largest layout: the stacked one with the widest gap, made 16:9 (843 wide), or a hybrid one turned
-// a quarter and made 16:9 (1366 high).
-enum { GAP_MAX = 90, OUT_MAX_W = 864, OUT_MAX_H = 1368 };
+// The largest layout: a hybrid one turned a quarter and made 16:9 (1366 high), or a stacked one with a
+// screen at 3x and the widest gap, made 16:9 (1366 wide). Larger shapes are cut down to it.
+enum { GAP_MAX = 90, OUT_MAX_W = 1368, OUT_MAX_H = 1368 };
 enum { L_TOP_BOTTOM, L_BOTTOM_TOP, L_LEFT_RIGHT, L_RIGHT_LEFT, L_TOP, L_BOTTOM, L_TOP_INSET, L_BOTTOM_INSET, L_TOP_HYBRID, L_BOTTOM_HYBRID };
 
 // A screen's place: its top left in the picture and how many of the picture's pixels a console pixel
@@ -662,6 +688,8 @@ struct Place {
 static uint32_t out[OUT_MAX_W * OUT_MAX_H];
 static unsigned outW = NDS_WIDTH, outH = 2 * NDS_HEIGHT;
 static int layout, gap, shapeW, shapeH;
+// Screen Sizes (0 even, 1 the top screen larger, 2 the bottom one) and Large Screen Size's zoom.
+static int sizes, largeZoom = 2;
 // Screen Rotation: quarter turns clockwise of the whole picture, which is shownW by shownH.
 static int rotation;
 
@@ -683,6 +711,10 @@ static void readLayout(void) {
 		{ "bottom-inset", L_BOTTOM_INSET }, { "top-hybrid", L_TOP_HYBRID }, { "bottom-hybrid", L_BOTTOM_HYBRID },
 	};
 	layout = optionChoice(environ_cb, "arq_nds_layout", layouts, sizeof(layouts) / sizeof(layouts[0]), L_TOP_BOTTOM);
+	static const struct OptionChoice sizeChoices[] = { { "even", 0 }, { "top", 1 }, { "bottom", 2 } };
+	sizes = optionChoice(environ_cb, "arq_nds_screen_sizes", sizeChoices, sizeof(sizeChoices) / sizeof(sizeChoices[0]), 0);
+	static const struct OptionChoice zooms[] = { { "2x", 2 }, { "3x", 3 } };
+	largeZoom = optionChoice(environ_cb, "arq_nds_large_size", zooms, sizeof(zooms) / sizeof(zooms[0]), 2);
 	const char* g = optionValue(environ_cb, "arq_nds_gap");
 	gap = g ? atoi(g) : 0;
 	gap = gap < 0 ? 0 : gap > GAP_MAX ? GAP_MAX : gap;
@@ -692,6 +724,50 @@ static void readLayout(void) {
 	shapeH = shape == 43 ? 3 : shape == 169 ? 9 : shape == 32 ? 2 : shape == 11 ? 1 : 0;
 	static const struct OptionChoice turns[] = { { "0", 0 }, { "right", 1 }, { "180", 2 }, { "left", 3 } };
 	rotation = optionChoice(environ_cb, "arq_nds_rotation", turns, sizeof(turns) / sizeof(turns[0]), 0);
+}
+
+// ---- Background and overlay images: [0] the background, [1] the overlay, as pngRead gives them.
+
+static uint32_t* images[2];
+static int imageW[2], imageH[2];
+// The layout and options the images were read for, and whether they've changed since compose last
+// laid them out (and since the GPU last had them).
+static int imagesFor = -1;
+static bool imagesNew, imagesNewForGpu;
+
+static void readImages(void) {
+	static const char* const layoutNames[] = { "top-bottom", "bottom-top", "left-right", "right-left", "top", "bottom",
+		"top-inset", "bottom-inset", "top-hybrid", "bottom-hybrid" };
+	static const char* const kinds[2] = { "background", "overlay" };
+	bool const wanted[2] = { optionIs(environ_cb, "arq_nds_background", "enabled"), optionIs(environ_cb, "arq_nds_overlay", "enabled") };
+	int const key = layout * 4 + wanted[0] + wanted[1] * 2;
+	if (key == imagesFor) {
+		return;
+	}
+	imagesFor = key;
+	imagesNew = imagesNewForGpu = true;
+	const char* system = NULL;
+	if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system)) {
+		system = NULL;
+	}
+	for (int i = 0; i < 2; ++i) {
+		free(images[i]);
+		images[i] = NULL;
+		if (!wanted[i] || !system) {
+			continue;
+		}
+		char path[4096];
+		snprintf(path, sizeof(path), "%s/arqNDS/%s-%s.png", system, kinds[i], layoutNames[layout]);
+		images[i] = pngRead(path, &imageW[i], &imageH[i]);
+		if (!images[i]) {
+			snprintf(path, sizeof(path), "%s/arqNDS/%s.png", system, kinds[i]);
+			images[i] = pngRead(path, &imageW[i], &imageH[i]);
+		}
+		if (!images[i] && log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: no %s image: %s/arqNDS/%s.png or %s-%s.png, 8 bits a channel, not interlaced\n", kinds[i], system, kinds[i],
+			       kinds[i], layoutNames[layout]);
+		}
+	}
 }
 
 static unsigned shownW(void) {
@@ -725,49 +801,36 @@ static void arrange(void) {
 	*first = (struct Place) { 0, 0, true, 1 };
 	*second = (struct Place) { 0, 0, true, 1 };
 	copyAt = (struct Place) { 0, 0, false, 1 };
+	int const Z = largeZoom;
 	switch (layout) {
 	case L_TOP_HYBRID:
 	case L_BOTTOM_HYBRID: {
-		// One screen at twice the size, and a column beside it with both at the console's.
+		// One screen at Z times the size, and a column beside it with both at the console's, each in the
+		// middle of its half.
 		struct Place* large = layout == L_TOP_HYBRID ? first : second;
 		struct Place* small = layout == L_TOP_HYBRID ? second : first;
 		bool const largeIsTop = large == &topAt;
-		large->zoom = 2;
-		*small = (struct Place) { 2 * NDS_WIDTH, largeIsTop ? NDS_HEIGHT : 0, true, 1 };
-		copyAt = (struct Place) { 2 * NDS_WIDTH, largeIsTop ? 0 : NDS_HEIGHT, true, 1 };
+		int const half = NDS_HEIGHT * Z / 2, inHalf = (half - NDS_HEIGHT) / 2;
+		large->zoom = Z;
+		*small = (struct Place) { Z * NDS_WIDTH, (largeIsTop ? half : 0) + inHalf, true, 1 };
+		copyAt = (struct Place) { Z * NDS_WIDTH, (largeIsTop ? 0 : half) + inHalf, true, 1 };
 		copyIsTop = largeIsTop;
-		outW = 3 * NDS_WIDTH;
-		outH = 2 * NDS_HEIGHT;
+		outW = (unsigned) (Z + 1) * NDS_WIDTH;
+		outH = (unsigned) Z * NDS_HEIGHT;
 		break;
 	}
 	case L_TOP_INSET:
 	case L_BOTTOM_INSET: {
-		// One screen at twice the size, the other at the console's in its lower right corner.
+		// One screen at Z times the size, the other at the console's in its lower right corner.
 		struct Place* large = layout == L_TOP_INSET ? first : second;
 		struct Place* small = layout == L_TOP_INSET ? second : first;
-		large->zoom = 2;
-		small->x = NDS_WIDTH;
-		small->y = NDS_HEIGHT;
-		outW = 2 * NDS_WIDTH;
-		outH = 2 * NDS_HEIGHT;
+		large->zoom = Z;
+		small->x = (Z - 1) * NDS_WIDTH;
+		small->y = (Z - 1) * NDS_HEIGHT;
+		outW = (unsigned) Z * NDS_WIDTH;
+		outH = (unsigned) Z * NDS_HEIGHT;
 		break;
 	}
-	case L_BOTTOM_TOP:
-		second->y = 0;
-		first->y = NDS_HEIGHT + gap;
-		outW = NDS_WIDTH;
-		outH = 2 * NDS_HEIGHT + gap;
-		break;
-	case L_LEFT_RIGHT:
-		second->x = NDS_WIDTH + gap;
-		outW = 2 * NDS_WIDTH + gap;
-		outH = NDS_HEIGHT;
-		break;
-	case L_RIGHT_LEFT:
-		first->x = NDS_WIDTH + gap;
-		outW = 2 * NDS_WIDTH + gap;
-		outH = NDS_HEIGHT;
-		break;
 	case L_TOP:
 		second->shown = false;
 		outW = NDS_WIDTH;
@@ -778,11 +841,35 @@ static void arrange(void) {
 		outW = NDS_WIDTH;
 		outH = NDS_HEIGHT;
 		break;
-	default:
-		second->y = NDS_HEIGHT + gap;
-		outW = NDS_WIDTH;
-		outH = 2 * NDS_HEIGHT + gap;
+	default: {
+		// One screen over the other, or side by side: Screen Sizes makes one of them (the first shown, or
+		// the second; L2 swaps them) Z times the size, the other in the middle of the space beside it.
+		if (sizes) {
+			(sizes == 1 ? first : second)->zoom = Z;
+		}
+		// before is the screen above or on the left.
+		bool const sideBySide = layout == L_LEFT_RIGHT || layout == L_RIGHT_LEFT;
+		struct Place* before = layout == L_BOTTOM_TOP || layout == L_RIGHT_LEFT ? second : first;
+		struct Place* after = before == first ? second : first;
+		int const w1 = NDS_WIDTH * before->zoom, h1 = NDS_HEIGHT * before->zoom;
+		int const w2 = NDS_WIDTH * after->zoom, h2 = NDS_HEIGHT * after->zoom;
+		if (sideBySide) {
+			int const h = h1 > h2 ? h1 : h2;
+			before->y = (h - h1) / 2;
+			after->x = w1 + gap;
+			after->y = (h - h2) / 2;
+			outW = (unsigned) (w1 + gap + w2);
+			outH = (unsigned) h;
+		} else {
+			int const w = w1 > w2 ? w1 : w2;
+			before->x = (w - w1) / 2;
+			after->x = (w - w2) / 2;
+			after->y = h1 + gap;
+			outW = (unsigned) w;
+			outH = (unsigned) (h1 + gap + h2);
+		}
 		break;
+	}
 	}
 	// The Picture Shape: black space on two sides, the screens in the middle.
 	// The shape is the turned picture's, so the layout's is the other way round when it turns a quarter.
@@ -981,6 +1068,16 @@ static void present(void) {
 				}
 			}
 		}
+		static struct Gpu* imagesOn;
+		if (imagesOn != gpu || imagesNewForGpu) {
+			for (int i = 0; i < 2; ++i) {
+				if (!gpuSetImage(gpu, i, images[i], imageW[i], imageH[i]) && log_cb) {
+					log_cb(RETRO_LOG_WARN, "arqNDS: the GPU can't take the %s image\n", i ? "overlay" : "background");
+				}
+			}
+			imagesOn = gpu;
+			imagesNewForGpu = false;
+		}
 		int const top[3] = { topAt.shown ? topAt.x : -1, topAt.y, topAt.zoom };
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
 		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
@@ -1024,19 +1121,124 @@ bool arqNdsScreenParts(float firstPart[4], float secondPart[4]) {
 	return true;
 }
 
+// An image's pixel for the layout's pixel (x, y), the image stretched over the picture as shown
+// (bilinear, alpha included).
+static uint32_t imageAt(int which, int x, int y) {
+	unsigned const sw = shownW(), sh = shownH();
+	int const u = rotation == 1 ? (int) outH - 1 - y : rotation == 2 ? (int) outW - 1 - x : rotation == 3 ? y : x;
+	int const v = rotation == 1 ? x : rotation == 2 ? (int) outH - 1 - y : rotation == 3 ? (int) outW - 1 - x : y;
+	int const w = imageW[which], h = imageH[which];
+	// The pixel's middle on the image, in 1/256 pixels.
+	long fx = ((long) (2 * u + 1) * w * 128) / (long) sw - 128, fy = ((long) (2 * v + 1) * h * 128) / (long) sh - 128;
+	fx = fx < 0 ? 0 : fx;
+	fy = fy < 0 ? 0 : fy;
+	int const x0 = (int) (fx >> 8), y0 = (int) (fy >> 8);
+	int const x1 = x0 + 1 < w ? x0 + 1 : w - 1, y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+	unsigned const ax = (unsigned) (fx & 255), ay = (unsigned) (fy & 255);
+	const uint32_t* const p = images[which];
+	uint32_t const c00 = p[(size_t) y0 * w + x0], c10 = p[(size_t) y0 * w + x1], c01 = p[(size_t) y1 * w + x0], c11 = p[(size_t) y1 * w + x1];
+	uint32_t result = 0;
+	for (int shift = 0; shift < 32; shift += 8) {
+		unsigned const top = ((c00 >> shift & 255) * (256 - ax) + (c10 >> shift & 255) * ax) >> 8;
+		unsigned const bottom = ((c01 >> shift & 255) * (256 - ax) + (c11 >> shift & 255) * ax) >> 8;
+		result |= ((top * (256 - ay) + bottom * ay) >> 8) << shift;
+	}
+	return result;
+}
+
+static uint32_t blendOver(uint32_t below, uint32_t over) {
+	unsigned const a = over >> 24;
+	uint32_t result = 0;
+	for (int shift = 0; shift < 24; shift += 8) {
+		unsigned const c = ((over >> shift & 255) * a + (below >> shift & 255) * (255 - a) + 127) / 255;
+		result |= c << shift;
+	}
+	return result;
+}
+
+// The overlay at the layout's resolution, and the runs of it over the screens, which go over them each
+// frame (a run: row, first pixel, pixel after the last).
+static uint32_t overlayLaid[OUT_MAX_W * OUT_MAX_H];
+static struct OverlayRun {
+	uint16_t y, x0, x1;
+} * overlayRuns;
+static size_t overlayRunCount, overlayRunCapacity;
+
+static bool showsScreen(int x, int y) {
+	int sx, sy;
+	return onScreen(&topAt, &bottomAt, x, y, &sx, &sy) || onScreen(&bottomAt, &topAt, x, y, &sx, &sy) ||
+	       (copyAt.shown && x >= copyAt.x && y >= copyAt.y && x < copyAt.x + NDS_WIDTH && y < copyAt.y + NDS_HEIGHT);
+}
+
+// The space around the screens: black, or the background image, with the overlay image over it (with
+// the Vulkan and OpenGL renderers, the GPU draws both, at their own resolution).
+static void layOutImages(bool onGpu) {
+	bool const background = images[0] && !onGpu, overlay = images[1] && !onGpu;
+	overlayRunCount = 0;
+	for (int y = 0; y < (int) outH; ++y) {
+		uint32_t* row = out + (size_t) y * outW;
+		for (int x = 0; x < (int) outW; ++x) {
+			row[x] = background ? imageAt(0, x, y) & 0xFFFFFFu : 0;
+		}
+		if (!overlay) {
+			continue;
+		}
+		uint32_t* laid = overlayLaid + (size_t) y * outW;
+		int runStart = -1;
+		for (int x = 0; x <= (int) outW; ++x) {
+			bool inRun = false;
+			if (x < (int) outW) {
+				laid[x] = imageAt(1, x, y);
+				bool const screen = showsScreen(x, y);
+				if (!screen) {
+					row[x] = blendOver(row[x], laid[x]);
+				}
+				inRun = screen && (laid[x] >> 24);
+			}
+			if (inRun && runStart < 0) {
+				runStart = x;
+			} else if (!inRun && runStart >= 0) {
+				if (overlayRunCount == overlayRunCapacity) {
+					size_t const more = overlayRunCapacity ? overlayRunCapacity * 2 : 1024;
+					struct OverlayRun* grown = realloc(overlayRuns, more * sizeof(*grown));
+					if (!grown) {
+						return;
+					}
+					overlayRuns = grown;
+					overlayRunCapacity = more;
+				}
+				overlayRuns[overlayRunCount++] = (struct OverlayRun) { (uint16_t) y, (uint16_t) runStart, (uint16_t) x };
+				runStart = -1;
+			}
+		}
+	}
+}
+
 static void compose(void) {
-	// The gap is cleared when the layout changes; the screens cover the rest each frame.
+	// The space around the screens is laid out when the layout changes; the screens cover the rest each
+	// frame.
+#ifdef ARQ_NDS_GPU
+	bool const onGpu = gpu != NULL;
+#else
+	bool const onGpu = false;
+#endif
 	static unsigned clearedW, clearedH;
-	static int clearedLayout = -1, clearedGap, clearedShape;
-	static bool clearedSwap;
-	if (layout != clearedLayout || gap != clearedGap || swapped != clearedSwap || outW != clearedW || outH != clearedH || shapeW * 100 + shapeH != clearedShape) {
-		memset(out, 0, (size_t) outW * outH * sizeof(uint32_t));
+	static int clearedLayout = -1, clearedGap, clearedShape, clearedSizes, clearedZoom, clearedRotation;
+	static bool clearedSwap, clearedOnGpu;
+	if (layout != clearedLayout || gap != clearedGap || swapped != clearedSwap || outW != clearedW || outH != clearedH || shapeW * 100 + shapeH != clearedShape ||
+	    sizes != clearedSizes || largeZoom != clearedZoom || rotation != clearedRotation || onGpu != clearedOnGpu || imagesNew) {
+		layOutImages(onGpu);
+		imagesNew = false;
 		clearedShape = shapeW * 100 + shapeH;
 		clearedLayout = layout;
 		clearedGap = gap;
 		clearedSwap = swapped;
 		clearedW = outW;
 		clearedH = outH;
+		clearedSizes = sizes;
+		clearedZoom = largeZoom;
+		clearedRotation = rotation;
+		clearedOnGpu = onGpu;
 	}
 	const struct {
 		const struct Place* at;
@@ -1071,6 +1273,16 @@ static void compose(void) {
 		}
 	}
 	drawCursor();
+	if (images[1] && !onGpu) {
+		for (size_t i = 0; i < overlayRunCount; ++i) {
+			struct OverlayRun const r = overlayRuns[i];
+			uint32_t* row = out + (size_t) r.y * outW;
+			const uint32_t* laid = overlayLaid + (size_t) r.y * outW;
+			for (int x = r.x0; x < r.x1; ++x) {
+				row[x] = blendOver(row[x], laid[x]);
+			}
+		}
+	}
 }
 
 // ---- Saves: files of their own in the frontend's save folder, written once the game has stopped
@@ -1468,6 +1680,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	gbaSaveWritten = slot2SaveWrites(nds);
 	saveQuiet = 0;
 	readLayout();
+	readImages();
 	swapped = false;
 	lidClosed = lidComboHeld = false;
 	arrange();
@@ -1558,6 +1771,7 @@ void retro_run(void) {
 	}
 	input_poll_cb();
 	readLayout();
+	readImages();
 	unsigned const oldW = shownW(), oldH = shownH();
 	static const struct OptionChoice smoothing[] = { { "none", SPU_INTERPOLATE_NONE }, { "linear", SPU_INTERPOLATE_LINEAR },
 		{ "cosine", SPU_INTERPOLATE_COSINE }, { "cubic", SPU_INTERPOLATE_CUBIC }, { "gaussian", SPU_INTERPOLATE_GAUSSIAN } };

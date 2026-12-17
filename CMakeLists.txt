@@ -112,7 +112,7 @@ add_executable(teaktest tools/teaktest.c)
 target_link_libraries(teaktest arq_nds)
 
 # The libretro core, with Arqulators' libretro pieces and its archive reading (games in a .zip or .7z).
-add_library(arq_nds_libretro SHARED libretro/libretro.c)
+add_library(arq_nds_libretro SHARED libretro/libretro.c libretro/png.c)
 target_link_libraries(arq_nds_libretro PRIVATE arq_nds arqulators-libretro arqulators-archive)
 if(ARQ_NDS_GPU)
 	target_link_libraries(arq_nds_libretro PRIVATE arq_nds_gpu)
@@ -129,7 +129,7 @@ if(ARQ_NDS_APP)
 		list(APPEND APP_LIBS arq_nds_gpu)
 	endif()
 	arqulators_app(arq_nds-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		SOURCES libretro/libretro.c libretro/png.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/libretro
 		LIBS ${APP_LIBS} ARCHIVE arqulators-archive VULKAN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/deps/vulkan/include)
 	set_target_properties(arq_nds-app PROPERTIES LINKER_LANGUAGE ${ARQ_NDS_LINKER_LANGUAGE})
 endif()

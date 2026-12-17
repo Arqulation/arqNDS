@@ -95,6 +95,7 @@ struct PictureConstants {
 	int32_t copy[2];
 	int32_t copyIsTop;
 	int32_t turns;
+	int32_t images;
 };
 
 // A texture in the atlas: by its parameters but the repeat and flip bits, and its palette, with the
@@ -133,6 +134,8 @@ struct Gpu {
 	// The picture's layout at the console's resolution, and video2d3dInfo's words.
 	GfxTexture* layout;
 	GfxTexture* info;
+	// The background and overlay images (gpuSetImage), or NULL.
+	GfxTexture* images[2];
 	GfxReadback* readback;
 	GfxTexture* atlas;
 	GfxTexture* fog;
@@ -590,14 +593,35 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 	gfxUploadTexture(D, G->info, 0, 0, 256, 193, info, 0);
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { target, GFX_DISCARD, false, { 0, 0, 0, 1 } } } });
 	gfxUse(D, G->picture, &(struct GfxState) { 0 });
-	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns };
+	int const images = (G->images[0] ? 1 : 0) | (G->images[1] ? 2 : 0);
+	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns, images };
 	gfxConstants(D, &pk, sizeof(pk));
 	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 1, G->info, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 2, G->frame3d[0], (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 3, G->frame3d[1], (struct GfxSampler) { 0 });
+	// Without an image, the layout stands in, unread.
+	for (int i = 0; i < 2; ++i) {
+		gfxBindTexture(D, 4 + i, G->images[i] ? G->images[i] : G->layout, (struct GfxSampler) { GFX_LINEAR, GFX_CLAMP, GFX_CLAMP });
+	}
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
+}
+
+bool gpuSetImage(struct Gpu* G, int which, const uint32_t* pixels, int width, int height) {
+	if (G->images[which]) {
+		gfxDestroyTexture(G->device, G->images[which]);
+		G->images[which] = NULL;
+	}
+	if (!pixels) {
+		return true;
+	}
+	G->images[which] = gfxCreateTexture(G->device, &(struct GfxTextureInfo) { width, height, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED, 1 });
+	if (!G->images[which]) {
+		return false;
+	}
+	gfxUploadTexture(G->device, G->images[which], 0, 0, width, height, pixels, 0);
+	return true;
 }
 
 int gpuScale(const struct Gpu* G) {
@@ -663,7 +687,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSiz
 	                                                             .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                             .constantBytes = sizeof(struct FinishConstants), .name = "arqNDS edges and fog" });
 	G->picture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(picture_vert), .fragment = GFX_CODE(picture_frag),
-	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                              .constantBytes = sizeof(struct PictureConstants), .name = "arqNDS picture" });
 	G->state = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RG32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED | GFX_TEXTURE_FETCHED);
 	G->depth = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_DEPTH, GFX_TEXTURE_TARGET);
@@ -712,7 +736,7 @@ void gpuDestroy(struct Gpu* G) {
 		        (double) G->drawTime / 1e6 / (double) G->frames, (double) G->waitTime / 1e6 / (double) G->frames,
 		        (double) G->polygonCount / (double) G->frames, (double) G->lineCount / (double) G->frames);
 	}
-	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info };
+	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info, G->images[0], G->images[1] };
 	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {
 		if (textures[i]) {
 			gfxDestroyTexture(D, textures[i]);

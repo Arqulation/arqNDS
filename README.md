@@ -138,7 +138,7 @@ game is closed.
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
-resolution, the screens' layout, the gap between them, the picture's shape and its rotation, and Texture Upscaling (Scale2x, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
+resolution, the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the
 microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, Shared Controls under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
@@ -146,12 +146,21 @@ them in its system settings too. Frame skipping leaves frames undrawn (Auto when
 run short, or one to three after each frame drawn) and nothing else: the game runs exactly as it would,
 and the frames drawn are the same.
 
-The layouts put the screens one over the other, side by side, one alone, or one at twice the size with
-the other in its lower right corner, or Hybrid: one at twice the size with both beside it at the
-console's (L2 swaps them). Picture Shape adds black space around them to make
+The layouts put the screens one over the other, side by side, one alone, or one large with
+the other in its lower right corner, or Hybrid: one large with both beside it at the
+console's (L2 swaps them). Screen Sizes makes one of two stacked or side-by-side screens the large
+one, and Large Screen Size makes the large screen twice or three times the console's size. Picture
+Shape adds space around them to make
 the picture 4:3, 16:9, 3:2 or 1:1, for frontends that stretch the picture to fill a display of that
 shape. Screen Rotation turns the whole picture a quarter either way or upside down, for games held
 sideways like a book; touches and the stick's cursor turn with it.
+
+Background Image and Overlay Image put PNG pictures behind the screens (in the space around them) and
+over everything (a bezel or a frame, with transparent parts), stretched over the picture as shown:
+`background.png` and `overlay.png` in the `arqNDS` folder of the frontend's system folder, or
+`background-LAYOUT.png` and `overlay-LAYOUT.png` for one layout (`top-bottom`, `left-right`,
+`top-hybrid` and so on, as the options file names them). The Vulkan and OpenGL renderers draw them at
+their own resolution.
 
 The Renderer is Software by default: the 3D drawn on the CPU at the console's resolution. Vulkan and
 OpenGL (or Auto, the frontend's own) draw the 3D on the GPU at 1 to 8 times that (Resolution), and the

@@ -44,7 +44,7 @@ int gpuScale(const struct Gpu* gpu);
 bool gpuSetTextureScale(struct Gpu* gpu, int factor);
 
 // The largest layout gpuPicture takes, at the console's resolution.
-enum { GPU_LAYOUT_MAX_W = 864, GPU_LAYOUT_MAX_H = 1368 };
+enum { GPU_LAYOUT_MAX_W = 1368, GPU_LAYOUT_MAX_H = 1368 };
 
 // Draws the picture into target, scale times width by height: layout is the screens as laid out at the
 // console's resolution (0xFFRRGGBB, width a row), info video2d3dInfo's words (video.h), and top and bottom
@@ -53,6 +53,10 @@ enum { GPU_LAYOUT_MAX_W = 864, GPU_LAYOUT_MAX_H = 1368 };
 // (x below 0 for none; then 1 for the top screen, 0 for the bottom); and turns, the quarter turns
 // clockwise the picture is given (the target the other way round for an odd count). The 3D frames at the render's resolution are
 // drawn from the first call on, so the first picture has the console's.
+// The background image (which 0), behind the screens in the space around them, or the overlay image
+// (which 1), over everything: width by height 0xAARRGGBB words stretched over the picture as shown, or
+// NULL for none. False when the texture can't be made (then there's none).
+bool gpuSetImage(struct Gpu* gpu, int which, const uint32_t* pixels, int width, int height);
 void gpuPicture(struct Gpu* gpu, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256], const int top[3],
                 const int bottom[3], const int copy[3], int turns);
 
