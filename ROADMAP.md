@@ -37,12 +37,15 @@ registers and the firmware's tables (the frames of another channel aren't heard)
 sense with a backoff, half duplex, the receive counters and W_CMD_STAT, and WEP; copies on other
 machines over TCP with looser timing; and Together, a second console in the same run (the core loads
 a second copy of itself; ndsrun starts two processes and merges their logs). Two copies of a kart
-game join and reach its game select, on one machine, in one run and over TCP. DS Download Play
-works: a console started at its menu downloads the kart game's multiplayer program from a host,
-boots it, and both reach its game select. It needed a CPU fix, not a wifi one: a halt entered with
-an enabled interrupt already requested ended only at the next interrupt, so the downloading
-console's wifi driver, which halts with IRQs off in CPSR, missed its reply slots and gave up.
-Left: Windows.
+game join and reach its game select on one machine, in one run, and over TCP between two handhelds
+on a network with a 40 ms round trip (in RetroArch too, for Together). DS Download Play works for
+three games: a console started at its menu downloads the game's multiplayer program from a host,
+boots it, and both reach the game's next screen. It took a CPU fix (a halt entered with an enabled
+interrupt already requested ended only at the next one, so the downloading console's wifi driver
+missed its reply slots) and a radio one (a transfer software started at once after a frame it took
+went out over the chip's own acknowledgement). Over TCP, two copies could each wait for the other's
+answer to a frame and stall: a copy no longer holds back for one that is waiting on it. Left:
+Windows, which no build here makes yet.
 
 ## 11. Online wifi: done
 

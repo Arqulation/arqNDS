@@ -1017,8 +1017,10 @@ static bool audible(const struct NDS* nds, int on) {
 // The time the medium is free from `when` on, for a transfer about to start: `when` if no frame this
 // copy hears is on the air then (a frame known by its start, as the link gives them), else that
 // frame's end, the DIFS (50 us) and a backoff of 0-31 slots of 20 us, the transfer waiting till then.
+// This copy's own frame counts too: the acknowledgement the chip sends a SIFS after a frame it took,
+// which software answering that frame at once would otherwise talk over.
 static int64_t mediumFree(struct NDS* nds, int64_t when) {
-	int64_t busy = when;
+	int64_t busy = air.ownEnd > when ? air.ownEnd : when;
 	for (int i = 0; i < air.count; ++i) {
 		const struct Heard* const h = &air.heard[i];
 		if (h->frame.start <= when && h->frame.end > busy && audible(nds, h->frame.channel)) {

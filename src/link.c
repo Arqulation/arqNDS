@@ -461,7 +461,9 @@ static void netWait(struct NDS* nds, int64_t t, bool barrier) {
 	int const master = wifiLinkMaster(nds);
 	netPump(0);
 	for (int i = 0; i < LINK_PEERS; ++i) {
-		if (i == link_.me) {
+		// Nor a copy waiting for this one to say it has run past its frame's answer window (owed): it
+		// can't move until this one gets there.
+		if (i == link_.me || n->owed[i]) {
 			continue;
 		}
 		int64_t const need = t - (barrier ? 0 : i == master ? cycles(LINK_SLACK) : netSlack());
@@ -477,6 +479,7 @@ static void netWait(struct NDS* nds, int64_t t, bool barrier) {
 			netBeacon();
 			if (seconds() - started > 2.0) {
 				link_.lagging[i] = true;
+				fprintf(stderr, "link: copy %d away over two seconds; going on without it\n", i);
 			}
 		}
 		if (link_.lagging[i] && n->time[i] >= need) {
@@ -773,6 +776,7 @@ void linkBarrier(struct NDS* nds, int64_t until) {
 				netBeacon();
 				if (seconds() - started > 2.0) {
 					link_.lagging[i] = true;
+					fprintf(stderr, "link: copy %d away over two seconds; going on without it\n", i);
 				}
 			}
 		}
@@ -962,6 +966,7 @@ static void waitFor(int64_t t) {
 					atomic_store_explicit(&p->active, 0, memory_order_release);
 				} else if (now - started > 2.0) {
 					link_.lagging[i] = true;
+					fprintf(stderr, "link: copy %d away over two seconds; going on without it\n", i);
 				}
 			}
 		}

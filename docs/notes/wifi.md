@@ -43,6 +43,14 @@ notes only, for points GBATEK leaves open; none of its code is copied.
 - The firmware's download tool halts with IRQs off in CPSR between replies. Waking is a level
   (IE & IF), so a halt entered with one already requested ends at once; arqNDS halted anyway, slept
   through the next reply slots, and the tool lost track of its buffers. Fixed for both CPUs.
+- A host that answers a frame at once (an authentication request, in a puzzle game's and a
+  platformer's Download Play) started its answer while its own acknowledgement of that frame was
+  still on the air; the downloading console heard both collide, eight times, and gave up. Carrier
+  sense now counts this copy's own frame as well as those it hears.
+- Over TCP, a copy waiting for another to run past its frame, and that other copy holding back until
+  the first caught up to its time, waited on each other for two seconds, after which each went on
+  without the other (the link now prints when it gives up on a copy). A copy no longer holds back for
+  one that is waiting on it to run past its frame (owed).
 
 ## Checked
 
