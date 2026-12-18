@@ -880,6 +880,17 @@ static uint8_t saveTransfer(struct Cart* cart, uint8_t value, uint32_t pc) {
 		cart->pendingCount = 0;
 	}
 	if (cart->saveType != SAVE_UNKNOWN) {
+		// 0Ah and 0Bh, the write and read of the upper 256 bytes, are only the 0.5K EEPROM's. Some
+		// libraries read a first data byte from the command's own code, so a 0.5K EEPROM's first
+		// read can look like a 16-bit address; a game that then sends one of them has the small
+		// chip, taken as that while nothing has been written to the chip or loaded into it.
+		if (cart->saveStep == 0 && (value == 0x0A || value == 0x0B) && cart->saveType == SAVE_EEPROM && !cart->saveFixed &&
+		    cart->saveWrites == 0) {
+			uint8_t const status = cart->saveStatus;
+			saveSetType(cart, SAVE_EEPROM_TINY);
+			cart->saveStatus = status;
+			cart->saveUsed = 0;
+		}
 		return saveByte(cart, value);
 	}
 	// Only FLASH answers RDID ("DS Cartridge Backup", Detection): a game that asks for the ID first
