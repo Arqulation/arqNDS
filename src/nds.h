@@ -568,6 +568,13 @@ bool ndsIrqLine7(const struct NDS*);
 // IE & IF on the ARM7, whatever IME says (what ends HALTCNT's wait).
 bool ndsIrqPending7(const struct NDS*);
 
+// The ARM7's Sleep (HALTCNT C0h) stops the main clock, so the ARM9 stops with it until the wake
+// interrupt. A game that closes the lid has the ARM9 wait there for the ARM7; run on, it would go on
+// to its waking code with the ARM7 still asleep, get no answer to its power requests and give up.
+static inline bool ndsAsleep(const struct NDS* nds) {
+	return nds->arm7.halted && nds->haltControl == 0xC0;
+}
+
 // A write to a code page: the blocks compiled from it go (Fast mode).
 static inline void ndsCodeWritten(struct NDS* nds, int page, uint32_t offset) {
 	if (nds->codePages[page]) {

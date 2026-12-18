@@ -719,6 +719,10 @@ void arm9PowerOn(struct NDS* nds) {
 }
 
 void arm9Run(struct NDS* nds, int64_t until) {
+	if (ndsAsleep(nds)) {
+		nds->arm9.time = until;
+		return;
+	}
 	if (nds->jit) {
 		jitRun(nds, 9, until);
 		return;

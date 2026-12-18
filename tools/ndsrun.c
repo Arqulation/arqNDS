@@ -58,6 +58,7 @@
 //                          does before it is sent the host's state
 //   --language N           the firmware's language (0 Japanese ... 6 Chinese; -1, the default, auto)
 //   --blow "F:N,..."       noise into the microphone from frame F for N frames, as when blowing into it
+//   --lid "F:N,..."        the lid closed from frame F for N frames
 //   --rumble               a Rumble Pak in the GBA slot; how often its motor switched is printed at the end
 //   --sd FILE              the SD card for homebrew with a DLDI stub, made blank if there is none
 //   --sunlight N           the light (0-10) on the solar sensor of a GBA cartridge (--gba) that has one
@@ -264,7 +265,7 @@ static void movieDone(void) {
 // Options each copy has for itself (and the number of values each takes); the rest both share.
 static int ownOption(const char* option) {
 	static const struct { const char* name; int values; } own[] = {
-		{ "--keys", 1 }, { "--touch", 1 }, { "--blow", 1 }, { "--record", 1 }, { "--play", 1 }, { "--gdb", 1 },
+		{ "--keys", 1 }, { "--touch", 1 }, { "--blow", 1 }, { "--lid", 1 }, { "--record", 1 }, { "--play", 1 }, { "--gdb", 1 },
 		{ "--lua", 1 }, { "--save", 1 }, { "--save-nand", 1 }, { "--save-private", 1 }, { "--save-state", 2 },
 		{ "--load-state", 1 }, { "--load-after", 1 }, { "--wav", 1 }, { "--dump9", 3 }, { "--dump7", 3 },
 		{ "--power-on", 0 }, { "--game", 1 }, { "--camera", 2 },
@@ -479,6 +480,7 @@ int main(int argc, char** argv) {
 	const char* keys = NULL;
 	const char* touch = NULL;
 	const char* blow = NULL;
+	const char* lid = NULL;
 	bool hash = false, status = false, fast = false, rumble = false, timing = false;
 	int interpolation = 0;
 	const char* gbaFile = NULL;
@@ -527,6 +529,8 @@ int main(int argc, char** argv) {
 			keys = addToList(keys, argv[++i]);
 		} else if (!strcmp(argv[i], "--blow") && i + 1 < argc) {
 			blow = addToList(blow, argv[++i]);
+		} else if (!strcmp(argv[i], "--lid") && i + 1 < argc) {
+			lid = addToList(lid, argv[++i]);
 		} else if (!strcmp(argv[i], "--touch") && i + 1 < argc) {
 			touch = addToList(touch, argv[++i]);
 		} else if ((!strcmp(argv[i], "--dump9") || !strcmp(argv[i], "--dump7")) && i + 3 < argc) {
@@ -917,6 +921,18 @@ int main(int argc, char** argv) {
 			}
 		}
 		ndsSetTouch(nds, touching, tx, ty);
+		bool closed = false;
+		for (const char* p = lid; p && *p;) {
+			long start = strtol(p, (char**) &p, 10);
+			long len = strtol(p + 1, (char**) &p, 10);
+			closed |= f >= start && f < start + len;
+			if (*p == ',') {
+				++p;
+			}
+		}
+		if (lid) {
+			ndsSetLid(nds, closed);
+		}
 		bool blowing = false;
 		for (const char* p = blow; p && *p;) {
 			long start = strtol(p, (char**) &p, 10);
