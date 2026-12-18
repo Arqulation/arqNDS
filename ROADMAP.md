@@ -75,11 +75,16 @@ Lua 5.4.7 vendored in deps/lua; src/script.c gives memory, input, per-frame call
 over the screens. Checked: a script's key presses hash the same as ndsrun's --keys, a movie
 recorded from them plays back the same, and its drawing shows in pictures but not in hashes.
 
-## 12. Release: not started
+## 12. Release: under way
 
-- Run the whole game set and fix what turns up.
-- Bring the README's "Not there yet" list up to date.
-- Package 1.0 the way arqGBA 2.2 was done.
+- Run the whole game set and fix what turns up: done. One version of every title, 855 games for
+  4800 frames each on 64-bit ARM: none crashed, and every one that ended on a still picture was a
+  menu waiting for input. One save fault turned up (a 0.5K EEPROM whose first read looked like a
+  16-bit address, so the game said its save couldn't be written), now fixed; a second run of the set
+  gave the same frames for every other title.
+- Bring the README's "Not there yet" list up to date: done.
+- Added on the way: up to four touch buttons, and Left Stick as D-Pad (on by default).
+- Package 1.0 the way arqGBA 2.5 was done.
 
 ## Smaller gaps: done
 

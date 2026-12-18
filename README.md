@@ -24,8 +24,9 @@ plainly.
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Linked copies (local wireless, below) hear each other's frames on the channel the RF chip is set to, one frame at a time (frames over each other collide, a copy hears nothing while it sends, and it waits for a busy channel); unicast frames are acknowledged, multiplay commands get their replies, WEP frames are encrypted with the keys in the chip's RAM, and the receive counters count |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: local wireless on Windows, online
-play for DSi titles in DSi mode, the DSi's newer wifi and the DSP's microphone input.
+Not there yet: local wireless, online play and the debugger on Windows; online play for DSi titles in
+DSi mode; the DSi's newer wifi; and the DSP's microphone input. Online play has been checked as far
+as logging in to a community server, not yet in a match against other players.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -33,12 +34,13 @@ deterministic, and a state saved in one loads in the other.
 
 ## Status
 
-Checked on x86-64 Linux with `ndsrun`, in Fast mode unless said otherwise. A run presses Start and A
-and touches the bottom screen on a fixed schedule; a game counts as running when both screens keep
-changing.
+Checked with `ndsrun`, in Fast mode unless said otherwise, on x86-64 Linux and on 64-bit ARM
+handhelds. A run presses Start and A and touches the bottom screen on a fixed schedule; a game counts
+as running when both screens keep changing.
 
 | What | How many | Result |
 |---|---|---|
+| The whole set: one version of every title (USA first, no betas or demos), DSi titles in DSi mode | 855, 4800 frames each, on 64-bit ARM | None crash or stop the CPUs. 708 keep changing to the end. The other 147 end on a still picture, and each one was looked at: all are menus waiting for input the schedule doesn't give (names, languages, profiles and save slots, a Host or Join choice, an OK to touch), and two want the Guitar Grip. One game that couldn't save was found this way and fixed; a second run of the set after the fix gave the same frames for every other title |
 | DS game cards, a fixed sample of the set | 150, 1500 frames each | 133 running; 12 on a menu waiting for input the schedule doesn't give; 3 still on their opening screens at the end (they run when given longer or other input); 2 quit when their wireless mode started, and now host or search as they should |
 | DSi game cards (DSi only) | 13 | 11 running, 2 waiting on the DSP |
 | DSi-enhanced game cards on the DSi console (Console for DSi-Enhanced Games) | 7 | 6 running, 1 waiting on the DSP |
@@ -212,6 +214,12 @@ local play, DS Download Play and the firmware's chat program, up to four:
   multiplay slave stays behind its master, and a copy waiting for replies or an acknowledgement waits
   until the others have heard its frame and run past that time. A frame that comes late is judged by
   the radio's state when it came. Each multiplay exchange costs a round trip, so a local network suits it best.
+
+Checked: DS Download Play sends three games' multiplayer programs from a host to a console started
+at its menu, which boots them, and both reach the game's next screen. Two copies of a kart game join
+and reach its game select on one machine, together in one run (in RetroArch too), and over the
+network between two handhelds with a 40 ms round trip. The firmware's chat program works between two
+copies.
 
 While it's on, states can't be loaded, so run-ahead is off. Copies started from the same firmware get
 different MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md` says what it is built
