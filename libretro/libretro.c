@@ -211,6 +211,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The right stick moves a cursor over the bottom screen, and R2 or R3 touches where it points. A mouse or "
 		"a touchscreen touches too, whatever this is.",
 		NULL, "input", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
+	{ "arq_nds_left_stick_dpad", "Left Stick as D-Pad", NULL,
+		"The left stick presses the D-pad too, unless it turns the Paddle in the GBA slot. Off: the game ignores "
+		"the left stick, except for the Paddle.",
+		NULL, "input", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
 	{ "arq_nds_mic", "Microphone", NULL,
 		"What the console's microphone hears. Holding L3 blows into it, for games that ask for a breath. Host "
 		"Microphone also passes on the frontend's microphone, for games that listen for words or sounds.",
@@ -395,6 +399,8 @@ static bool skipAfter(int run) {
 
 // The GBA slot, as the option has it; a GBA cartridge is <game>.gba beside the game.
 static bool guitar, paddle, piano;
+// Left Stick as D-Pad (on until the option says otherwise).
+static bool stickDpad = true;
 static char gbaPath[4096];
 static char gbaSavePath[4096];
 
@@ -2052,10 +2058,10 @@ static uint8_t* readGame(const char* path, size_t* size) {
 // with Analog is the same pad, for RetroArch's netplay, which carries the sticks only for that.
 static void describeInput(void) {
 #define D(id, text) { port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_##id, text }
-	enum { EACH = 19 };
+	enum { EACH = 20 };
 	static struct retro_input_descriptor pads[PLAYERS_MOST * EACH + 1];
-	// The left stick's x only with the Paddle.
-	unsigned const used = paddle ? EACH : EACH - 1;
+	// The left stick is the Paddle's when it's in, else the D-pad's with Left Stick as D-Pad.
+	unsigned const used = paddle ? EACH - 1 : stickDpad ? EACH : EACH - 2;
 	for (unsigned port = 0; port < PLAYERS_MOST; ++port) {
 		struct retro_input_descriptor const each[EACH] = {
 			D(UP, "Up"), D(DOWN, "Down"), D(LEFT, "Left"), D(RIGHT, "Right"), D(A, "A"), D(B, "B"), D(X, "X"), D(Y, "Y"),
@@ -2064,7 +2070,8 @@ static void describeInput(void) {
 			D(R3, "Touch at the Cursor"), D(L3, "Blow into the Microphone"),
 			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Cursor X" },
 			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Cursor Y" },
-			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, "Paddle" },
+			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, paddle ? "Paddle" : "D-Pad Left / D-Pad Right" },
+			{ port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y, "D-Pad Up / D-Pad Down" },
 		};
 		memcpy(pads + port * used, each, used * sizeof(each[0]));
 	}
@@ -2598,6 +2605,11 @@ void retro_run(void) {
 	spuSetInterpolation(nds, optionChoice(environ_cb, "arq_nds_interpolation", smoothing, sizeof(smoothing) / sizeof(smoothing[0]), SPU_INTERPOLATE_NONE));
 	players = optionIs(environ_cb, "arq_nds_shared_controls", "everyone") ? PLAYERS_MOST : 1;
 	readTouchButtons();
+	bool const wantStick = !optionIs(environ_cb, "arq_nds_left_stick_dpad", "disabled");
+	if (wantStick != stickDpad) {
+		stickDpad = wantStick;
+		describeInput();
+	}
 	localWireless();
 	online();
 	debugger();
@@ -2624,6 +2636,15 @@ void retro_run(void) {
 	for (int i = 0; i < keyCount; ++i) {
 		if (held(keyIds[i])) {
 			keys &= (uint16_t) ~(1u << i);
+		}
+	}
+	// Left Stick as D-Pad, unless the stick turns the Paddle: past half way presses that way.
+	if (stickDpad && !paddle) {
+		for (unsigned port = 0; port < players; ++port) {
+			int const x = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X);
+			int const y = input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y);
+			// Right, Left, Up and Down are KEYINPUT bits 4 to 7.
+			keys &= (uint16_t) ~((x > 0x4000 ? 1u << 4 : 0) | (x < -0x4000 ? 1u << 5 : 0) | (y < -0x4000 ? 1u << 6 : 0) | (y > 0x4000 ? 1u << 7 : 0));
 		}
 	}
 	if (guitar) {
