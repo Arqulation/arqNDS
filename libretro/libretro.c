@@ -570,6 +570,8 @@ static void feedMicrophone(bool blowing) {
 
 // How many times the console's resolution the picture is (1 with the software renderer)
 static int scale = 1;
+// Set when the scale changed after the frontend was told the geometry (a GPU renderer that couldn't start).
+static bool geometryAgain;
 #ifdef ARQ_NDS_GPU
 static struct retro_hw_render_callback hw;
 static const struct retro_hw_render_interface_vulkan* vulkan;
@@ -615,10 +617,17 @@ static void gpuStart(GfxDevice* made, const char* error) {
 		if (log_cb) {
 			log_cb(RETRO_LOG_ERROR, "arqNDS: GPU renderer: %s; the software renderer draws\n", made ? why : error);
 		}
-		if (made) {
-			gfxDestroy(made);
+		// The software renderer's picture is at the console's resolution. With Vulkan the frontend shows
+		// only the images handed to it, so the device stays to hand it that picture (softwareShow).
+		if (scale != 1) {
+			scale = 1;
+			geometryAgain = true;
 		}
-		device = NULL;
+		if (made && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+			gfxDestroy(made);
+			made = NULL;
+		}
+		device = made;
 		return;
 	}
 	// Texture Upscaling, read when the game starts as the resolution is.
@@ -1595,6 +1604,30 @@ static bool pairPresent(const uint32_t* pixels, unsigned w, unsigned h) {
 }
 #endif
 
+// The software renderer's picture where the frontend's Vulkan device is there but the GPU renderer
+// couldn't start on it: the frontend shows only the images set_image hands it, so the picture goes into
+// one of them.
+static bool softwareShow(const uint32_t* pixels, unsigned w, unsigned h) {
+#ifdef ARQ_NDS_GPU
+	if (gpu || !device || hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+		return false;
+	}
+	GfxTexture* const picture = gfxVkPicture(device, (int) w, (int) h, GFX_FORMAT_BGRA8);
+	if (!picture) {
+		return false;
+	}
+	gfxUploadTexture(device, picture, 0, 0, (int) w, (int) h, pixels, w * sizeof(uint32_t));
+	gfxVkShow(device, picture);
+	video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
+	return true;
+#else
+	(void) pixels;
+	(void) w;
+	(void) h;
+	return false;
+#endif
+}
+
 static void present(void) {
 #ifdef ARQ_NDS_GPU
 	GfxTexture* target = gpu ? pictureTarget((int) shownW() * scale, (int) shownH() * scale) : NULL;
@@ -1655,7 +1688,12 @@ static void present(void) {
 				to[u] = out[(size_t) y * outW + x];
 			}
 		}
-		video_cb(turned, w, h, w * sizeof(uint32_t));
+		if (!softwareShow(turned, w, h)) {
+			video_cb(turned, w, h, w * sizeof(uint32_t));
+		}
+		return;
+	}
+	if (softwareShow(out, outW, outH)) {
 		return;
 	}
 	if (!pairPresent(out, outW, outH)) {
@@ -2621,7 +2659,8 @@ void retro_run(void) {
 	}
 	swapHeld = swap;
 	arrange();
-	if (shownW() != oldW || shownH() != oldH) {
+	if (shownW() != oldW || shownH() != oldH || geometryAgain) {
+		geometryAgain = false;
 		struct retro_game_geometry g;
 		geometry(&g);
 		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
