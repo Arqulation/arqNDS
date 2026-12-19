@@ -127,7 +127,8 @@ target_link_libraries(teaktest arq_nds)
 
 # The libretro core, with Arqulators' libretro pieces and its archive reading (games in a .zip or .7z).
 add_library(arq_nds_libretro SHARED libretro/libretro.c libretro/png.c)
-target_link_libraries(arq_nds_libretro PRIVATE arq_nds arqulators-libretro arqulators-archive)
+# libdl for the local wireless link's library (dlopen), which older glibc keeps out of libc.
+target_link_libraries(arq_nds_libretro PRIVATE arq_nds arqulators-libretro arqulators-archive ${CMAKE_DL_LIBS})
 if(ARQ_NDS_GPU)
 	target_link_libraries(arq_nds_libretro PRIVATE arq_nds_gpu)
 endif()
