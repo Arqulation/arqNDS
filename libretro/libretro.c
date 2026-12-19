@@ -224,6 +224,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"The right stick moves a cursor over the bottom screen, and R2 or R3 touches where it points. A mouse or "
 		"a touchscreen touches too, whatever this is.",
 		NULL, "input", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
+	{ "arq_nds_cursor_button", "Cursor Button", NULL,
+		"For devices without a right stick: while this button is held, the D-pad moves the cursor over the "
+		"bottom screen (faster the longer it's held), A touches where it points and Start closes or opens the "
+		"lid as L3 and R3 do. Let go and they're the game's again. The button itself does nothing else while "
+		"it's chosen here.",
+		NULL, "input", { { NULL, NULL } }, "off" },
 	{ "arq_nds_left_stick_dpad", "Left Stick as D-Pad", NULL,
 		"The left stick presses the D-pad too, unless it turns the Paddle in the GBA slot. Off: the game ignores "
 		"the left stick, except for the Paddle.",
@@ -1084,6 +1090,21 @@ static void touchButtonChoices(void) {
 		snprintf(down[i], sizeof(down[i]), "%d", i * TOUCH_STEP);
 	}
 	for (struct retro_core_option_v2_definition* d = optionDefinitions; d->key; ++d) {
+		if (!strcmp(d->key, "arq_nds_cursor_button")) {
+			// The buttons it doesn't take over while held.
+			int n = 0;
+			d->values[n].value = "off";
+			d->values[n++].label = "Off";
+			for (size_t i = 0; i < sizeof(touchButtonIds) / sizeof(touchButtonIds[0]); ++i) {
+				if (touchButtonIds[i].id != RETRO_DEVICE_ID_JOYPAD_A && touchButtonIds[i].id != RETRO_DEVICE_ID_JOYPAD_START) {
+					d->values[n].value = touchButtonIds[i].value;
+					d->values[n++].label = touchButtonIds[i].label;
+				}
+			}
+			d->values[n].value = NULL;
+			d->values[n].label = NULL;
+			continue;
+		}
 		if (strncmp(d->key, "arq_nds_touch_button_", 21)) {
 			continue;
 		}
@@ -1109,9 +1130,23 @@ static void touchButtonChoices(void) {
 	}
 }
 
-// Once a frame: which buttons touch where.
+// The Cursor Button (arq_nds_cursor_button): the RetroPad button, or -1, and whether it's held this
+// frame, which takes the D-pad, A and Start from the game.
+static int cursorButton = -1;
+static bool cursorMode;
+static bool heldRaw(unsigned id);
+
+// Once a frame: which buttons touch where, and the Cursor Button.
 static void readTouchButtons(void) {
 	touchTaken = 0;
+	const char* const cb = optionValue(environ_cb, "arq_nds_cursor_button");
+	cursorButton = -1;
+	for (size_t i = 0; cb && i < sizeof(touchButtonIds) / sizeof(touchButtonIds[0]); ++i) {
+		if (!strcmp(cb, touchButtonIds[i].value) && touchButtonIds[i].id != RETRO_DEVICE_ID_JOYPAD_A &&
+		    touchButtonIds[i].id != RETRO_DEVICE_ID_JOYPAD_START) {
+			cursorButton = (int) touchButtonIds[i].id;
+		}
+	}
 	for (int b = 0; b < TOUCH_BUTTONS; ++b) {
 		char key[40];
 		snprintf(key, sizeof(key), "arq_nds_touch_button_%d", b + 1);
@@ -1132,6 +1167,11 @@ static void readTouchButtons(void) {
 		touchButtons[b].x = tx < 0 ? 0 : tx > NDS_WIDTH - 1 ? NDS_WIDTH - 1 : tx;
 		touchButtons[b].y = ty < 0 ? 0 : ty > NDS_HEIGHT - 1 ? NDS_HEIGHT - 1 : ty;
 	}
+	if (cursorButton >= 0) {
+		// A button that's both a touch button and the Cursor Button only touches.
+		cursorButton = touchTaken & (1u << cursorButton) ? -1 : cursorButton;
+	}
+	cursorMode = cursorButton >= 0 && heldRaw((unsigned) cursorButton);
 }
 
 // Whether any player holds the button, whatever job it has.
@@ -1145,7 +1185,11 @@ static bool heldRaw(unsigned id) {
 }
 
 static bool held(unsigned id) {
-	if (touchTaken & (1u << id)) {
+	if (touchTaken & (1u << id) || (cursorButton >= 0 && id == (unsigned) cursorButton)) {
+		return false;
+	}
+	if (cursorMode && (id == RETRO_DEVICE_ID_JOYPAD_UP || id == RETRO_DEVICE_ID_JOYPAD_DOWN || id == RETRO_DEVICE_ID_JOYPAD_LEFT ||
+	                   id == RETRO_DEVICE_ID_JOYPAD_RIGHT || id == RETRO_DEVICE_ID_JOYPAD_A || id == RETRO_DEVICE_ID_JOYPAD_START)) {
 		return false;
 	}
 	for (unsigned port = 0; port < players; ++port) {
@@ -1161,6 +1205,8 @@ static bool held(unsigned id) {
 
 static int cursorX = NDS_WIDTH / 2 << 8, cursorY = NDS_HEIGHT / 2 << 8;
 static int cursorShown;
+// Frames the Cursor Button's D-pad has moved the cursor in a row, for its speed.
+static int cursorRun;
 
 // The stick's x or y as a cursor step in 1/256 pixels: up to 4 pixels a frame, nothing in the middle.
 static int stickStep(int value) {
@@ -1204,17 +1250,31 @@ static void touch(bool* touching, int* x, int* y) {
 			return;
 		}
 	}
-	if (optionIs(environ_cb, "arq_nds_cursor", "disabled")) {
+	bool const stick = !optionIs(environ_cb, "arq_nds_cursor", "disabled");
+	if (!stick && !cursorMode) {
 		cursorShown = 0;
+		cursorRun = 0;
 		return;
 	}
-	// One cursor, which every player's right stick moves.
+	// One cursor, which every player's right stick moves, and the D-pad while the Cursor Button is held:
+	// half a pixel a frame at first, up to 4 after about three quarters of a second.
 	int dx = 0, dy = 0;
-	for (unsigned port = 0; port < players; ++port) {
+	if (cursorMode) {
+		int const sx = (heldRaw(RETRO_DEVICE_ID_JOYPAD_RIGHT) ? 1 : 0) - (heldRaw(RETRO_DEVICE_ID_JOYPAD_LEFT) ? 1 : 0);
+		int const sy = (heldRaw(RETRO_DEVICE_ID_JOYPAD_DOWN) ? 1 : 0) - (heldRaw(RETRO_DEVICE_ID_JOYPAD_UP) ? 1 : 0);
+		cursorRun = sx || sy ? cursorRun + 1 : 0;
+		int const step = 128 + (cursorRun > 42 ? 42 : cursorRun) * 21;
+		dx = sx * step;
+		dy = sy * step;
+	} else {
+		cursorRun = 0;
+	}
+	for (unsigned port = 0; port < players && stick; ++port) {
 		dx += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X));
 		dy += stickStep(input_state_cb(port, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y));
 	}
-	bool const pressed = (!guitar && held(RETRO_DEVICE_ID_JOYPAD_R2)) || (held(RETRO_DEVICE_ID_JOYPAD_R3) && !lidCombo);
+	bool const pressed = (stick && ((!guitar && held(RETRO_DEVICE_ID_JOYPAD_R2)) || (held(RETRO_DEVICE_ID_JOYPAD_R3) && !lidCombo))) ||
+	                     (cursorMode && heldRaw(RETRO_DEVICE_ID_JOYPAD_A));
 	if (dx || dy || pressed) {
 		// Shown for three seconds after it last moved or touched.
 		cursorShown = 180;
@@ -2735,7 +2795,7 @@ void retro_run(void) {
 	// The lid: L3 and R3 together, which then neither blow nor touch.
 	static const struct OptionChoice lids[] = { { "toggle", 1 }, { "hold", 2 }, { "off", 0 } };
 	int const lidMode = optionChoice(environ_cb, "arq_nds_lid", lids, sizeof(lids) / sizeof(lids[0]), 1);
-	lidCombo = lidMode && held(RETRO_DEVICE_ID_JOYPAD_L3) && held(RETRO_DEVICE_ID_JOYPAD_R3);
+	lidCombo = lidMode && ((held(RETRO_DEVICE_ID_JOYPAD_L3) && held(RETRO_DEVICE_ID_JOYPAD_R3)) || (cursorMode && heldRaw(RETRO_DEVICE_ID_JOYPAD_START)));
 	if (lidMode == 1 && lidCombo && !lidComboHeld) {
 		lidClosed = !lidClosed;
 	} else if (lidMode != 1) {
@@ -2800,7 +2860,7 @@ void retro_run(void) {
 // where it is.
 struct CursorState {
 	char magic[4];
-	int32_t x, y, shown;
+	int32_t x, y, shown, run;
 };
 
 static size_t stateRoom(void) {
@@ -2819,7 +2879,7 @@ bool retro_serialize(void* data, size_t size) {
 	if (size - used < sizeof(struct CursorState)) {
 		return false;
 	}
-	struct CursorState const cursor = { { 'c', 'u', 'r', '1' }, cursorX, cursorY, cursorShown };
+	struct CursorState const cursor = { { 'c', 'u', 'r', '2' }, cursorX, cursorY, cursorShown, cursorRun };
 	memcpy((uint8_t*) data + used, &cursor, sizeof(cursor));
 	memset((uint8_t*) data + used + sizeof(cursor), 0, size - used - sizeof(cursor));
 	return true;
@@ -2835,13 +2895,17 @@ bool retro_unserialize(const void* data, size_t size) {
 		return false;
 	}
 	size_t const used = ndsStateSize(nds);
-	struct CursorState cursor;
-	if (size - used >= sizeof(cursor)) {
-		memcpy(&cursor, (const uint8_t*) data + used, sizeof(cursor));
-		if (!memcmp(cursor.magic, "cur1", 4)) {
+	// cur1, before the Cursor Button, has no run.
+	struct CursorState cursor = { { 0 }, 0, 0, 0, 0 };
+	size_t const room = size - used;
+	if (room >= sizeof(cursor) - sizeof(cursor.run)) {
+		memcpy(&cursor, (const uint8_t*) data + used, room >= sizeof(cursor) ? sizeof(cursor) : sizeof(cursor) - sizeof(cursor.run));
+		bool const two = !memcmp(cursor.magic, "cur2", 4) && room >= sizeof(cursor);
+		if (two || !memcmp(cursor.magic, "cur1", 4)) {
 			cursorX = cursor.x;
 			cursorY = cursor.y;
 			cursorShown = cursor.shown;
+			cursorRun = two ? cursor.run : 0;
 		}
 	}
 	// The lid as the state has it, so loading doesn't open or close it.
