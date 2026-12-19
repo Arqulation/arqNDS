@@ -32,8 +32,10 @@
 struct Gpu;
 
 // The renderer on a device, drawing at scale times the console's resolution (1 to 8), or NULL with the
-// reason in error.
-struct Gpu* gpuCreate(GfxDevice* device, int scale, char* error, size_t errorSize);
+// reason in error. fast: the Fast mode, which draws whole triangles with the GPU's own depth test and
+// blending, without the 3D engine's edges, fog, anti-aliasing, shadow polygons or line-by-line rules,
+// and needs no framebuffer fetch.
+struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size_t errorSize);
 void gpuDestroy(struct Gpu* gpu);
 // What gpu3dSetRenderer takes to have the renderer draw the frames.
 struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu);

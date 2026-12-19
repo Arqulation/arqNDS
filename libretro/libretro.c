@@ -146,6 +146,19 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video",
 		{ { "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }, { NULL, NULL } },
 		"2x" },
+	{ "arq_nds_gpu_mode", "GPU Renderer Mode", NULL,
+		"For the Vulkan and OpenGL renderers: Exact draws the 3D line by line as the console does, matching the "
+		"Software renderer pixel for pixel. Fast draws whole triangles with the GPU's own depth test and "
+		"blending, much faster on small GPUs, but polygon edges and texture placement differ slightly and the "
+		"console's edge outlines, fog, anti-aliasing and shadows are left out. Fast also runs on GPUs that "
+		"can't read back what they draw over. Netplay players should all pick the same. Applies when a game "
+		"next starts.",
+		NULL, "video", { { "exact", "Exact" }, { "fast", "Fast" }, { NULL, NULL } }, "exact" },
+	{ "arq_nds_anti_aliasing", "3D Anti-Aliasing", NULL,
+		"Game smooths the 3D's polygon edges where the game asks for it, as the console does. Off leaves them "
+		"stepped, which in the Vulkan and OpenGL renderers' Exact mode lets solid polygons take a much faster "
+		"path. Netplay players should all pick the same.",
+		NULL, "video", { { "game", "Game" }, { "off", "Off" }, { NULL, NULL } }, "game" },
 	{ "arq_nds_texture_upscaling", "Texture Upscaling", NULL,
 		"Makes the 3D's textures larger for the Vulkan and OpenGL renderers, so that at a higher resolution "
 		"their diagonal edges stay sharp instead of stepped: Scale2x blends nothing and keeps the textures' "
@@ -611,7 +624,8 @@ static void gpuStop(void) {
 static void gpuStart(GfxDevice* made, const char* error) {
 	char why[256] = "";
 	device = made;
-	gpu = made ? gpuCreate(made, scale, why, sizeof(why)) : NULL;
+	const char* mode = optionValue(environ_cb, "arq_nds_gpu_mode");
+	gpu = made ? gpuCreate(made, scale, mode && !strcmp(mode, "fast"), why, sizeof(why)) : NULL;
 	imagesNewForGpu = true;
 	if (!gpu) {
 		if (log_cb) {
@@ -2747,6 +2761,8 @@ void retro_run(void) {
 	}
 	bool const hidden = !(shown & 1);
 	readFrameSkip();
+	const char* aa = optionValue(environ_cb, "arq_nds_anti_aliasing");
+	gpu3dSetAntiAlias(!aa || strcmp(aa, "off"));
 	bool skip = hidden;
 	if (!hidden) {
 		skip = frameSkip && skipAfter(skipRun);

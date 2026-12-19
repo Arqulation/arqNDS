@@ -717,7 +717,7 @@ int main(int argc, char** argv) {
 		} else {
 			snprintf(error, sizeof(error), "--gpu takes vulkan or gl");
 		}
-		gpu = device ? gpuCreate(device, scale, error, sizeof(error)) : NULL;
+		gpu = device ? gpuCreate(device, scale, getenv("NDS_GPU_FAST") != NULL, error, sizeof(error)) : NULL;
 		if (!gpu) {
 			fprintf(stderr, "GPU renderer: %s\n", error);
 			return 1;

@@ -147,7 +147,7 @@ the screen swap, the microphone) is off while it is.
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
-resolution, the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, Left Stick as
+resolution and mode (Exact or Fast), 3D Anti-Aliasing (Game, or Off), the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, Left Stick as
 D-Pad, the microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, up to four touch buttons under Input: Touch Buttons, Shared Controls, Local Wireless and Online under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
@@ -179,7 +179,18 @@ edges included, so they turn smoothly; the other 2D layers have nothing between 
 show, so they stay as they are (and so does a layer with mosaic, or one whose VRAM a game rewrites
 while the screen is being drawn). The GPU has to read back the pixels it
 draws over, in order (framebuffer fetch: on OpenGL the GL_EXT_shader_framebuffer_fetch extension, on
-Vulkan rasterization order); one that can't leaves the 3D to Software.
+Vulkan rasterization order); one that can't leaves the 3D to Software, unless GPU Renderer Mode is Fast.
+
+GPU Renderer Mode is Exact by default: the 3D drawn line by line with the console's rules, the same
+pixels as Software's. Fast draws each polygon as whole triangles with the GPU's own depth test and
+blending and needs no framebuffer fetch, so it suits small GPUs: on a Snapdragon 4 Gen 2 handheld's
+Adreno 613, a 3D-heavy map that Exact draws at 37 frames a second at 1x runs at full speed, and at 2x
+about twice as fast as Exact. In exchange, polygon edges and texture positions sit a little
+differently, translucent polygons are blended the GPU's way, and edge marking, fog, anti-aliasing,
+shadow polygons, wire-frame and line polygons and the rear-plane bitmap are left out. 3D
+Anti-Aliasing Off turns off the edge smoothing a game asks for, in every renderer; in Exact mode that
+lets solid polygons take the faster path that doesn't read back the pixels (37 to 45 frames a second
+on that map).
 A display capture is made again on the GPU at its resolution, and where a screen shows what it wrote
 (VRAM display, a direct color bitmap background or a bitmap OBJ, as motion blur and the 3D on both
 screens use it) the picture shows the GPU's copy. The game itself still reads the capture at the

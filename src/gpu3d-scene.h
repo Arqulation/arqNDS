@@ -76,6 +76,9 @@ struct Gpu3dRenderer {
 
 // Sets the renderer, or with NULL goes back to the software one. It stays through resets.
 void gpu3dSetRenderer(struct NDS*, const struct Gpu3dRenderer* renderer);
+// Whether the renderers follow the game's 3D anti-aliasing (DISP3DCNT bit 4), as they do unless this
+// turns it off. Every console in the process follows it.
+void gpu3dSetAntiAlias(bool follow);
 // For a renderer, while it draws a frame: a texture's texels as the software renderer reads them,
 // width by height with the rows packed, four bytes each: red, green and blue from 0 to 63, alpha from 0
 // to 31. And a value that changes whenever the memory the texture is read from (its texels and its

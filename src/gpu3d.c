@@ -3588,6 +3588,13 @@ void gpu3dSync(struct NDS* nds) {
 	g->inFlight = false;
 }
 
+// gpu3dSetAntiAlias's.
+static bool antiAlias = true;
+
+void gpu3dSetAntiAlias(bool follow) {
+	antiAlias = follow;
+}
+
 // Takes the time of the last frame (the CPU side's, which waits for the 3D frame and whose threads
 // the ones drawing it take turns with where there are few cores), run with the count set at the
 // frame before, and sets the count for the next. Frames with the 3D engine off don't count.
@@ -3658,7 +3665,7 @@ void gpu3dRender(struct NDS* nds) {
 	r.fogOffset = g->fogOffset;
 	memcpy(r.fogTable, g->fogTable, sizeof(r.fogTable));
 	memcpy(r.toonTable, g->toonTable, sizeof(r.toonTable));
-	r.disp3dcnt = nds->disp3dcnt;
+	r.disp3dcnt = antiAlias ? nds->disp3dcnt : nds->disp3dcnt & ~0x10;
 	memcpy(r.texture, nds->vramPageTexture, sizeof(r.texture));
 	memcpy(r.texPalette, nds->vramPageTexPalette, sizeof(r.texPalette));
 	int const buffer = g->geometry ^ 1;
