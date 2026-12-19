@@ -24,7 +24,7 @@
 #include "scene.vert.h"
 #include "fast.vert.h"
 #include "fast.frag.h"
-#include "fastresolve.frag.h"
+#include "fastfinish.frag.h"
 
 enum {
 	WIDTH = 256,
@@ -140,7 +140,7 @@ struct Gpu {
 	// The Fast mode (gpuCreate): its programs and color target, drawn in place of scene and opaque's.
 	bool fast;
 	GfxProgram* fastScene;
-	GfxProgram* fastResolve;
+	GfxProgram* fastFinish;
 	GfxTexture* fastColor;
 	// The render's pixels (ds.glsl's two words), at scale; the frame at 1x, and where it's read back.
 	GfxTexture* state;
@@ -203,7 +203,11 @@ struct Gpu {
 	// NDS_GPU_PROFILE: time in draw and waiting in finish, in nanoseconds, frames, and the polygons and
 	// lines drawn.
 	bool profile;
-	uint64_t drawTime, waitTime, frames, lineCount, polygonCount;
+	uint64_t drawTime, waitTime, frames, lineCount, polygonCount, firstDraw, lastDraw;
+	// NDS_GPU_PROFILE with GPU timers: the 3D's, the picture's and the capture's GPU time, and how many
+	// times each took.
+	GfxTimer* timers[3];
+	uint64_t gpuTime[3], gpuTimes[3];
 	// NDS_GPU_DUMP: the frame whose pixels go into gpu-state.bin, or -1.
 	int64_t dumpFrame;
 };
@@ -560,19 +564,40 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 
 static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* scene);
 
+static void timerStart(struct Gpu* G, int i) {
+	if (G->timers[i]) {
+		gfxTimerStart(G->device, G->timers[i]);
+	}
+}
+
+static void timerStop(struct Gpu* G, int i) {
+	if (G->timers[i]) {
+		gfxTimerStop(G->device, G->timers[i]);
+		uint64_t t;
+		while (gfxTimerTake(G->device, G->timers[i], &t)) {
+			G->gpuTime[i] += t;
+			G->gpuTimes[i]++;
+		}
+	}
+}
+
 static bool draw(void* user, struct NDS* nds, const struct Gpu3dScene* scene) {
 	struct Gpu* G = user;
 	uint64_t const start = G->profile ? nanoseconds() : 0;
+	timerStart(G, 0);
 	bool const drew = drawScene(G, nds, scene);
 	if (G->profile) {
-		G->drawTime += nanoseconds() - start;
+		uint64_t const now = nanoseconds();
+		G->drawTime += now - start;
 		G->frames++;
+		G->firstDraw = G->firstDraw ? G->firstDraw : start;
+		G->lastDraw = now;
 	}
 	return drew;
 }
 
 // The Fast mode's scene: the rear plane's color and depth cleared, then each run of triangles with the
-// GPU's depth test and blending, then the colors as the render's pixels.
+// GPU's depth test and blending, into fastColor (which fastfinish.frag reads in place of the state).
 static void fastScene(struct Gpu* G, const struct Gpu3dScene* scene, int count, uint32_t linesAt, uint32_t rearDepth) {
 	GfxDevice* D = G->device;
 	const struct RenderRegs* r = scene->regs;
@@ -581,7 +606,7 @@ static void fastScene(struct Gpu* G, const struct Gpu3dScene* scene, int count, 
 	float const clear[4] = { (float) ((cc & 31) * 2 + ((cc & 31) + 31) / 32) / 63.0f, (float) (((cc >> 5) & 31) * 2 + (((cc >> 5) & 31) + 31) / 32) / 63.0f,
 		                     (float) (((cc >> 10) & 31) * 2 + (((cc >> 10) & 31) + 31) / 32) / 63.0f, (float) ((cc >> 16) & 31) / 31.0f };
 	struct GfxPass pass = { .colors = { { G->fastColor, GFX_CLEAR, false, { clear[0], clear[1], clear[2], clear[3] } } },
-		                    .depth = { G->depth, GFX_CLEAR, false, { (float) rearDepth / 16777216.0f, 0, 0, 0 } } };
+		                    .depth = { G->depth, GFX_CLEAR, true, { (float) rearDepth / 16777216.0f, 0, 0, 0 } } };
 	gfxBeginPass(D, &pass);
 	struct SceneConstants sk = { .disp3dcnt = d3, .alphaRef = r->alphaRef, .scale = G->scale, .lines = linesAt, .texScale = G->texScale };
 	memcpy(sk.toon, r->toonTable, sizeof(sk.toon));
@@ -606,11 +631,6 @@ static void fastScene(struct Gpu* G, const struct Gpu3dScene* scene, int count, 
 		gfxBindTexture(D, 2, G->data, (struct GfxSampler) { 0 });
 		gfxDraw(D, run->count * 3, run->first * 3);
 	}
-	gfxEndPass(D);
-	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->state, GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
-	gfxUse(D, G->fastResolve, &(struct GfxState) { 0 });
-	gfxBindTexture(D, 0, G->fastColor, (struct GfxSampler) { 0 });
-	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 }
 
@@ -681,24 +701,29 @@ static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* s
 	gfxEndPass(D);
 	}
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->out, GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
-	gfxUse(D, G->finish, &(struct GfxState) { 0 });
-	// The Fast mode has no edges, fog or anti-aliasing to finish.
-	struct FinishConstants fk = { .disp3dcnt = G->fast ? d3 & ~0xB0u : d3, .clearColor = r->clearColor, .rearDepth = rearDepth, .fogColor = r->fogColor, .scale = G->scale, .span = 1 };
+	GfxProgram* const finishing = G->fast ? G->fastFinish : G->finish;
+	GfxTexture* const finished = G->fast ? G->fastColor : G->state;
+	gfxUse(D, finishing, &(struct GfxState) { 0 });
+	struct FinishConstants fk = { .disp3dcnt = d3, .clearColor = r->clearColor, .rearDepth = rearDepth, .fogColor = r->fogColor, .scale = G->scale, .span = 1 };
 	memcpy(fk.edge, r->edgeColor, sizeof(fk.edge));
 	gfxConstants(D, &fk, sizeof(fk));
-	gfxBindTexture(D, 0, G->state, (struct GfxSampler) { 0 });
-	gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 0, finished, (struct GfxSampler) { 0 });
+	if (!G->fast) {
+		gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
+	}
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 	if (G->pictures) {
 		// The same at the render's resolution, for the picture, into the frame's buffer.
 		gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->frame3d[gpu3dBuffer(nds) & 1], GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
-		gfxUse(D, G->finish, &(struct GfxState) { 0 });
+		gfxUse(D, finishing, &(struct GfxState) { 0 });
 		fk.scale = 1;
 		fk.span = G->scale;
 		gfxConstants(D, &fk, sizeof(fk));
-		gfxBindTexture(D, 0, G->state, (struct GfxSampler) { 0 });
-		gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
+		gfxBindTexture(D, 0, finished, (struct GfxSampler) { 0 });
+		if (!G->fast) {
+			gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
+		}
 		gfxDraw(D, 3, 0);
 		gfxEndPass(D);
 	}
@@ -718,6 +743,7 @@ static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* s
 		}
 		gfxDestroyReadback(D, rb);
 	}
+	timerStop(G, 0);
 	gfxReadTexture(D, G->readback, G->out, 0, 0, WIDTH, HEIGHT);
 	gfxFlush(D);
 	G->drawn = true;
@@ -751,7 +777,7 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
 
 static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage);
 
-void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
+static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
                 const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
                 int turns) {
 	GfxDevice* D = G->device;
@@ -834,7 +860,7 @@ void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int w
 	gfxEndPass(D);
 }
 
-void gpuCapture(struct Gpu* G, struct Video2dCapture* c) {
+static void capture(struct Gpu* G, struct Video2dCapture* c) {
 	GfxDevice* D = G->device;
 	int const lines = c->lines;
 	c->lines = 0;
@@ -941,6 +967,20 @@ bool gpuSetTextureScale(struct Gpu* G, int factor, bool smooth) {
 	return true;
 }
 
+void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
+                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
+                int turns) {
+	timerStart(G, 1);
+	picture(G, target, layout, width, height, info, sources, affine, top, bottom, copy, turns);
+	timerStop(G, 1);
+}
+
+void gpuCapture(struct Gpu* G, struct Video2dCapture* c) {
+	timerStart(G, 2);
+	capture(G, c);
+	timerStop(G, 2);
+}
+
 struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size_t errorSize) {
 	if (!device) {
 		snprintf(error, errorSize, "no device");
@@ -960,12 +1000,18 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size
 	G->profile = getenv("NDS_GPU_PROFILE") != NULL;
 	G->dumpFrame = getenv("NDS_GPU_DUMP") ? atoll(getenv("NDS_GPU_DUMP")) : -1;
 	G->fast = fast;
+	// NDS_GPU_TIMERS: GPU times too. Polling them changes how some drivers submit and clock the GPU, so
+	// times with them on aren't the speed without.
+	for (int i = 0; i < 3 && G->profile && getenv("NDS_GPU_TIMERS") && gfxCaps(device)->timers; ++i) {
+		G->timers[i] = gfxCreateTimer(device);
+	}
 	if (fast) {
 		G->fastScene = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(fast_vert), .fragment = GFX_CODE(fast_frag),
 		                                                                .bindings = { GFX_BIND_NONE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 		                                                                .constantBytes = sizeof(struct SceneConstants), .name = "arqNDS fast polygons" });
-		G->fastResolve = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(fastresolve_frag),
-		                                                                  .bindings = { GFX_BIND_TEXTURE }, .name = "arqNDS fast pixels" });
+		G->fastFinish = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(fastfinish_frag),
+		                                                                 .bindings = { GFX_BIND_TEXTURE }, .constantBytes = sizeof(struct FinishConstants),
+		                                                                 .name = "arqNDS fast finish" });
 		G->fastColor = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_RGBA8, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 	} else {
 	G->scene = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(scene_vert), .fragment = GFX_CODE(scene_frag),
@@ -1008,7 +1054,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size
 	G->bitmapWords = malloc(256 * 256 * sizeof(uint32_t));
 	G->bitmapColors = malloc(256 * 256 * sizeof(uint16_t));
 	G->bitmapDepths = malloc(256 * 256 * sizeof(uint16_t));
-	if ((fast ? !G->fastScene || !G->fastResolve || !G->fastColor : !G->scene || !G->opaque) || !G->rear || !G->finish || !G->picture || !G->capture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->sources || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
+	if ((fast ? !G->fastScene || !G->fastFinish || !G->fastColor : !G->scene || !G->opaque) || !G->rear || !G->finish || !G->picture || !G->capture || !G->frame3d[0] || !G->frame3d[1] || !G->layout || !G->info || !G->sources || !G->state || !G->depth || !G->data || !G->out || !G->atlas || !G->fog || !G->bitmap || !G->readback || !G->texels ||
 	    !G->bitmapWords || !G->bitmapColors || !G->bitmapDepths) {
 		snprintf(error, errorSize, "%s", gfxError(device) ? gfxError(device) : "out of memory");
 		gpuDestroy(G);
@@ -1035,6 +1081,20 @@ void gpuDestroy(struct Gpu* G) {
 		fprintf(stderr, "gpu: %llu frames, drawing %.3f ms and waiting %.3f ms a frame, %.0f polygons and %.0f lines\n", (unsigned long long) G->frames,
 		        (double) G->drawTime / 1e6 / (double) G->frames, (double) G->waitTime / 1e6 / (double) G->frames,
 		        (double) G->polygonCount / (double) G->frames, (double) G->lineCount / (double) G->frames);
+		if (G->frames > 1) {
+			fprintf(stderr, "gpu: %.1f frames a second drawn\n", (double) (G->frames - 1) * 1e9 / (double) (G->lastDraw - G->firstDraw));
+		}
+		static const char* const names[3] = { "3D", "picture", "capture" };
+		for (int i = 0; i < 3; ++i) {
+			if (G->gpuTimes[i]) {
+				fprintf(stderr, "gpu: %s %.3f ms on the GPU (%llu times)\n", names[i], (double) G->gpuTime[i] / 1e6 / (double) G->gpuTimes[i], (unsigned long long) G->gpuTimes[i]);
+			}
+		}
+	}
+	for (int i = 0; i < 3; ++i) {
+		if (G->timers[i]) {
+			gfxDestroyTimer(D, G->timers[i]);
+		}
 	}
 	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info, G->images[0], G->images[1], G->sources,
 		                       G->captures, G->captureBefore, G->captureInfo, G->captureGraphics, G->captureSourceB,
@@ -1044,7 +1104,7 @@ void gpuDestroy(struct Gpu* G) {
 			gfxDestroyTexture(D, textures[i]);
 		}
 	}
-	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish, G->picture, G->capture, G->fastScene, G->fastResolve };
+	GfxProgram* programs[] = { G->scene, G->opaque, G->rear, G->finish, G->picture, G->capture, G->fastScene, G->fastFinish };
 	for (unsigned i = 0; i < sizeof(programs) / sizeof(programs[0]); ++i) {
 		if (programs[i]) {
 			gfxDestroyProgram(D, programs[i]);

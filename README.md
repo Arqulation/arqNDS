@@ -183,9 +183,9 @@ Vulkan rasterization order); one that can't leaves the 3D to Software, unless GP
 
 GPU Renderer Mode is Exact by default: the 3D drawn line by line with the console's rules, the same
 pixels as Software's. Fast draws each polygon as whole triangles with the GPU's own depth test and
-blending and needs no framebuffer fetch, so it suits small GPUs: on a Snapdragon 4 Gen 2 handheld's
-Adreno 613, a 3D-heavy map that Exact draws at 37 frames a second at 1x runs at full speed, and at 2x
-about twice as fast as Exact. In exchange, polygon edges and texture positions sit a little
+blending and needs no framebuffer fetch, so it suits small GPUs: in RetroArch on a Snapdragon 4 Gen 2
+handheld's Adreno 613, a 3D-heavy map stays at full speed in Fast up to 2x on OpenGL and nearly so at
+3x on Vulkan, where Exact manages 43 frames a second at 1x on OpenGL and 31 at 2x on Vulkan. In exchange, polygon edges and texture positions sit a little
 differently, translucent polygons are blended the GPU's way, and edge marking, fog, anti-aliasing,
 shadow polygons, wire-frame and line polygons and the rear-plane bitmap are left out. 3D
 Anti-Aliasing Off turns off the edge smoothing a game asks for, in every renderer; in Exact mode that
