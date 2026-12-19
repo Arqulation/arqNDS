@@ -3560,6 +3560,12 @@ static void rendererFinish(struct NDS* nds) {
 	struct RenderThread* t = nds->gpu3d->thread;
 	t->rendererDrawing = false;
 	t->renderer.finish(t->renderer.user, nds, nds->gpu3d->out);
+	video2dRelease3d();
+}
+
+bool gpu3dRendererDrawing(const struct NDS* nds) {
+	const struct RenderThread* t = nds->gpu3d->thread;
+	return t->rendererDrawing && !t->deferred;
 }
 
 void gpu3dSync(struct NDS* nds) {

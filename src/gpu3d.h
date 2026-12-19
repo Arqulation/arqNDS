@@ -27,6 +27,8 @@ void gpu3dRender(struct NDS*);
 // It comes out as it would have at line 214, as nothing it reads changes until then without a sync.
 void gpu3dSkipNext(struct NDS*, bool skip);
 void gpu3dNeed(struct NDS*);
+// Whether the GPU renderer is drawing a frame whose output hasn't been taken yet (gpu3dNeed takes it).
+bool gpu3dRendererDrawing(const struct NDS*);
 // Waits for a frame still rendering: before anything it reads changes, and before its output is used.
 void gpu3dSync(struct NDS*);
 // Waits for the geometry engine's thread to run the commands sent so far: before the CPU reads what

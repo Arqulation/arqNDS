@@ -816,6 +816,8 @@ void video2dSyncEngine(struct NDS*, int engine);
 // The lines queued so far, and a wait for engine A's threads to have drawn the first n of them.
 unsigned video2dQueued(void);
 void video2dDrawnA(struct NDS*, unsigned n);
+// The GPU renderer's frame is in the 3D's buffer: engine A's lines held back for it may be drawn.
+void video2dRelease3d(void);
 // What an engine's drawing threads read and nothing else on the CPUs' side does: its half of the
 // palette and of OAM, and the VRAM mapped to its BGs and OBJs (VIDEO2D_BG, VIDEO2D_OBJ: offset as in
 // those mappings). The CPU's and DMA's writes to them, and the reads, which see those writes.

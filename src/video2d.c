@@ -166,6 +166,10 @@ static struct {
 	pthread_t thread[MAX_DRAWERS];
 	pthread_mutex_t mutex;
 	pthread_cond_t cond;
+	// The GPU renderer's frame is taken only when something needs engine A's lines drawn: the lines
+	// from job `heldFrom` on wait for it on engine A's threads, not on the CPUs' (holdLines).
+	alignas(64) atomic_bool held;
+	atomic_uint heldFrom;
 } queue;
 
 static const uint8_t* bgVram(struct NDS* nds, bool b, uint32_t offset) {
@@ -1672,6 +1676,43 @@ static void applyWrites(struct NDS* nds, int engine, unsigned upTo) {
 	atomic_store_explicit(&log->made, at, memory_order_release);
 }
 
+// Engine A's lines from job `next` on wait while held for the GPU renderer's frame.
+static void waitHeld(unsigned next) {
+	int spins = 0;
+	while (atomic_load_explicit(&queue.held, memory_order_acquire) &&
+	       (int) (next - atomic_load_explicit(&queue.heldFrom, memory_order_relaxed)) >= 0) {
+		if (++spins < SPINS) {
+			relax();
+		} else if (spins < 2 * SPINS) {
+			sched_yield();
+		} else {
+			pthread_mutex_lock(&queue.mutex);
+			while (atomic_load(&queue.held)) {
+				pthread_cond_wait(&queue.cond, &queue.mutex);
+			}
+			pthread_mutex_unlock(&queue.mutex);
+		}
+	}
+}
+
+void video2dRelease3d(void) {
+	if (!atomic_load_explicit(&queue.held, memory_order_relaxed)) {
+		return;
+	}
+	pthread_mutex_lock(&queue.mutex);
+	atomic_store_explicit(&queue.held, false, memory_order_release);
+	pthread_cond_broadcast(&queue.cond);
+	pthread_mutex_unlock(&queue.mutex);
+}
+
+// Before waiting for engine A's threads: the frame their held lines wait for (on the CPUs' thread, which
+// has the GPU's context).
+static void takeHeld(struct NDS* nds) {
+	if (atomic_load_explicit(&queue.held, memory_order_relaxed)) {
+		gpu3dNeed(nds);
+	}
+}
+
 static void* drawThread(void* argument) {
 	int const drawer = (int) (intptr_t) argument;
 	int const engine = drawer >= queue.drawersA;
@@ -1701,6 +1742,9 @@ static void* drawThread(void* argument) {
 			}
 		}
 		const struct LineJob* job = &queue.jobs[next % QUEUE];
+		if (!engine) {
+			waitHeld(next);
+		}
 		if (shares == 1) {
 			applyWrites(queue.nds, engine, job->writes[engine]);
 		}
@@ -1717,6 +1761,7 @@ static void* drawThread(void* argument) {
 }
 
 void video2dSync(struct NDS* nds) {
+	takeHeld(nds);
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	int spins = 0;
 	for (int i = 0; i < queue.drawers; ++i) {
@@ -1741,6 +1786,9 @@ static bool drawnAll(int engine) {
 }
 
 void video2dSyncEngine(struct NDS* nds, int engine) {
+	if (!engine) {
+		takeHeld(nds);
+	}
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	int spins = 0;
 	int const from = engine ? queue.drawersA : 0, to = engine ? queue.drawers : queue.drawersA;
@@ -1758,6 +1806,7 @@ unsigned video2dQueued(void) {
 
 void video2dDrawnA(struct NDS* nds, unsigned n) {
 	(void) nds;
+	takeHeld(nds);
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	// A count from before the threads were last stopped (and the count started again) waits for nothing.
 	if ((int) (queued - n) < 0) {
@@ -1833,6 +1882,9 @@ void video2dStop(void) {
 	if (!queue.started) {
 		return;
 	}
+	if (atomic_load(&queue.held)) {
+		takeHeld(queue.nds);
+	}
 	pthread_mutex_lock(&queue.mutex);
 	atomic_store(&queue.quit, true);
 	pthread_cond_broadcast(&queue.cond);
@@ -1900,7 +1952,16 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	// still queued, so that the engine's thread makes the writes logged before it as it would.
 	job.skip = skipping && !job.capturing;
 	if (!job.skip) {
-		gpu3dNeed(nds);
+		if (queue.started && gpu3dRendererDrawing(nds)) {
+			// The GPU renderer's frame is taken when engine A's lines must be drawn, not now: the CPUs run
+			// on while the GPU draws, and the lines wait on engine A's threads.
+			if (!atomic_load_explicit(&queue.held, memory_order_relaxed)) {
+				atomic_store_explicit(&queue.heldFrom, atomic_load_explicit(&queue.queued, memory_order_relaxed), memory_order_relaxed);
+				atomic_store_explicit(&queue.held, true, memory_order_release);
+			}
+		} else {
+			gpu3dNeed(nds);
+		}
 	}
 	if (!queue.enabled) {
 		video2dSync(nds);
@@ -1932,6 +1993,7 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	}
 	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
 	if (queued - queue.room >= QUEUE) {
+		takeHeld(nds);
 		int spins = 0;
 		unsigned room = queued;
 		for (int i = 0; i < queue.drawers; ++i) {
