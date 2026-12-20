@@ -103,6 +103,7 @@ struct PictureConstants {
 	int32_t copyIsTop;
 	int32_t turns;
 	int32_t images;
+	int32_t insetAlpha;
 };
 
 struct CaptureConstants {
@@ -153,6 +154,7 @@ struct Gpu {
 	bool pictures;
 	// The picture's layout at the console's resolution, and video2d3dInfo's words.
 	GfxTexture* layout;
+	GfxTexture* under;
 	GfxTexture* info;
 	// The background and overlay images (gpuSetImage), or NULL.
 	GfxTexture* images[2];
@@ -779,7 +781,7 @@ static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat 
 
 static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
                 const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
-                int turns) {
+                int turns, const uint32_t* under, int insetAlpha) {
 	GfxDevice* D = G->device;
 	if (!G->pictures) {
 		// The frames are drawn from the next one on; until then there are none.
@@ -841,7 +843,22 @@ static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, i
 	}
 	gfxBeginPass(D, &(struct GfxPass) { .colors = { { target, GFX_DISCARD, false, { 0, 0, 0, 1 } } } });
 	gfxUse(D, G->picture, &(struct GfxState) { 0 });
-	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns, images };
+	// A see-through inset: the large screen's pixels under it, the inset's size at the layout's resolution.
+	if (insetAlpha < 256 && under) {
+		bool const topSmall = top[2] < bottom[2];
+		int const zoom = topSmall ? top[2] : bottom[2];
+		if (!G->under) {
+			G->under = texture(G, GPU_UNDER_W, GPU_UNDER_H, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+		}
+		if (G->under && 256 * zoom <= GPU_UNDER_W && 192 * zoom <= GPU_UNDER_H) {
+			gfxUploadTexture(D, G->under, 0, 0, 256 * zoom, 192 * zoom, under, (size_t) 256 * zoom * sizeof(uint32_t));
+		} else {
+			insetAlpha = 256;
+		}
+	} else {
+		insetAlpha = 256;
+	}
+	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns, images, insetAlpha };
 	gfxConstants(D, &pk, sizeof(pk));
 	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 1, G->info, (struct GfxSampler) { 0 });
@@ -856,6 +873,7 @@ static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, i
 	gfxBindTexture(D, 7, G->captures ? G->captures : G->info, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 8, G->affineMemory ? G->affineMemory : G->info, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 9, G->affineRows ? G->affineRows : G->info, (struct GfxSampler) { 0 });
+	gfxBindTexture(D, 10, insetAlpha < 256 ? G->under : G->layout, (struct GfxSampler) { 0 });
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
 }
@@ -969,9 +987,9 @@ bool gpuSetTextureScale(struct Gpu* G, int factor, bool smooth) {
 
 void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
                 const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
-                int turns) {
+                int turns, const uint32_t* under, int insetAlpha) {
 	timerStart(G, 1);
-	picture(G, target, layout, width, height, info, sources, affine, top, bottom, copy, turns);
+	picture(G, target, layout, width, height, info, sources, affine, top, bottom, copy, turns, under, insetAlpha);
 	timerStop(G, 1);
 }
 
@@ -1029,7 +1047,7 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size
 	                                                             .constantBytes = sizeof(struct FinishConstants), .name = "arqNDS edges and fog" });
 	G->picture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(picture_vert), .fragment = GFX_CODE(picture_frag),
 	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE,
-	                                                                            GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
+	                                                                            GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
 	                                                              .constantBytes = sizeof(struct PictureConstants), .name = "arqNDS picture" });
 	G->capture = gfxCreateProgram(device, &(struct GfxProgramInfo) { .vertex = GFX_CODE(full_vert), .fragment = GFX_CODE(capture_frag),
 	                                                              .bindings = { GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE, GFX_BIND_TEXTURE },
@@ -1096,7 +1114,7 @@ void gpuDestroy(struct Gpu* G) {
 			gfxDestroyTimer(D, G->timers[i]);
 		}
 	}
-	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->info, G->images[0], G->images[1], G->sources,
+	GfxTexture* textures[] = { G->state, G->depth, G->data, G->out, G->atlas, G->fog, G->bitmap, G->frame3d[0], G->frame3d[1], G->layout, G->under, G->info, G->images[0], G->images[1], G->sources,
 		                       G->captures, G->captureBefore, G->captureInfo, G->captureGraphics, G->captureSourceB,
 		                       G->affineMemory, G->affineRows, G->fastColor };
 	for (unsigned i = 0; i < sizeof(textures) / sizeof(textures[0]); ++i) {

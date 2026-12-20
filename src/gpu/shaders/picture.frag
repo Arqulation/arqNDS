@@ -27,6 +27,8 @@ layout(set = 0, binding = 7) uniform usampler2D captures;
 // video2dAffine's memory (256 words a row) and lines (a row a line, engine A's then B's)
 layout(set = 0, binding = 8) uniform usampler2D affineMemory;
 layout(set = 0, binding = 9) uniform usampler2D affineRows;
+// The large screen's layout pixels under the inset screen, a row its width, for a see-through inset
+layout(set = 0, binding = 10) uniform sampler2D under;
 layout(push_constant) uniform Constants {
 	// The layout's size at the console's resolution
 	ivec2 size;
@@ -45,6 +47,8 @@ layout(push_constant) uniform Constants {
 	// 1 with a background image, 2 with an overlay image, 4 with captures; 8 and 16 with engine A's and
 	// engine B's rotated and scaled BGs to sample again, 64 and 128 with their OBJs, 32 with sources
 	int images;
+	// How much of the inset screen shows over the large one, in 256ths (256 for all of it)
+	int insetAlpha;
 } k;
 
 layout(location = 0) in vec2 at;
@@ -216,26 +220,8 @@ uint objColor(int engine, int n, ivec2 s, ivec2 sub) {
 	return (c & 0x7FFFu) | 0x8000u;
 }
 
-vec4 screens() {
-	// Where on the layout, before it turns, this pixel of the shown picture is.
-	vec2 a = k.turns == 1 ? vec2(at.y, 1.0 - at.x) : k.turns == 2 ? 1.0 - at : k.turns == 3 ? vec2(1.0 - at.y, at.x) : at;
-	ivec2 p = clamp(ivec2(a * vec2(k.size * k.scale)), ivec2(0), k.size * k.scale - 1);
-	ivec2 l = p / k.scale;
-	vec4 o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
-	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));
-	bool inBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192) * k.bottomZoom));
-	bool onTop = inTop && (!inBottom || k.topZoom <= k.bottomZoom);
-	ivec2 origin = onTop ? k.top : k.bottom;
-	int zoom = onTop ? k.topZoom : k.bottomZoom;
-	if (!onTop && !inBottom) {
-		if (k.copy.x < 0 || any(lessThan(l, k.copy)) || any(greaterThanEqual(l, k.copy + ivec2(256, 192)))) {
-			// The space around the screens.
-			return (k.images & 1) != 0 ? vec4(texture(background, at).rgb, 1.0) : o;
-		}
-		onTop = k.copyIsTop != 0;
-		origin = k.copy;
-		zoom = 1;
-	}
+// A screen's pixel: p at the render's resolution, l at the layout's, o the layout's pixel there.
+vec4 shade(bool onTop, ivec2 origin, int zoom, ivec2 p, ivec2 l, vec4 o) {
 	ivec2 s = (l - origin) / zoom;
 	// The pixel's place on the screen at the render's resolution.
 	ivec2 h = (p - origin * k.scale) / zoom;
@@ -300,6 +286,39 @@ vec4 screens() {
 		c = brighten(c, factor, mode == 1u);
 	}
 	return vec4(vec3(c << 2 | c >> 4) / 255.0, 1.0);
+}
+
+
+vec4 screens() {
+	// Where on the layout, before it turns, this pixel of the shown picture is.
+	vec2 a = k.turns == 1 ? vec2(at.y, 1.0 - at.x) : k.turns == 2 ? 1.0 - at : k.turns == 3 ? vec2(1.0 - at.y, at.x) : at;
+	ivec2 p = clamp(ivec2(a * vec2(k.size * k.scale)), ivec2(0), k.size * k.scale - 1);
+	ivec2 l = p / k.scale;
+	vec4 o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
+	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));
+	bool inBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192) * k.bottomZoom));
+	bool onTop = inTop && (!inBottom || k.topZoom <= k.bottomZoom);
+	ivec2 origin = onTop ? k.top : k.bottom;
+	int zoom = onTop ? k.topZoom : k.bottomZoom;
+	if (!onTop && !inBottom) {
+		if (k.copy.x < 0 || any(lessThan(l, k.copy)) || any(greaterThanEqual(l, k.copy + ivec2(256, 192)))) {
+			// The space around the screens.
+			return (k.images & 1) != 0 ? vec4(texture(background, at).rgb, 1.0) : o;
+		}
+		onTop = k.copyIsTop != 0;
+		origin = k.copy;
+		zoom = 1;
+	}
+	vec4 c = shade(onTop, origin, zoom, p, l, o);
+	if (inTop && inBottom && k.insetAlpha < 256) {
+		// A see-through inset: the large screen under it too, its layout pixels from under.
+		ivec2 largeAt = onTop ? k.bottom : k.top;
+		int largeZoom = onTop ? k.bottomZoom : k.topZoom;
+		vec4 below = vec4(texelFetch(under, l - origin, 0).rgb, 1.0);
+		vec4 large = shade(!onTop, largeAt, largeZoom, p, l, below);
+		c = mix(large, c, float(k.insetAlpha) / 256.0);
+	}
+	return c;
 }
 
 void main() {

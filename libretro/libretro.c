@@ -167,9 +167,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video", { { "off", "Off" }, { "2x", "2x Scale2x" }, { "4x", "4x Scale2x" }, { "xbr-2x", "2x xBR" }, { "xbr-4x", "4x xBR" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them. The inset "
-		"layouts show one screen at twice the size with the other in its lower right corner, and L2 swaps them. "
-		"Hybrid shows one screen at twice the size with both beside it at the console's, and L2 swaps which "
-		"is large.",
+		"layouts show one screen large with the other in a corner over it (Inset Screen Size, Opacity and "
+		"Corner), and L2 swaps them. Hybrid shows one screen at twice the size with both beside it at the "
+		"console's, and L2 swaps which is large. If the frontend stretches the picture to fill the display, "
+		"set Picture Shape to the display's shape (4:3, 1:1) so the screens keep theirs.",
 		NULL, "video",
 		{ { "top-bottom", "Top over Bottom" }, { "bottom-top", "Bottom over Top" }, { "left-right", "Side by Side, Top on the Left" },
 			{ "right-left", "Side by Side, Top on the Right" }, { "top", "Top Only" }, { "bottom", "Bottom Only" },
@@ -186,6 +187,24 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"How large the large screen is, in the inset and hybrid layouts and with a larger screen in Screen Sizes: "
 		"twice or three times the console's size. The other screens stay at the console's.",
 		NULL, "video", { { "2x", NULL }, { "3x", NULL }, { NULL, NULL } }, "2x" },
+	{ "arq_nds_inset_size", "Inset Screen Size", NULL,
+		"How large the small screen of the inset layouts is, as a share of the large screen's width. As Large "
+		"Screen Size shows it at the console's size, with the large screen at Large Screen Size (half or a "
+		"third).",
+		NULL, "video",
+		{ { "large-size", "As Large Screen Size" }, { "half", "Half" }, { "third", "A Third" }, { "quarter", "A Quarter" },
+			{ "two-thirds", "Two Thirds" }, { "three-quarters", "Three Quarters" }, { NULL, NULL } },
+		"large-size" },
+	{ "arq_nds_inset_opacity", "Inset Screen Opacity", NULL,
+		"How much of the inset layouts' small screen shows over the large one: below 100% the large screen shows "
+		"through it. Touches there still go to the small screen when it's the bottom one.",
+		NULL, "video", { { "100", "100%" }, { "75", "75%" }, { "50", "50%" }, { "25", "25%" }, { NULL, NULL } }, "100" },
+	{ "arq_nds_inset_corner", "Inset Screen Corner", NULL,
+		"Which corner of the large screen the inset layouts' small screen sits in.",
+		NULL, "video",
+		{ { "lower-right", "Lower Right" }, { "lower-left", "Lower Left" }, { "upper-right", "Upper Right" }, { "upper-left", "Upper Left" },
+			{ NULL, NULL } },
+		"lower-right" },
 	{ "arq_nds_gap", "Screen Gap", NULL,
 		"Black space between the screens, in the console's pixels. 90 is about the gap on the console itself.",
 		NULL, "video", { { "0", NULL }, { "16", NULL }, { "32", NULL }, { "48", NULL }, { "64", NULL }, { "90", NULL }, { NULL, NULL } },
@@ -939,6 +958,10 @@ static unsigned outW = NDS_WIDTH, outH = 2 * NDS_HEIGHT;
 static int layout, gap, shapeW, shapeH;
 // Screen Sizes (0 even, 1 the top screen larger, 2 the bottom one) and Large Screen Size's zoom.
 static int sizes, largeZoom = 2;
+// The inset layouts: the large and small screens' zooms, how much of the small one shows (in 256ths)
+// and its corner (bit 0 set on the left, bit 1 at the top).
+static int insetLarge = 2, insetSmall = 1, insetAlpha = 256, insetCorner;
+static uint32_t insetUnder[768 * 576];
 // Screen Rotation: quarter turns clockwise of the whole picture, which is shownW by shownH.
 static int rotation;
 
@@ -964,6 +987,15 @@ static void readLayout(void) {
 	sizes = optionChoice(environ_cb, "arq_nds_screen_sizes", sizeChoices, sizeof(sizeChoices) / sizeof(sizeChoices[0]), 0);
 	static const struct OptionChoice zooms[] = { { "2x", 2 }, { "3x", 3 } };
 	largeZoom = optionChoice(environ_cb, "arq_nds_large_size", zooms, sizeof(zooms) / sizeof(zooms[0]), 2);
+	static const struct OptionChoice insetSizes[] = { { "large-size", 0 }, { "half", 21 }, { "third", 31 }, { "quarter", 41 },
+		{ "two-thirds", 32 }, { "three-quarters", 43 } };
+	int const inset = optionChoice(environ_cb, "arq_nds_inset_size", insetSizes, sizeof(insetSizes) / sizeof(insetSizes[0]), 0);
+	insetLarge = inset ? inset / 10 : largeZoom;
+	insetSmall = inset ? inset % 10 : 1;
+	static const struct OptionChoice opacities[] = { { "100", 256 }, { "75", 192 }, { "50", 128 }, { "25", 64 } };
+	insetAlpha = optionChoice(environ_cb, "arq_nds_inset_opacity", opacities, sizeof(opacities) / sizeof(opacities[0]), 256);
+	static const struct OptionChoice corners[] = { { "lower-right", 0 }, { "lower-left", 1 }, { "upper-right", 2 }, { "upper-left", 3 } };
+	insetCorner = optionChoice(environ_cb, "arq_nds_inset_corner", corners, sizeof(corners) / sizeof(corners[0]), 0);
 	const char* g = optionValue(environ_cb, "arq_nds_gap");
 	gap = g ? atoi(g) : 0;
 	gap = gap < 0 ? 0 : gap > GAP_MAX ? GAP_MAX : gap;
@@ -1070,14 +1102,16 @@ static void arrange(void) {
 	}
 	case L_TOP_INSET:
 	case L_BOTTOM_INSET: {
-		// One screen at Z times the size, the other at the console's in its lower right corner.
+		// One screen large, the other smaller in one of its corners (Inset Screen Size and Corner).
 		struct Place* large = layout == L_TOP_INSET ? first : second;
 		struct Place* small = layout == L_TOP_INSET ? second : first;
-		large->zoom = Z;
-		small->x = (Z - 1) * NDS_WIDTH;
-		small->y = (Z - 1) * NDS_HEIGHT;
-		outW = (unsigned) Z * NDS_WIDTH;
-		outH = (unsigned) Z * NDS_HEIGHT;
+		int const L = insetLarge, S = insetSmall;
+		large->zoom = L;
+		small->zoom = S;
+		small->x = insetCorner & 1 ? 0 : (L - S) * NDS_WIDTH;
+		small->y = insetCorner & 2 ? 0 : (L - S) * NDS_HEIGHT;
+		outW = (unsigned) L * NDS_WIDTH;
+		outH = (unsigned) L * NDS_HEIGHT;
 		break;
 	}
 	case L_TOP:
@@ -1144,13 +1178,19 @@ static void arrange(void) {
 	}
 }
 
+// Whether the inset layouts' small screen is see-through (Inset Screen Opacity), with both shown.
+static bool seeThroughInset(void) {
+	return insetAlpha < 256 && (layout == L_TOP_INSET || layout == L_BOTTOM_INSET) && topAt.shown && bottomAt.shown;
+}
+
 // Whether the picture's pixel (x, y) shows a place's screen, and where on it: the inset screen covers
 // the large one's corner.
 static bool onScreen(const struct Place* at, const struct Place* other, int x, int y, int* sx, int* sy) {
 	if (!at->shown || x < at->x || y < at->y || x >= at->x + NDS_WIDTH * at->zoom || y >= at->y + NDS_HEIGHT * at->zoom) {
 		return false;
 	}
-	if (other->shown && other->zoom < at->zoom && x >= other->x && y >= other->y && x < other->x + NDS_WIDTH && y < other->y + NDS_HEIGHT) {
+	if (other->shown && other->zoom < at->zoom && x >= other->x && y >= other->y && x < other->x + NDS_WIDTH * other->zoom &&
+	    y < other->y + NDS_HEIGHT * other->zoom) {
 		return false;
 	}
 	*sx = (x - at->x) / at->zoom;
@@ -1890,7 +1930,7 @@ static void present(void) {
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
 		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
 		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, video2dSourceInfo(), video2dAffine(), top, bottom, copy,
-		           rotation);
+		           rotation, seeThroughInset() ? insetUnder : NULL, seeThroughInset() ? insetAlpha : 256);
 		// The frame's capture, for the pictures after this one.
 		gpuCapture(gpu, video2dCapture());
 		pictureGiven(target);
@@ -2042,9 +2082,10 @@ static void compose(void) {
 #endif
 	static unsigned clearedW, clearedH;
 	static int clearedLayout = -1, clearedGap, clearedShape, clearedSizes, clearedZoom, clearedRotation;
+	int const insetKey = largeZoom * 10000 + insetLarge * 1000 + insetSmall * 100 + insetCorner;
 	static bool clearedSwap, clearedOnGpu;
 	if (layout != clearedLayout || gap != clearedGap || swapped != clearedSwap || outW != clearedW || outH != clearedH || shapeW * 100 + shapeH != clearedShape ||
-	    sizes != clearedSizes || largeZoom != clearedZoom || rotation != clearedRotation || onGpu != clearedOnGpu || imagesNew) {
+	    sizes != clearedSizes || insetKey != clearedZoom || rotation != clearedRotation || onGpu != clearedOnGpu || imagesNew) {
 		layOutImages(onGpu);
 		imagesNew = false;
 		clearedShape = shapeW * 100 + shapeH;
@@ -2054,7 +2095,7 @@ static void compose(void) {
 		clearedW = outW;
 		clearedH = outH;
 		clearedSizes = sizes;
-		clearedZoom = largeZoom;
+		clearedZoom = insetKey;
 		clearedRotation = rotation;
 		clearedOnGpu = onGpu;
 	}
@@ -2069,6 +2110,27 @@ static void compose(void) {
 		const struct Place* at = screens[s].at;
 		if (!at->shown) {
 			continue;
+		}
+		if (k == 1 && seeThroughInset()) {
+			// A see-through inset: the large screen's pixels under it kept for the GPU, or mixed in here.
+			int const w = NDS_WIDTH * at->zoom, h = NDS_HEIGHT * at->zoom;
+			for (int y = 0; y < h; ++y) {
+				memcpy(insetUnder + (size_t) y * w, out + (size_t) (at->y + y) * outW + at->x, (size_t) w * sizeof(uint32_t));
+			}
+			if (!onGpu) {
+				uint32_t const a = (uint32_t) insetAlpha;
+				for (int y = 0; y < h; ++y) {
+					const uint32_t* from = screens[s].pixels + (y / at->zoom) * NDS_WIDTH;
+					uint32_t* to = out + (size_t) (at->y + y) * outW + at->x;
+					for (int x = 0; x < w; ++x) {
+						uint32_t const c = from[x / at->zoom], b = to[x];
+						uint32_t const rb = (((c & 0xFF00FFu) * a + (b & 0xFF00FFu) * (256 - a)) >> 8) & 0xFF00FFu;
+						uint32_t const g = (((c & 0xFF00u) * a + (b & 0xFF00u) * (256 - a)) >> 8) & 0xFF00u;
+						to[x] = 0xFF000000u | rb | g;
+					}
+				}
+				continue;
+			}
 		}
 		if (at->zoom == 1) {
 			for (int y = 0; y < NDS_HEIGHT; ++y) {

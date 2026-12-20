@@ -148,7 +148,7 @@ the screen swap, the microphone) is off while it is.
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
 color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
-resolution and mode (Exact or Fast), 3D Anti-Aliasing (Game, or Off), the screens' layout, their sizes, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the Cursor Button, Left Stick as
+resolution and mode (Exact or Fast), 3D Anti-Aliasing (Game, or Off), the screens' layout, their sizes, the inset screen's size, opacity and corner, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the Cursor Button, Left Stick as
 D-Pad, the microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, up to four touch buttons under Input: Touch Buttons, Shared Controls, Local Wireless and Online under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
@@ -157,12 +157,16 @@ run short, or one to three after each frame drawn) and nothing else: the game ru
 and the frames drawn are the same.
 
 The layouts put the screens one over the other, side by side, one alone, or one large with
-the other in its lower right corner, or Hybrid: one large with both beside it at the
+the other in a corner over it (inset), or Hybrid: one large with both beside it at the
 console's (L2 swaps them). Screen Sizes makes one of two stacked or side-by-side screens the large
-one, and Large Screen Size makes the large screen twice or three times the console's size. Picture
+one, and Large Screen Size makes the large screen twice or three times the console's size. For the
+inset layouts, Inset Screen Size sets the small screen's share of the large one's width (a half, a
+third, a quarter, two thirds or three quarters), Inset Screen Opacity lets the large screen show
+through it (100% to 25%, in every renderer), and Inset Screen Corner picks its corner. Picture
 Shape adds space around them to make
 the picture 4:3, 16:9, 3:2 or 1:1, for frontends that stretch the picture to fill a display of that
-shape. Screen Rotation turns the whole picture a quarter either way or upside down, for games held
+shape: with it set to the display's shape, the screens keep theirs and an overlay lines up. A
+frontend's shader applies to the whole picture the core gives it, so it can't leave out one screen. Screen Rotation turns the whole picture a quarter either way or upside down, for games held
 sideways like a book; touches and the stick's cursor turn with it.
 
 Background Image and Overlay Image put PNG pictures behind the screens (in the space around them) and
