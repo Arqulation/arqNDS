@@ -627,7 +627,7 @@ static GfxDevice* device;
 static struct Gpu* gpu;
 // Set when the images must go to a new GPU (readImages).
 static bool imagesNewForGpu;
-// Compiled programs are kept in system/arqNDS/cache, so a game started again doesn't compile them again.
+// Compiled programs are kept in the cache folder (cacheFolder), so a game started again doesn't compile them again.
 static char cacheDir[4096];
 
 static void gfxSaid(void* user, const char* message) {
@@ -819,15 +819,10 @@ static void contextDestroy(void) {
 	vulkan = NULL;
 }
 
+// The app's cache folder for compiled programs, or system/arqNDS/cache under other frontends.
 static void cacheFolder(void) {
-	const char* system = NULL;
-	cacheDir[0] = 0;
-	if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &system) && system) {
-		snprintf(cacheDir, sizeof(cacheDir), "%s/arqNDS", system);
-		mkdir(cacheDir, 0755);
-		snprintf(cacheDir, sizeof(cacheDir), "%s/arqNDS/cache", system);
-		mkdir(cacheDir, 0755);
-	}
+	const char* const folder = arqCacheDirectory(environ_cb, "arqNDS");
+	snprintf(cacheDir, sizeof(cacheDir), "%s", folder ? folder : "");
 }
 
 // A context like the frontend's: GLES 3.0, or a 3.3 core profile (both run gfx's GLSL)
