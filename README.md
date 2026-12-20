@@ -181,6 +181,10 @@ show, so they stay as they are (and so does a layer with mosaic, or one whose VR
 while the screen is being drawn). The GPU has to read back the pixels it
 draws over, in order (framebuffer fetch: on OpenGL the GL_EXT_shader_framebuffer_fetch extension, on
 Vulkan rasterization order); one that can't leaves the 3D to Software, unless GPU Renderer Mode is Fast.
+The renderer, Resolution, GPU Renderer Mode and Texture Upscaling change while a game runs, from the
+next frame: only which of Vulkan and OpenGL draws waits for the game to start again, since the
+frontend makes its context then. When the GPU renderer can't draw (the frontend gave no Vulkan or
+OpenGL ES 3 context, or the GPU lacks what it needs) a message says why and Software draws.
 
 GPU Renderer Mode is Exact by default: the 3D drawn line by line with the console's rules, the same
 pixels as Software's. Fast draws each polygon as whole triangles with the GPU's own depth test and

@@ -20,12 +20,12 @@
 #include "options.h"
 #include "spu.h"
 #include "video.h"
+#include "gpu3d-scene.h"
 
 #ifdef ARQ_NDS_GPU
 #include "gfx-gl.h"
 #include "gfx-vulkan.h"
 #include "gpu/gpu.h"
-#include "gpu3d-scene.h"
 #endif
 
 #include <file/archive_file.h>
@@ -137,12 +137,12 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_nds_renderer", "Renderer", NULL,
 		"Software draws the 3D on the CPU at the console's resolution. Vulkan and OpenGL draw it on the GPU at the "
 		"Resolution below, with the 2D at the console's; Auto picks whichever the frontend draws with. A GPU that "
-		"can't read back what it draws over leaves it to Software. Netplay players should all pick the same. "
-		"Applies when a game next starts.",
+		"can't read back what it draws over leaves it to Software, unless GPU Renderer Mode is Fast. Switching "
+		"between Software and the GPU happens at once; which of Vulkan and OpenGL draws is settled when a game "
+		"starts, as the frontend makes its context then. Netplay players should all pick the same.",
 		NULL, "video", { { "Software", NULL }, { "Auto", NULL }, { "Vulkan", NULL }, { "OpenGL", NULL }, { NULL, NULL } }, "Software" },
 	{ "arq_nds_resolution", "Resolution", NULL,
-		"How many times the console's resolution the Vulkan and OpenGL renderers draw the 3D at. Applies when a "
-		"game next starts.",
+		"How many times the console's resolution the Vulkan and OpenGL renderers draw the 3D at.",
 		NULL, "video",
 		{ { "1x", NULL }, { "2x", NULL }, { "3x", NULL }, { "4x", NULL }, { "5x", NULL }, { "6x", NULL }, { "7x", NULL }, { "8x", NULL }, { NULL, NULL } },
 		"2x" },
@@ -151,8 +151,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Software renderer pixel for pixel. Fast draws whole triangles with the GPU's own depth test and "
 		"blending, much faster on small GPUs, but polygon edges and texture placement differ slightly and the "
 		"console's edge outlines, fog, anti-aliasing and shadows are left out. Fast also runs on GPUs that "
-		"can't read back what they draw over. Netplay players should all pick the same. Applies when a game "
-		"next starts.",
+		"can't read back what they draw over. Netplay players should all pick the same.",
 		NULL, "video", { { "exact", "Exact" }, { "fast", "Fast" }, { NULL, NULL } }, "exact" },
 	{ "arq_nds_anti_aliasing", "3D Anti-Aliasing", NULL,
 		"Game smooths the 3D's polygon edges where the game asks for it, as the console does. Off leaves them "
@@ -164,7 +163,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"their diagonal edges stay sharp instead of stepped: Scale2x blends nothing and keeps the textures' "
 		"own colours (4x is Scale2x twice); xBR smooths edges and curves by blending along them. Off keeps "
 		"them as the console has them. Each step costs some speed (on a Snapdragon 865, about a tenth for 2x "
-		"and a third for 4x in a 3D-heavy game). Applies when a game next starts.",
+		"and a third for 4x in a 3D-heavy game).",
 		NULL, "video", { { "off", "Off" }, { "2x", "2x Scale2x" }, { "4x", "4x Scale2x" }, { "xbr-2x", "2x xBR" }, { "xbr-4x", "4x xBR" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_layout", "Screen Layout", NULL,
 		"Where the two screens go. Single-screen layouts show the other screen while L2 swaps them. The inset "
@@ -591,6 +590,17 @@ static void feedMicrophone(bool blowing) {
 static int scale = 1;
 // Set when the scale changed after the frontend was told the geometry (a GPU renderer that couldn't start).
 static bool geometryAgain;
+// The scale the frontend last got the system's AV info for: the most the geometry can grow to without
+// telling it again (SET_SYSTEM_AV_INFO).
+static int avScale = 1;
+
+// A message on the screen for a few seconds.
+static void say(const char* text) {
+	static char kept[320];
+	snprintf(kept, sizeof(kept), "%s", text);
+	struct retro_message message = { kept, 300 };
+	environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &message);
+}
 #ifdef ARQ_NDS_GPU
 static struct retro_hw_render_callback hw;
 static const struct retro_hw_render_interface_vulkan* vulkan;
@@ -612,59 +622,155 @@ static void* glProc(const char* name) {
 	return (void*) hw.get_proc_address(name);
 }
 
-static void gpuStop(void) {
+// The GPU renderer the options ask for: whether (Renderer not Software), its mode, its resolution and
+// Texture Upscaling. A change to any of them remakes it at the next frame (gpuApply); only which of
+// Vulkan and OpenGL draws waits for the game to start again, as the frontend's context is made then.
+struct GpuWanted {
+	bool on, fast, smooth;
+	int scale, factor;
+};
+
+static struct GpuWanted gpuWanted(void) {
+	struct GpuWanted w = { 0 };
+	w.on = !optionIs(environ_cb, "arq_nds_renderer", "Software");
+	w.fast = optionIs(environ_cb, "arq_nds_gpu_mode", "fast");
+	const char* resolution = optionValue(environ_cb, "arq_nds_resolution");
+	w.scale = resolution ? atoi(resolution) : 2;
+	w.scale = w.scale < 1 ? 1 : w.scale > 8 ? 8 : w.scale;
+	const char* const up = optionValue(environ_cb, "arq_nds_texture_upscaling");
+	w.smooth = up && !strncmp(up, "xbr-", 4);
+	const char* const size = up && w.smooth ? up + 4 : up;
+	w.factor = size && !strcmp(size, "4x") ? 4 : size && !strcmp(size, "2x") ? 2 : 1;
+	return w;
+}
+
+// (Field by field: the padding between them isn't kept by copies.)
+static bool gpuSame(const struct GpuWanted* a, const struct GpuWanted* b) {
+	return a->on == b->on && a->fast == b->fast && a->smooth == b->smooth && a->scale == b->scale && a->factor == b->factor;
+}
+
+// What the renderer was last made for (or failed to be made for), so it isn't remade, or tried again,
+// every frame.
+static struct GpuWanted gpuMadeFor;
+static bool gpuTried;
+
+static void gpuUnmake(void) {
 	if (nds) {
 		gpu3dSetRenderer(nds, NULL);
 		video2dKeep3dInfo(nds, false);
 	}
 	gpuDestroy(gpu);
 	gpu = NULL;
+}
+
+// The renderer the options ask for on the device, or none for Software. The scale follows.
+static void gpuMake(void) {
+	struct GpuWanted const w = gpuWanted();
+	gpuMadeFor = w;
+	gpuTried = true;
+	imagesNewForGpu = true;
+	scale = 1;
+	if (!w.on || !device) {
+		return;
+	}
+	char why[256] = "";
+	gpu = gpuCreate(device, w.scale, w.fast, why, sizeof(why));
+	if (!gpu) {
+		if (log_cb) {
+			log_cb(RETRO_LOG_ERROR, "arqNDS: GPU renderer: %s; the software renderer draws\n", why);
+		}
+		char text[320];
+		snprintf(text, sizeof(text), "GPU renderer unavailable (%s): Software draws", why);
+		say(text);
+		return;
+	}
+	scale = w.scale;
+	if (!gpuSetTextureScale(gpu, w.factor, w.smooth) && log_cb) {
+		log_cb(RETRO_LOG_WARN, "arqNDS: no room on the GPU for upscaled textures, so they're drawn as they are\n");
+	}
+	if (log_cb) {
+		log_cb(RETRO_LOG_INFO, "arqNDS: GPU renderer on %s, at %dx%s\n", gfxCaps(device)->renderer, scale, w.fast ? ", Fast" : "");
+	}
+	if (nds) {
+		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);
+		gpu3dSetRenderer(nds, &renderer);
+		video2dKeep3dInfo(nds, true);
+	}
+}
+
+// The software renderer's picture, for GL (softwareShow).
+static GfxTexture* shownSoftware;
+static int shownSize[2];
+
+static void gpuStop(void) {
+	gpuUnmake();
+	if (device && shownSoftware) {
+		gfxDestroyTexture(device, shownSoftware);
+	}
+	shownSoftware = NULL;
 	if (device) {
 		gfxDestroy(device);
 	}
 	device = NULL;
 }
 
-// The renderer on the device the frontend's context gave, or why there's none (the software renderer
-// draws then)
+// The device the frontend's context gave, or why there's none (the software renderer draws then). The
+// device stays while the context does, so the options can switch between Software and the GPU renderer
+// at any time; with Vulkan it also hands the frontend the software renderer's picture (softwareShow).
 static void gpuStart(GfxDevice* made, const char* error) {
-	char why[256] = "";
 	device = made;
-	const char* mode = optionValue(environ_cb, "arq_nds_gpu_mode");
-	gpu = made ? gpuCreate(made, scale, mode && !strcmp(mode, "fast"), why, sizeof(why)) : NULL;
-	imagesNewForGpu = true;
-	if (!gpu) {
+	int const old = scale;
+	if (!made) {
 		if (log_cb) {
-			log_cb(RETRO_LOG_ERROR, "arqNDS: GPU renderer: %s; the software renderer draws\n", made ? why : error);
+			log_cb(RETRO_LOG_ERROR, "arqNDS: GPU renderer: %s; the software renderer draws\n", error);
 		}
-		// The software renderer's picture is at the console's resolution. With Vulkan the frontend shows
-		// only the images handed to it, so the device stays to hand it that picture (softwareShow).
-		if (scale != 1) {
-			scale = 1;
-			geometryAgain = true;
+		gpuMadeFor = gpuWanted();
+		gpuTried = true;
+		scale = 1;
+		if (gpuMadeFor.on) {
+			char text[320];
+			snprintf(text, sizeof(text), "GPU renderer unavailable (%s): Software draws", error);
+			say(text);
 		}
-		if (made && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
-			gfxDestroy(made);
-			made = NULL;
-		}
-		device = made;
+	} else {
+		gpuMake();
+	}
+	if (scale != old) {
+		geometryAgain = true;
+	}
+}
+
+// Once a frame: the renderer remade if the options changed. A larger picture than the frontend was told
+// could come tells it again, and the frontend may then make its context again (gpuStart).
+static void gpuApply(void) {
+	struct GpuWanted const w = gpuWanted();
+	if (gpuTried && gpuSame(&w, &gpuMadeFor)) {
 		return;
 	}
-	// Texture Upscaling, read when the game starts as the resolution is.
-	const char* const up = optionValue(environ_cb, "arq_nds_texture_upscaling");
-	bool const smooth = up && !strncmp(up, "xbr-", 4);
-	const char* const size = up && smooth ? up + 4 : up;
-	int const factor = size && !strcmp(size, "4x") ? 4 : size && !strcmp(size, "2x") ? 2 : 1;
-	if (!gpuSetTextureScale(gpu, factor, smooth) && log_cb) {
-		log_cb(RETRO_LOG_WARN, "arqNDS: no room on the GPU for upscaled textures, so they're drawn as they are\n");
+	if (!device && hw.context_type != RETRO_HW_CONTEXT_NONE && !gpuTried) {
+		// The frontend hasn't made its context yet (gpuStart comes with it).
+		return;
 	}
-	if (log_cb) {
-		log_cb(RETRO_LOG_INFO, "arqNDS: GPU renderer on %s, at %dx\n", gfxCaps(made)->renderer, scale);
+	if (!device) {
+		// No context to draw with: the game started without one, or the frontend has none.
+		if (w.on && (!gpuTried || !gpuMadeFor.on)) {
+			say(hw.context_type == RETRO_HW_CONTEXT_NONE
+			        ? "The frontend gave no Vulkan or OpenGL ES 3 context when the game started: Software draws"
+			        : "GPU renderer unavailable: Software draws");
+		}
+		gpuMadeFor = w;
+		gpuTried = true;
+		return;
 	}
-	if (nds) {
-		struct Gpu3dRenderer const renderer = gpuRenderer(gpu);
-		gpu3dSetRenderer(nds, &renderer);
-		video2dKeep3dInfo(nds, true);
+	int const old = scale;
+	gpuUnmake();
+	gpuMake();
+	if (scale > avScale) {
+		struct retro_system_av_info info;
+		retro_get_system_av_info(&info);
+		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
+	} else if (scale != old) {
+		geometryAgain = true;
 	}
 }
 
@@ -782,14 +888,18 @@ static void askRenderer(void) {
 		wantVulkan = preferred == RETRO_HW_CONTEXT_VULKAN;
 		wantGl = !wantVulkan;
 	}
-	if (!wantVulkan && !wantGl) {
-		return;
+	// With Software too, the frontend's own kind of context, so the renderer can switch to the GPU later.
+	bool const software = !wantVulkan && !wantGl;
+	if (software) {
+		unsigned preferred = RETRO_HW_CONTEXT_NONE;
+		environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred);
+		wantVulkan = preferred == RETRO_HW_CONTEXT_VULKAN;
+		wantGl = !wantVulkan;
 	}
-	const char* resolution = optionValue(environ_cb, "arq_nds_resolution");
-	int asked = resolution ? atoi(resolution) : 2;
-	asked = asked < 1 ? 1 : asked > 8 ? 8 : asked;
+	struct GpuWanted const w = gpuWanted();
+	gpuTried = false;
 	if ((wantVulkan && askVulkan()) || (wantGl && askContext()) || (wantVulkan && askContext())) {
-		scale = asked;
+		scale = w.on ? w.scale : 1;
 	} else if (log_cb) {
 		log_cb(RETRO_LOG_WARN, "arqNDS: the frontend gives no %s context; the software renderer draws\n", wantVulkan ? "Vulkan" : "OpenGL");
 	}
@@ -797,6 +907,15 @@ static void askRenderer(void) {
 #else
 static void askRenderer(void) {
 	scale = 1;
+}
+
+// A core built without the GPU renderer: Software whatever the options say.
+static void gpuApply(void) {
+	static bool told;
+	if (!told && !optionIs(environ_cb, "arq_nds_renderer", "Software")) {
+		told = true;
+		say("This build of arqNDS has the Software renderer only");
+	}
 }
 #endif
 
@@ -1044,8 +1163,8 @@ static void geometry(struct retro_game_geometry* g) {
 	g->base_height = shownH() * (unsigned) scale;
 	// Either way round, for Screen Rotation.
 	// Twice as wide for Together's second console beside the first.
-	g->max_width = OUT_MAX_W * 2 * (unsigned) scale;
-	g->max_height = OUT_MAX_H * (unsigned) scale;
+	g->max_width = OUT_MAX_W * 2 * (unsigned) avScale;
+	g->max_height = OUT_MAX_H * (unsigned) avScale;
 	g->aspect_ratio = (float) shownW() / (float) shownH();
 }
 
@@ -1683,8 +1802,37 @@ static bool pairPresent(const uint32_t* pixels, unsigned w, unsigned h) {
 // one of them.
 static bool softwareShow(const uint32_t* pixels, unsigned w, unsigned h) {
 #ifdef ARQ_NDS_GPU
-	if (gpu || !device || hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+	if (gpu || !device) {
 		return false;
+	}
+	if (hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+		// With GL, the picture goes into the frontend's frame buffer as the GPU renderer's does: a frontend
+		// given software frames under a GL context it made for the core may not show them.
+		int const size[2] = { (int) w, (int) h };
+		if (shownSoftware) {
+			int const* const had = shownSize;
+			if (had[0] != size[0] || had[1] != size[1]) {
+				gfxDestroyTexture(device, shownSoftware);
+				shownSoftware = NULL;
+			}
+		}
+		if (!shownSoftware) {
+			struct GfxTextureInfo const info = { size[0], size[1], GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED | GFX_TEXTURE_TARGET, 1 };
+			if (!(shownSoftware = gfxCreateTexture(device, &info))) {
+				return false;
+			}
+			shownSize[0] = size[0], shownSize[1] = size[1];
+		}
+		GfxTexture* const screen = gfxGlScreen(device, (unsigned) hw.get_current_framebuffer(), size[0], size[1]);
+		if (!screen) {
+			return false;
+		}
+		gfxUploadTexture(device, shownSoftware, 0, 0, size[0], size[1], pixels, w * sizeof(uint32_t));
+		int const rect[4] = { 0, 0, size[0], size[1] };
+		gfxBlitTexture(device, screen, rect, shownSoftware, rect, GFX_NEAREST);
+		gfxGlPresent(device);
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
+		return true;
 	}
 	GfxTexture* const picture = gfxVkPicture(device, (int) w, (int) h, GFX_FORMAT_BGRA8);
 	if (!picture) {
@@ -2709,6 +2857,7 @@ void retro_run(void) {
 		ndsSwitchFast(nds, fast);
 	}
 	input_poll_cb();
+	gpuApply();
 	readLayout();
 	readImages();
 	unsigned const oldW = shownW(), oldH = shownH();
@@ -2997,6 +3146,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
 	memset(info, 0, sizeof(*info));
+	avScale = scale > avScale ? scale : avScale;
 	geometry(&info->geometry);
 	// 263 lines of 355 dots, 6 cycles of the 33.5 MHz bus each: about 59.83 frames a second.
 	info->timing.fps = (double) NDS_BUS_HZ * 2 / NDS_CYCLES_PER_FRAME;
