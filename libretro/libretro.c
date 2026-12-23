@@ -607,11 +607,8 @@ static void feedMicrophone(bool blowing) {
 
 // How many times the console's resolution the picture is (1 with the software renderer)
 static int scale = 1;
-// Set when the scale changed after the frontend was told the geometry (a GPU renderer that couldn't start).
+// Set when the frontend must be told the picture's size again: the scale changed, or Together ended.
 static bool geometryAgain;
-// The scale the frontend last got the system's AV info for: the most the geometry can grow to without
-// telling it again (SET_SYSTEM_AV_INFO).
-static int avScale = 1;
 
 // A message on the screen for a few seconds.
 static void say(const char* text) {
@@ -719,6 +716,7 @@ static void gpuMake(void) {
 
 // The software renderer's picture, for GL (softwareShow).
 static GfxTexture* shownSoftware;
+static uint32_t* shownPixels;
 static int shownSize[2];
 
 static void gpuStop(void) {
@@ -727,6 +725,8 @@ static void gpuStop(void) {
 		gfxDestroyTexture(device, shownSoftware);
 	}
 	shownSoftware = NULL;
+	free(shownPixels);
+	shownPixels = NULL;
 	if (device) {
 		gfxDestroy(device);
 	}
@@ -759,8 +759,8 @@ static void gpuStart(GfxDevice* made, const char* error) {
 	}
 }
 
-// Once a frame: the renderer remade if the options changed. A larger picture than the frontend was told
-// could come tells it again, and the frontend may then make its context again (gpuStart).
+// Once a frame: the renderer remade if the options changed. The frontend is told a new size (tellSize) and
+// may then make its context again (gpuStart).
 static void gpuApply(void) {
 	struct GpuWanted const w = gpuWanted();
 	if (gpuTried && gpuSame(&w, &gpuMadeFor)) {
@@ -784,11 +784,7 @@ static void gpuApply(void) {
 	int const old = scale;
 	gpuUnmake();
 	gpuMake();
-	if (scale > avScale) {
-		struct retro_system_av_info info;
-		retro_get_system_av_info(&info);
-		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
-	} else if (scale != old) {
+	if (scale != old) {
 		geometryAgain = true;
 	}
 }
@@ -1193,14 +1189,35 @@ static bool onScreen(const struct Place* at, const struct Place* other, int x, i
 	return true;
 }
 
-static void geometry(struct retro_game_geometry* g) {
-	g->base_width = shownW() * (unsigned) scale;
-	g->base_height = shownH() * (unsigned) scale;
-	// Either way round, for Screen Rotation.
-	// Twice as wide for Together's second console beside the first.
-	g->max_width = OUT_MAX_W * 2 * (unsigned) avScale;
-	g->max_height = OUT_MAX_H * (unsigned) avScale;
-	g->aspect_ratio = (float) shownW() / (float) shownH();
+// The picture's size as the frontend was last told, and the longest side it was told a picture can have.
+// That's what pictures have needed so far, not the most any option could ask for: a frontend makes frame
+// buffers that size (RetroArch a square of the next power of two, three of them with threaded video), and
+// the most there could be at 3x took a gigabyte each. The least covers most layouts at 1x.
+enum { SIDE_LEAST = 1024 };
+static unsigned toldW, toldH, toldSide;
+
+static void avInfo(struct retro_system_av_info* info, unsigned w, unsigned h) {
+	memset(info, 0, sizeof(*info));
+	unsigned const side = w > h ? w : h;
+	toldSide = side > toldSide ? side : toldSide;
+	toldSide = toldSide < SIDE_LEAST ? SIDE_LEAST : toldSide;
+	toldW = w;
+	toldH = h;
+	info->geometry = (struct retro_game_geometry) { w, h, toldSide, toldSide, (float) w / (float) h };
+	// 263 lines of 355 dots, 6 cycles of the 33.5 MHz bus each: about 59.83 frames a second.
+	info->timing.fps = (double) NDS_BUS_HZ * 2 / NDS_CYCLES_PER_FRAME;
+	info->timing.sample_rate = 32768;
+}
+
+// Tells the frontend the picture's new size. One longer than it was told of makes it make its frame
+// buffers again, and maybe its context with them (gpuStart). Only from retro_run.
+static void tellSize(unsigned w, unsigned h) {
+	bool const larger = w > toldSide || h > toldSide;
+	struct retro_system_av_info info;
+	avInfo(&info, w, h);
+	if (!larger || !environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info)) {
+		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &info.geometry);
+	}
 }
 
 // ---- Players: with Shared Controls Everyone, every player's buttons, sticks and touches play the one
@@ -1764,13 +1781,13 @@ static void pairFrameEnd(void) {
 }
 
 // This console's picture with the second's to its right, as one.
+static bool softwareShow(const uint32_t* pixels, unsigned w, unsigned h);
 static bool pairPresent(const uint32_t* pixels, unsigned w, unsigned h) {
 	if (!pair.running) {
 		return false;
 	}
 	static uint32_t* both;
 	static size_t room;
-	static unsigned toldW, toldH;
 	pthread_mutex_lock(&pair.lock);
 	unsigned const W = w + pair.w, H = h > pair.h ? h : pair.h;
 	if ((size_t) W * H > room) {
@@ -1798,12 +1815,11 @@ static bool pairPresent(const uint32_t* pixels, unsigned w, unsigned h) {
 	}
 	pthread_mutex_unlock(&pair.lock);
 	if (W != toldW || H != toldH) {
-		struct retro_game_geometry g = { W, H, OUT_MAX_W * 2, OUT_MAX_H, (float) W / (float) H };
-		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
-		toldW = W;
-		toldH = H;
+		tellSize(W, H);
 	}
-	video_cb(both, W, H, W * sizeof(uint32_t));
+	if (!softwareShow(both, W, H)) {
+		video_cb(both, W, H, W * sizeof(uint32_t));
+	}
 	return true;
 }
 #else
@@ -1844,15 +1860,17 @@ static bool softwareShow(const uint32_t* pixels, unsigned w, unsigned h) {
 		// With GL, the picture goes into the frontend's frame buffer as the GPU renderer's does: a frontend
 		// given software frames under a GL context it made for the core may not show them.
 		int const size[2] = { (int) w, (int) h };
-		if (shownSoftware) {
-			int const* const had = shownSize;
-			if (had[0] != size[0] || had[1] != size[1]) {
-				gfxDestroyTexture(device, shownSoftware);
-				shownSoftware = NULL;
-			}
+		if (shownSoftware && (shownSize[0] != size[0] || shownSize[1] != size[1])) {
+			gfxDestroyTexture(device, shownSoftware);
+			shownSoftware = NULL;
 		}
 		if (!shownSoftware) {
-			struct GfxTextureInfo const info = { size[0], size[1], GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED | GFX_TEXTURE_TARGET, 1 };
+			struct GfxTextureInfo const info = { size[0], size[1], GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED | GFX_TEXTURE_TARGET, 1 };
+			uint32_t* const room = realloc(shownPixels, (size_t) w * h * sizeof(uint32_t));
+			if (!room) {
+				return false;
+			}
+			shownPixels = room;
 			if (!(shownSoftware = gfxCreateTexture(device, &info))) {
 				return false;
 			}
@@ -1862,7 +1880,13 @@ static bool softwareShow(const uint32_t* pixels, unsigned w, unsigned h) {
 		if (!screen) {
 			return false;
 		}
-		gfxUploadTexture(device, shownSoftware, 0, 0, size[0], size[1], pixels, w * sizeof(uint32_t));
+		// Red and blue swapped here, all at once: gfx swaps a BGRA8 target's a row at a time with an upload
+		// each, which took over 7 ms a frame on a small GPU's driver.
+		for (size_t i = 0; i < (size_t) w * h; ++i) {
+			uint32_t const c = pixels[i];
+			shownPixels[i] = 0xFF000000u | (c & 0xFF00u) | (c >> 16 & 0xFFu) | (c & 0xFFu) << 16;
+		}
+		gfxUploadTexture(device, shownSoftware, 0, 0, size[0], size[1], shownPixels, w * sizeof(uint32_t));
 		int const rect[4] = { 0, 0, size[0], size[1] };
 		gfxBlitTexture(device, screen, rect, shownSoftware, rect, GFX_NEAREST);
 		gfxGlPresent(device);
@@ -1950,10 +1974,7 @@ static void present(void) {
 		}
 		return;
 	}
-	if (softwareShow(out, outW, outH)) {
-		return;
-	}
-	if (!pairPresent(out, outW, outH)) {
+	if (!pairPresent(out, outW, outH) && !softwareShow(out, outW, outH)) {
 		video_cb(out, outW, outH, outW * sizeof(uint32_t));
 	}
 }
@@ -2456,6 +2477,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (!game || !game->path) {
 		return false;
 	}
+	toldSide = 0;
 	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
 		return false;
@@ -2644,9 +2666,7 @@ static void localWireless(void) {
 		if (current == 2) {
 			pairStop();
 			// Back to this console's picture alone.
-			struct retro_game_geometry g;
-			geometry(&g);
-			environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+			geometryAgain = true;
 		}
 		linkLeave(nds);
 	}
@@ -2941,9 +2961,7 @@ void retro_run(void) {
 	arrange();
 	if (shownW() != oldW || shownH() != oldH || geometryAgain) {
 		geometryAgain = false;
-		struct retro_game_geometry g;
-		geometry(&g);
-		environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &g);
+		tellSize(shownW() * (unsigned) scale, shownH() * (unsigned) scale);
 	}
 	// KEYINPUT's bits (A B Select Start Right Left Up Down R L) and EXTKEYIN's (X Y), 0 when pressed.
 	static const unsigned keyIds[10] = { RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_SELECT,
@@ -3202,12 +3220,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
-	memset(info, 0, sizeof(*info));
-	avScale = scale > avScale ? scale : avScale;
-	geometry(&info->geometry);
-	// 263 lines of 355 dots, 6 cycles of the 33.5 MHz bus each: about 59.83 frames a second.
-	info->timing.fps = (double) NDS_BUS_HZ * 2 / NDS_CYCLES_PER_FRAME;
-	info->timing.sample_rate = 32768;
+	avInfo(info, shownW() * (unsigned) scale, shownH() * (unsigned) scale);
 }
 
 void retro_set_controller_port_device(unsigned port, unsigned device) {
