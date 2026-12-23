@@ -1027,8 +1027,8 @@ int main(int argc, char** argv) {
 			static uint32_t layout[384][256];
 			memcpy(layout[0], nds->screenTop, sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
 			memcpy(layout[192], nds->screenBottom, sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
-			int const top[3] = { 0, 0, 1 }, bottom[3] = { 0, 192, 1 }, copy[3] = { -1, 0, 0 };
-			gpuPicture(gpu, pictureTarget, layout[0], 256, 384, video2d3dInfo(), video2dSourceInfo(), video2dAffine(), top, bottom, copy, 0, NULL, 256);
+			int const top[3] = { 0, 0, 1 }, bottom[3] = { 0, 192, 1 }, copy[4] = { -1, 0, 0, 1 };
+			gpuPicture(gpu, pictureTarget, gpuScale(gpu), layout[0], 256, 384, video2d3dInfo(), video2dSourceInfo(), video2dAffine(), top, bottom, copy, 0, NULL, 256);
 			gpuCapture(gpu, video2dCapture());
 			if (shot) {
 				int const n = gpuScale(gpu);

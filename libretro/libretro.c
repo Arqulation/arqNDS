@@ -18,6 +18,7 @@
 #include "files.h"
 #include "libretro.h"
 #include "options.h"
+#include "patch.h"
 #include "spu.h"
 #include "video.h"
 #include "gpu3d-scene.h"
@@ -184,13 +185,14 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		NULL, "video", { { "even", "Even" }, { "top", "Top Screen Larger" }, { "bottom", "Bottom Screen Larger" }, { NULL, NULL } },
 		"even" },
 	{ "arq_nds_large_size", "Large Screen Size", NULL,
-		"How large the large screen is, in the inset and hybrid layouts and with a larger screen in Screen Sizes: "
-		"twice or three times the console's size. The other screens stay at the console's.",
-		NULL, "video", { { "2x", NULL }, { "3x", NULL }, { NULL, NULL } }, "2x" },
+		"How large the large screen is beside the small one, in the inset and hybrid layouts and with a larger "
+		"screen in Screen Sizes. The percentage is its share of the two together. At 1.33x and 1.5x the "
+		"picture is made larger, so that its pixels stay even, which costs a little speed.",
+		NULL, "video",
+		{ { "1.33x", "1.33x (57%)" }, { "1.5x", "1.5x (60%)" }, { "2x", "2x (67%)" }, { "3x", "3x (75%)" }, { NULL, NULL } }, "2x" },
 	{ "arq_nds_inset_size", "Inset Screen Size", NULL,
 		"How large the small screen of the inset layouts is, as a share of the large screen's width. As Large "
-		"Screen Size shows it at the console's size, with the large screen at Large Screen Size (half or a "
-		"third).",
+		"Screen Size makes the large screen that many times the small one (at 2x, the small one is half).",
 		NULL, "video",
 		{ { "large-size", "As Large Screen Size" }, { "half", "Half" }, { "third", "A Third" }, { "quarter", "A Quarter" },
 			{ "two-thirds", "Two Thirds" }, { "three-quarters", "Three Quarters" }, { NULL, NULL } },
@@ -931,13 +933,13 @@ static void gpuApply(void) {
 
 // ---- The screens: each one's place in the picture the frontend gets (w 0 when it isn't shown).
 
-// The largest layout: a hybrid one turned a quarter and made 16:9 (1366 high), or a stacked one with a
-// screen at 3x and the widest gap, made 16:9 (1366 wide). Larger shapes are cut down to it.
-enum { GAP_MAX = 90, OUT_MAX_W = 1368, OUT_MAX_H = 1368 };
+// The largest layout: a stacked one with a screen at 1.33x (4 pixels to 3) and the widest gap, made 16:9
+// (2870 wide). Larger shapes are cut down to it.
+enum { GAP_MAX = 90, OUT_MAX_W = 2880, OUT_MAX_H = 2880 };
 enum { L_TOP_BOTTOM, L_BOTTOM_TOP, L_LEFT_RIGHT, L_RIGHT_LEFT, L_TOP, L_BOTTOM, L_TOP_INSET, L_BOTTOM_INSET, L_TOP_HYBRID, L_BOTTOM_HYBRID };
 
 // A screen's place: its top left in the picture and how many of the picture's pixels a console pixel
-// is (2 for the large screen of an inset layout).
+// is (2 for the large screen of an inset layout at 2x).
 struct Place {
 	int x, y;
 	bool shown;
@@ -947,8 +949,9 @@ struct Place {
 static uint32_t out[OUT_MAX_W * OUT_MAX_H];
 static unsigned outW = NDS_WIDTH, outH = 2 * NDS_HEIGHT;
 static int layout, gap, shapeW, shapeH;
-// Screen Sizes (0 even, 1 the top screen larger, 2 the bottom one) and Large Screen Size's zoom.
-static int sizes, largeZoom = 2;
+// Screen Sizes (0 even, 1 the top screen larger, 2 the bottom one), and Large Screen Size's zooms for the
+// large and small screens: 3 and 2 for 1.5x, so a console pixel is a whole number of the picture's on both.
+static int sizes, largeZoom = 2, smallZoom = 1;
 // The inset layouts: the large and small screens' zooms, how much of the small one shows (in 256ths)
 // and its corner (bit 0 set on the left, bit 1 at the top).
 static int insetLarge = 2, insetSmall = 1, insetAlpha = 256, insetCorner;
@@ -976,13 +979,15 @@ static void readLayout(void) {
 	layout = optionChoice(environ_cb, "arq_nds_layout", layouts, sizeof(layouts) / sizeof(layouts[0]), L_TOP_BOTTOM);
 	static const struct OptionChoice sizeChoices[] = { { "even", 0 }, { "top", 1 }, { "bottom", 2 } };
 	sizes = optionChoice(environ_cb, "arq_nds_screen_sizes", sizeChoices, sizeof(sizeChoices) / sizeof(sizeChoices[0]), 0);
-	static const struct OptionChoice zooms[] = { { "2x", 2 }, { "3x", 3 } };
-	largeZoom = optionChoice(environ_cb, "arq_nds_large_size", zooms, sizeof(zooms) / sizeof(zooms[0]), 2);
+	static const struct OptionChoice zooms[] = { { "1.33x", 43 }, { "1.5x", 32 }, { "2x", 21 }, { "3x", 31 } };
+	int const large = optionChoice(environ_cb, "arq_nds_large_size", zooms, sizeof(zooms) / sizeof(zooms[0]), 21);
+	largeZoom = large / 10;
+	smallZoom = large % 10;
 	static const struct OptionChoice insetSizes[] = { { "large-size", 0 }, { "half", 21 }, { "third", 31 }, { "quarter", 41 },
 		{ "two-thirds", 32 }, { "three-quarters", 43 } };
 	int const inset = optionChoice(environ_cb, "arq_nds_inset_size", insetSizes, sizeof(insetSizes) / sizeof(insetSizes[0]), 0);
 	insetLarge = inset ? inset / 10 : largeZoom;
-	insetSmall = inset ? inset % 10 : 1;
+	insetSmall = inset ? inset % 10 : smallZoom;
 	static const struct OptionChoice opacities[] = { { "100", 256 }, { "75", 192 }, { "50", 128 }, { "25", 64 } };
 	insetAlpha = optionChoice(environ_cb, "arq_nds_inset_opacity", opacities, sizeof(opacities) / sizeof(opacities[0]), 256);
 	static const struct OptionChoice corners[] = { { "lower-right", 0 }, { "lower-left", 1 }, { "upper-right", 2 }, { "upper-left", 3 } };
@@ -1073,22 +1078,23 @@ static void arrange(void) {
 	*first = (struct Place) { 0, 0, true, 1 };
 	*second = (struct Place) { 0, 0, true, 1 };
 	copyAt = (struct Place) { 0, 0, false, 1 };
-	int const Z = largeZoom;
+	int const Z = largeZoom, z = smallZoom;
 	switch (layout) {
 	case L_TOP_HYBRID:
 	case L_BOTTOM_HYBRID: {
-		// One screen at Z times the size, and a column beside it with both at the console's, each in the
-		// middle of its half.
+		// One screen large, and a column beside it with both small, each in the middle of its half. The
+		// column is the taller one below 2x.
 		struct Place* large = layout == L_TOP_HYBRID ? first : second;
 		struct Place* small = layout == L_TOP_HYBRID ? second : first;
 		bool const largeIsTop = large == &topAt;
-		int const half = NDS_HEIGHT * Z / 2, inHalf = (half - NDS_HEIGHT) / 2;
-		large->zoom = Z;
-		*small = (struct Place) { Z * NDS_WIDTH, (largeIsTop ? half : 0) + inHalf, true, 1 };
-		copyAt = (struct Place) { Z * NDS_WIDTH, (largeIsTop ? 0 : half) + inHalf, true, 1 };
+		int const height = NDS_HEIGHT * (Z > 2 * z ? Z : 2 * z);
+		int const half = height / 2, inHalf = (half - NDS_HEIGHT * z) / 2;
+		*large = (struct Place) { 0, (height - NDS_HEIGHT * Z) / 2, true, Z };
+		*small = (struct Place) { Z * NDS_WIDTH, (largeIsTop ? half : 0) + inHalf, true, z };
+		copyAt = (struct Place) { Z * NDS_WIDTH, (largeIsTop ? 0 : half) + inHalf, true, z };
 		copyIsTop = largeIsTop;
-		outW = (unsigned) (Z + 1) * NDS_WIDTH;
-		outH = (unsigned) Z * NDS_HEIGHT;
+		outW = (unsigned) (Z + z) * NDS_WIDTH;
+		outH = (unsigned) height;
 		break;
 	}
 	case L_TOP_INSET:
@@ -1117,30 +1123,33 @@ static void arrange(void) {
 		break;
 	default: {
 		// One screen over the other, or side by side: Screen Sizes makes one of them (the first shown, or
-		// the second; L2 swaps them) Z times the size, the other in the middle of the space beside it.
+		// the second; L2 swaps them) the large one, the other in the middle of the space beside it.
 		if (sizes) {
-			(sizes == 1 ? first : second)->zoom = Z;
+			first->zoom = sizes == 1 ? Z : z;
+			second->zoom = sizes == 1 ? z : Z;
 		}
 		// before is the screen above or on the left.
 		bool const sideBySide = layout == L_LEFT_RIGHT || layout == L_RIGHT_LEFT;
 		struct Place* before = layout == L_BOTTOM_TOP || layout == L_RIGHT_LEFT ? second : first;
 		struct Place* after = before == first ? second : first;
+		// The gap is in the console's pixels, as the small screen shows them.
+		int const between = gap * (sizes ? z : 1);
 		int const w1 = NDS_WIDTH * before->zoom, h1 = NDS_HEIGHT * before->zoom;
 		int const w2 = NDS_WIDTH * after->zoom, h2 = NDS_HEIGHT * after->zoom;
 		if (sideBySide) {
 			int const h = h1 > h2 ? h1 : h2;
 			before->y = (h - h1) / 2;
-			after->x = w1 + gap;
+			after->x = w1 + between;
 			after->y = (h - h2) / 2;
-			outW = (unsigned) (w1 + gap + w2);
+			outW = (unsigned) (w1 + between + w2);
 			outH = (unsigned) h;
 		} else {
 			int const w = w1 > w2 ? w1 : w2;
 			before->x = (w - w1) / 2;
 			after->x = (w - w2) / 2;
-			after->y = h1 + gap;
+			after->y = h1 + between;
 			outW = (unsigned) w;
-			outH = (unsigned) (h1 + gap + h2);
+			outH = (unsigned) (h1 + between + h2);
 		}
 		break;
 	}
@@ -1167,6 +1176,14 @@ static void arrange(void) {
 		outW = w;
 		outH = h;
 	}
+}
+
+// How many of the shown picture's pixels one of the layout's is: the renderer's resolution, or less when
+// the layout's small screen is already enlarged (1.5x, an inset of two thirds), as more would only repeat
+// what was drawn, at a small GPU's cost. A console pixel never gets fewer than the renderer drew.
+static int pictureScale(void) {
+	int const least = !topAt.shown ? bottomAt.zoom : !bottomAt.shown ? topAt.zoom : topAt.zoom < bottomAt.zoom ? topAt.zoom : bottomAt.zoom;
+	return (scale + least - 1) / least;
 }
 
 // Whether the inset layouts' small screen is see-through (Inset Screen Opacity), with both shown.
@@ -1911,7 +1928,7 @@ static bool softwareShow(const uint32_t* pixels, unsigned w, unsigned h) {
 
 static void present(void) {
 #ifdef ARQ_NDS_GPU
-	GfxTexture* target = gpu ? pictureTarget((int) shownW() * scale, (int) shownH() * scale) : NULL;
+	GfxTexture* target = gpu ? pictureTarget((int) shownW() * pictureScale(), (int) shownH() * pictureScale()) : NULL;
 	if (target) {
 		// The cursor goes over the 3D and captured texels too: on the engine on the bottom screen (row
 		// 192 says which screen engine A is on, line by line), they're left out under the cursor's cross.
@@ -1947,13 +1964,13 @@ static void present(void) {
 		}
 		int const top[3] = { topAt.shown ? topAt.x : -1, topAt.y, topAt.zoom };
 		int const bottom[3] = { bottomAt.shown ? bottomAt.x : -1, bottomAt.y, bottomAt.zoom };
-		int const copy[3] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop };
-		gpuPicture(gpu, target, out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, video2dSourceInfo(), video2dAffine(), top, bottom, copy,
+		int const copy[4] = { copyAt.shown ? copyAt.x : -1, copyAt.y, copyIsTop, copyAt.zoom };
+		gpuPicture(gpu, target, pictureScale(), out, (int) outW, (int) outH, (const uint32_t (*)[256]) info, video2dSourceInfo(), video2dAffine(), top, bottom, copy,
 		           rotation, seeThroughInset() ? insetUnder : NULL, seeThroughInset() ? insetAlpha : 256);
 		// The frame's capture, for the pictures after this one.
 		gpuCapture(gpu, video2dCapture());
 		pictureGiven(target);
-		video_cb(RETRO_HW_FRAME_BUFFER_VALID, shownW() * (unsigned) scale, shownH() * (unsigned) scale, 0);
+		video_cb(RETRO_HW_FRAME_BUFFER_VALID, shownW() * (unsigned) pictureScale(), shownH() * (unsigned) pictureScale(), 0);
 		return;
 	}
 #endif
@@ -2041,7 +2058,7 @@ static size_t overlayRunCount, overlayRunCapacity;
 static bool showsScreen(int x, int y) {
 	int sx, sy;
 	return onScreen(&topAt, &bottomAt, x, y, &sx, &sy) || onScreen(&bottomAt, &topAt, x, y, &sx, &sy) ||
-	       (copyAt.shown && x >= copyAt.x && y >= copyAt.y && x < copyAt.x + NDS_WIDTH && y < copyAt.y + NDS_HEIGHT);
+	       (copyAt.shown && x >= copyAt.x && y >= copyAt.y && x < copyAt.x + NDS_WIDTH * copyAt.zoom && y < copyAt.y + NDS_HEIGHT * copyAt.zoom);
 }
 
 // The space around the screens: black, or the background image, with the overlay image over it (with
@@ -2088,6 +2105,37 @@ static void layOutImages(bool onGpu) {
 	}
 }
 
+// A screen into the layout with its console pixels z wide and high: each row made once, then copied.
+static void enlarge(const uint32_t* restrict pixels, int atX, int atY, int z) {
+	for (int y = 0; y < NDS_HEIGHT; ++y) {
+		const uint32_t* const from = pixels + y * NDS_WIDTH;
+		uint32_t* const restrict to = out + (size_t) (atY + y * z) * outW + atX;
+		switch (z) {
+		case 1:
+			memcpy(to, from, NDS_WIDTH * sizeof(uint32_t));
+			break;
+		case 2:
+			for (int x = 0; x < NDS_WIDTH; ++x) {
+				to[x * 2] = to[x * 2 + 1] = from[x];
+			}
+			break;
+		case 3:
+			for (int x = 0; x < NDS_WIDTH; ++x) {
+				to[x * 3] = to[x * 3 + 1] = to[x * 3 + 2] = from[x];
+			}
+			break;
+		default:
+			for (int x = 0; x < NDS_WIDTH; ++x) {
+				to[x * 4] = to[x * 4 + 1] = to[x * 4 + 2] = to[x * 4 + 3] = from[x];
+			}
+			break;
+		}
+		for (int copy = 1; copy < z; ++copy) {
+			memcpy(to + (size_t) copy * outW, to, (size_t) NDS_WIDTH * z * sizeof(uint32_t));
+		}
+	}
+}
+
 static void compose(void) {
 	// The space around the screens is laid out when the layout changes; the screens cover the rest each
 	// frame.
@@ -2098,7 +2146,7 @@ static void compose(void) {
 #endif
 	static unsigned clearedW, clearedH;
 	static int clearedLayout = -1, clearedGap, clearedShape, clearedSizes, clearedZoom, clearedRotation;
-	int const insetKey = largeZoom * 10000 + insetLarge * 1000 + insetSmall * 100 + insetCorner;
+	int const insetKey = smallZoom * 100000 + largeZoom * 10000 + insetLarge * 1000 + insetSmall * 100 + insetCorner;
 	static bool clearedSwap, clearedOnGpu;
 	if (layout != clearedLayout || gap != clearedGap || swapped != clearedSwap || outW != clearedW || outH != clearedH || shapeW * 100 + shapeH != clearedShape ||
 	    sizes != clearedSizes || insetKey != clearedZoom || rotation != clearedRotation || onGpu != clearedOnGpu || imagesNew) {
@@ -2148,19 +2196,7 @@ static void compose(void) {
 				continue;
 			}
 		}
-		if (at->zoom == 1) {
-			for (int y = 0; y < NDS_HEIGHT; ++y) {
-				memcpy(out + (size_t) (at->y + y) * outW + at->x, screens[s].pixels + y * NDS_WIDTH, NDS_WIDTH * sizeof(uint32_t));
-			}
-			continue;
-		}
-		for (int y = 0; y < NDS_HEIGHT * at->zoom; ++y) {
-			const uint32_t* from = screens[s].pixels + (y / at->zoom) * NDS_WIDTH;
-			uint32_t* to = out + (size_t) (at->y + y) * outW + at->x;
-			for (int x = 0; x < NDS_WIDTH * at->zoom; ++x) {
-				to[x] = from[x / at->zoom];
-			}
-		}
+		enlarge(screens[s].pixels, at->x, at->y, at->zoom);
 	}
 	// A Lua script's drawing, over each screen where it is.
 	for (int s = 0; s < 2; ++s) {
@@ -2185,10 +2221,7 @@ static void compose(void) {
 		}
 	}
 	if (copyAt.shown) {
-		const uint32_t* pixels = screens[copyIsTop ? 0 : 1].pixels;
-		for (int y = 0; y < NDS_HEIGHT; ++y) {
-			memcpy(out + (size_t) (copyAt.y + y) * outW + copyAt.x, pixels + y * NDS_WIDTH, NDS_WIDTH * sizeof(uint32_t));
-		}
+		enlarge(screens[copyIsTop ? 0 : 1].pixels, copyAt.x, copyAt.y, copyAt.zoom);
 	}
 	drawCursor();
 	if (images[1] && !onGpu) {
@@ -2501,6 +2534,34 @@ bool retro_load_game(const struct retro_game_info* game) {
 		free(firmware);
 		free(rom);
 		arqLoadError(environ_cb, log_cb, "arqNDS", "the game couldn't be read");
+		return false;
+	}
+	// Soft patches: a .bps, .ups or .ips beside the game, named as it is. One made for another dump of the
+	// game leaves it as it was.
+	char patchName[256] = "";
+	void* patched = rom;
+	int const patches = patchGame(game->path, &patched, &nr, patchName, sizeof(patchName));
+	rom = patched;
+	if (patches) {
+		char text[320];
+		if (patches < 0) {
+			snprintf(text, sizeof(text), "%s doesn't fit this game, which runs unpatched", patchName);
+		} else if (patches == 1) {
+			snprintf(text, sizeof(text), "Patched");
+		} else {
+			snprintf(text, sizeof(text), "Patched with %d patches", patches);
+		}
+		say(text);
+		if (log_cb) {
+			log_cb(patches < 0 ? RETRO_LOG_WARN : RETRO_LOG_INFO, "arqNDS: %s\n", text);
+		}
+	}
+	if (nr < 0x200) {
+		free(bios9);
+		free(bios7);
+		free(firmware);
+		free(rom);
+		arqLoadError(environ_cb, log_cb, "arqNDS", "the patched game is too short to be one");
 		return false;
 	}
 	// A DSi title, or a DSi-enhanced game the Console option puts on a DSi.
@@ -2961,7 +3022,7 @@ void retro_run(void) {
 	arrange();
 	if (shownW() != oldW || shownH() != oldH || geometryAgain) {
 		geometryAgain = false;
-		tellSize(shownW() * (unsigned) scale, shownH() * (unsigned) scale);
+		tellSize(shownW() * (unsigned) pictureScale(), shownH() * (unsigned) pictureScale());
 	}
 	// KEYINPUT's bits (A B Select Start Right Left Up Down R L) and EXTKEYIN's (X Y), 0 when pressed.
 	static const unsigned keyIds[10] = { RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_SELECT,
@@ -3064,7 +3125,7 @@ void retro_run(void) {
 	pairFrameEnd();
 	updateRumble();
 	if (skip && canDupe && shownW() == oldW && shownH() == oldH) {
-		video_cb(NULL, shownW() * (unsigned) scale, shownH() * (unsigned) scale, 0);
+		video_cb(NULL, shownW() * (unsigned) pictureScale(), shownH() * (unsigned) pictureScale(), 0);
 	} else {
 		compose();
 		present();
@@ -3220,7 +3281,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 }
 
 void retro_get_system_av_info(struct retro_system_av_info* info) {
-	avInfo(info, shownW() * (unsigned) scale, shownH() * (unsigned) scale);
+	avInfo(info, shownW() * (unsigned) pictureScale(), shownH() * (unsigned) pictureScale());
 }
 
 void retro_set_controller_port_device(unsigned port, unsigned device) {

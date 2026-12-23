@@ -38,7 +38,9 @@ layout(push_constant) uniform Constants {
 	ivec2 bottom;
 	int scale;
 	int topZoom, bottomZoom;
-	// A second showing of one screen at the console's size (x below 0 for none): the top one, or the
+	// How many of the shown picture's pixels one of the layout's is: scale, or less
+	int outScale;
+	// A second showing of one screen, copyZoom of the layout's pixels a console pixel (x below 0 for none): the top one, or the
 	// bottom one with copyIsTop 0
 	ivec2 copy;
 	int copyIsTop;
@@ -49,6 +51,7 @@ layout(push_constant) uniform Constants {
 	int images;
 	// How much of the inset screen shows over the large one, in 256ths (256 for all of it)
 	int insetAlpha;
+	int copyZoom;
 } k;
 
 layout(location = 0) in vec2 at;
@@ -220,11 +223,11 @@ uint objColor(int engine, int n, ivec2 s, ivec2 sub) {
 	return (c & 0x7FFFu) | 0x8000u;
 }
 
-// A screen's pixel: p at the render's resolution, l at the layout's, o the layout's pixel there.
+// A screen's pixel: p in the shown picture before it turns, l at the layout's, o the layout's pixel there.
 vec4 shade(bool onTop, ivec2 origin, int zoom, ivec2 p, ivec2 l, vec4 o) {
 	ivec2 s = (l - origin) / zoom;
 	// The pixel's place on the screen at the render's resolution.
-	ivec2 h = (p - origin * k.scale) / zoom;
+	ivec2 h = (p - origin * k.outScale) * k.scale / (zoom * k.outScale);
 	// The engine on this screen.
 	uint lineA = texelFetch(info, ivec2(s.y, 192), 0).r;
 	int engine = ((lineA & 0x400000u) != 0u) == onTop ? 0 : 1;
@@ -292,8 +295,8 @@ vec4 shade(bool onTop, ivec2 origin, int zoom, ivec2 p, ivec2 l, vec4 o) {
 vec4 screens() {
 	// Where on the layout, before it turns, this pixel of the shown picture is.
 	vec2 a = k.turns == 1 ? vec2(at.y, 1.0 - at.x) : k.turns == 2 ? 1.0 - at : k.turns == 3 ? vec2(1.0 - at.y, at.x) : at;
-	ivec2 p = clamp(ivec2(a * vec2(k.size * k.scale)), ivec2(0), k.size * k.scale - 1);
-	ivec2 l = p / k.scale;
+	ivec2 p = clamp(ivec2(a * vec2(k.size * k.outScale)), ivec2(0), k.size * k.outScale - 1);
+	ivec2 l = p / k.outScale;
 	vec4 o = vec4(texelFetch(layout2d, l, 0).rgb, 1.0);
 	bool inTop = k.top.x >= 0 && all(greaterThanEqual(l, k.top)) && all(lessThan(l, k.top + ivec2(256, 192) * k.topZoom));
 	bool inBottom = k.bottom.x >= 0 && all(greaterThanEqual(l, k.bottom)) && all(lessThan(l, k.bottom + ivec2(256, 192) * k.bottomZoom));
@@ -301,13 +304,13 @@ vec4 screens() {
 	ivec2 origin = onTop ? k.top : k.bottom;
 	int zoom = onTop ? k.topZoom : k.bottomZoom;
 	if (!onTop && !inBottom) {
-		if (k.copy.x < 0 || any(lessThan(l, k.copy)) || any(greaterThanEqual(l, k.copy + ivec2(256, 192)))) {
+		if (k.copy.x < 0 || any(lessThan(l, k.copy)) || any(greaterThanEqual(l, k.copy + ivec2(256, 192) * k.copyZoom))) {
 			// The space around the screens.
 			return (k.images & 1) != 0 ? vec4(texture(background, at).rgb, 1.0) : o;
 		}
 		onTop = k.copyIsTop != 0;
 		origin = k.copy;
-		zoom = 1;
+		zoom = k.copyZoom;
 	}
 	vec4 c = shade(onTop, origin, zoom, p, l, o);
 	if (inTop && inBottom && k.insetAlpha < 256) {

@@ -97,13 +97,13 @@ struct PictureConstants {
 	int32_t bottom[2];
 	int32_t scale;
 	int32_t topZoom, bottomZoom;
-	// The shader's ivec2s sit on 8 bytes.
-	int32_t pad;
+	int32_t outScale;
 	int32_t copy[2];
 	int32_t copyIsTop;
 	int32_t turns;
 	int32_t images;
 	int32_t insetAlpha;
+	int32_t copyZoom;
 };
 
 struct CaptureConstants {
@@ -154,6 +154,7 @@ struct Gpu {
 	bool pictures;
 	// The picture's layout at the console's resolution, and video2d3dInfo's words.
 	GfxTexture* layout;
+	int layoutW, layoutH;
 	GfxTexture* under;
 	GfxTexture* info;
 	// The background and overlay images (gpuSetImage), or NULL.
@@ -779,8 +780,8 @@ struct Gpu3dRenderer gpuRenderer(struct Gpu* gpu) {
 
 static GfxTexture* texture(struct Gpu* G, int width, int height, enum GfxFormat format, unsigned usage);
 
-static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
-                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
+static void picture(struct Gpu* G, GfxTexture* target, int outScale, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
+                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[4],
                 int turns, const uint32_t* under, int insetAlpha) {
 	GfxDevice* D = G->device;
 	if (!G->pictures) {
@@ -791,6 +792,18 @@ static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, i
 	}
 	width = width > GPU_LAYOUT_MAX_W ? GPU_LAYOUT_MAX_W : width;
 	height = height > GPU_LAYOUT_MAX_H ? GPU_LAYOUT_MAX_H : height;
+	if (width > G->layoutW || height > G->layoutH) {
+		// Larger than any before: most layouts fit what it starts with.
+		int const w = width > G->layoutW ? width : G->layoutW, h = height > G->layoutH ? height : G->layoutH;
+		GfxTexture* const larger = texture(G, w, h, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+		if (!larger) {
+			return;
+		}
+		gfxDestroyTexture(D, G->layout);
+		G->layout = larger;
+		G->layoutW = w;
+		G->layoutH = h;
+	}
 	gfxUploadTexture(D, G->layout, 0, 0, width, height, layout, (size_t) width * sizeof(uint32_t));
 	gfxUploadTexture(D, G->info, 0, 0, 256, 386, info, 0);
 	bool const resampled = affine && (affine->any[0] || affine->any[1] || affine->objAny[0] || affine->objAny[1]);
@@ -858,7 +871,7 @@ static void picture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, i
 	} else {
 		insetAlpha = 256;
 	}
-	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], 0, { copy[0], copy[1] }, copy[2], turns, images, insetAlpha };
+	struct PictureConstants const pk = { { width, height }, { top[0], top[1] }, { bottom[0], bottom[1] }, G->scale, top[2], bottom[2], outScale, { copy[0], copy[1] }, copy[2], turns, images, insetAlpha, copy[3] };
 	gfxConstants(D, &pk, sizeof(pk));
 	gfxBindTexture(D, 0, G->layout, (struct GfxSampler) { 0 });
 	gfxBindTexture(D, 1, G->info, (struct GfxSampler) { 0 });
@@ -985,11 +998,11 @@ bool gpuSetTextureScale(struct Gpu* G, int factor, bool smooth) {
 	return true;
 }
 
-void gpuPicture(struct Gpu* G, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
-                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
+void gpuPicture(struct Gpu* G, GfxTexture* target, int outScale, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
+                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[4],
                 int turns, const uint32_t* under, int insetAlpha) {
 	timerStart(G, 1);
-	picture(G, target, layout, width, height, info, sources, affine, top, bottom, copy, turns, under, insetAlpha);
+	picture(G, target, outScale, layout, width, height, info, sources, affine, top, bottom, copy, turns, under, insetAlpha);
 	timerStop(G, 1);
 }
 
@@ -1059,7 +1072,8 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size
 	for (int i = 0; i < 2; ++i) {
 		G->frame3d[i] = texture(G, WIDTH * G->scale, HEIGHT * G->scale, GFX_FORMAT_R32UI, GFX_TEXTURE_TARGET | GFX_TEXTURE_SAMPLED);
 	}
-	G->layout = texture(G, GPU_LAYOUT_MAX_W, GPU_LAYOUT_MAX_H, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
+	G->layoutW = G->layoutH = 1368;
+	G->layout = texture(G, G->layoutW, G->layoutH, GFX_FORMAT_BGRA8, GFX_TEXTURE_SAMPLED);
 	G->info = texture(G, 256, 386, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->sources = texture(G, 256, 384, GFX_FORMAT_R32UI, GFX_TEXTURE_SAMPLED);
 	G->atlas = texture(G, ATLAS, ATLAS, GFX_FORMAT_RGBA8, GFX_TEXTURE_SAMPLED);

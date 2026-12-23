@@ -47,15 +47,16 @@ int gpuScale(const struct Gpu* gpu);
 bool gpuSetTextureScale(struct Gpu* gpu, int factor, bool smooth);
 
 // The largest layout gpuPicture takes, at the console's resolution.
-enum { GPU_LAYOUT_MAX_W = 1368, GPU_LAYOUT_MAX_H = 1368 };
+enum { GPU_LAYOUT_MAX_W = 2880, GPU_LAYOUT_MAX_H = 2880 };
 // The largest inset screen, at the layout's resolution (three times the console's).
 enum { GPU_UNDER_W = 768, GPU_UNDER_H = 576 };
 
-// Draws the picture into target, scale times width by height: layout is the screens as laid out at the
+// Draws the picture into target, scale times width by height (gpuScale, or less for a layout whose screens are
+// all enlarged): layout is the screens as laid out at the
 // console's resolution (0xFFRRGGBB, width a row), info video2d3dInfo's words (video.h), and top and bottom
 // where the screens are in it and how many of its pixels a console pixel is (x below 0 for one not shown;
-// where they overlap, the one with fewer is on top); copy, a second showing of one at the console's size
-// (x below 0 for none; then 1 for the top screen, 0 for the bottom); and turns, the quarter turns
+// where they overlap, the one with fewer is on top); copy, a second showing of one
+// (x below 0 for none; then 1 for the top screen, 0 for the bottom, and its pixels a console pixel); and turns, the quarter turns
 // clockwise the picture is given (the target the other way round for an odd count). The 3D frames at the render's resolution are
 // drawn from the first call on, so the first picture has the console's.
 // The background image (which 0), behind the screens in the space around them, or the overlay image
@@ -68,8 +69,8 @@ bool gpuSetImage(struct Gpu* gpu, int which, const uint32_t* pixels, int width, 
 // sources is video2dSourceInfo's words, for the screens' captured texels, and affine video2dAffine's
 // (or NULL), for the rotated and scaled BGs sampled again at the render's resolution.
 struct Video2dAffine;
-void gpuPicture(struct Gpu* gpu, GfxTexture* target, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
-                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[3],
+void gpuPicture(struct Gpu* gpu, GfxTexture* target, int scale, const uint32_t* layout, int width, int height, const uint32_t (*info)[256],
+                const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[4],
                 int turns, const uint32_t* under, int insetAlpha);
 // The frame's display capture (video2dCapture's, which it marks taken) made again at the render's
 // resolution, into the renderer's copy of the bank, for the pictures after this one.

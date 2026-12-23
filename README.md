@@ -88,7 +88,15 @@ The build makes:
 
 It opens game cards and DSiware (`.nds`, `.dsi`, `.srl`, `.ids`), on their own or in a `.zip` or
 `.7z`. A DSiware title in an archive may be its content file (named by its eight-digit content ID)
-with its TMD; the core picks the content the TMD names first. The system folder holds:
+with its TMD; the core picks the content the TMD names first.
+
+A patch in the game's folder, named as the game is, applies as the game loads: for `Game.nds` or
+`Game.zip`, `Game.bps`, `Game.ups` or `Game.ips`, and more in turn as `Game.ips1`, `Game.ips2` and
+so on. The game's file stays as it is. BPS and UPS patches say which dump they're for, and with
+another one a message says so and the game runs unpatched; IPS can't tell, and reaches only the first
+16 MB. xdelta patches aren't read: make the patched game with an xdelta tool, or convert the patch to BPS.
+
+The system folder holds:
 
 | File | What it is |
 |---|---|
@@ -159,7 +167,7 @@ and the frames drawn are the same.
 The layouts put the screens one over the other, side by side, one alone, or one large with
 the other in a corner over it (inset), or Hybrid: one large with both beside it at the
 console's (L2 swaps them). Screen Sizes makes one of two stacked or side-by-side screens the large
-one, and Large Screen Size makes the large screen twice or three times the console's size. For the
+one, and Large Screen Size makes the large screen 1.33, 1.5, 2 or 3 times the small one's (57, 60, 67 or 75% of the two together). For the
 inset layouts, Inset Screen Size sets the small screen's share of the large one's width (a half, a
 third, a quarter, two thirds or three quarters), Inset Screen Opacity lets the large screen show
 through it (100% to 25%, in every renderer), and Inset Screen Corner picks its corner. Picture
