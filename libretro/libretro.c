@@ -2536,8 +2536,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 		arqLoadError(environ_cb, log_cb, "arqNDS", "the game couldn't be read");
 		return false;
 	}
-	// Soft patches: a .bps, .ups or .ips beside the game, named as it is. One made for another dump of the
-	// game leaves it as it was.
+	// Soft patches: a .bps, .ups, .ips or .xdelta beside the game, named as it is. One made for another dump
+	// of the game leaves it as it was.
 	char patchName[256] = "";
 	void* patched = rom;
 	int const patches = patchGame(game->path, &patched, &nr, patchName, sizeof(patchName));

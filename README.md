@@ -91,10 +91,10 @@ It opens game cards and DSiware (`.nds`, `.dsi`, `.srl`, `.ids`), on their own o
 with its TMD; the core picks the content the TMD names first.
 
 A patch in the game's folder, named as the game is, applies as the game loads: for `Game.nds` or
-`Game.zip`, `Game.bps`, `Game.ups` or `Game.ips`, and more in turn as `Game.ips1`, `Game.ips2` and
-so on. The game's file stays as it is. BPS and UPS patches say which dump they're for, and with
-another one a message says so and the game runs unpatched; IPS can't tell, and reaches only the first
-16 MB. xdelta patches aren't read: make the patched game with an xdelta tool, or convert the patch to BPS.
+`Game.zip`, `Game.bps`, `Game.ups`, `Game.ips` or `Game.xdelta`, and more in turn as `Game.ips1`,
+`Game.ips2` and so on. The game's file stays as it is. BPS, UPS and most xdelta patches say which dump
+they're for, and with another one a message says so and the game runs unpatched. IPS can't tell, nor can
+an xdelta patch made without checksums, and IPS reaches only the first 16 MB.
 
 The system folder holds:
 
