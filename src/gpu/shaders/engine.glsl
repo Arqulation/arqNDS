@@ -18,7 +18,8 @@ uvec3 brighten(uvec3 c, uint y, bool up) {
 // Where the 3D at the render's resolution has no pixel, the layer below shows.
 uvec3 over3d(uint word, uint line, ivec2 h, int scale) {
 	uint op = (word >> 18) & 7u;
-	int x = (h.x + int((line >> 12) & 511u) * scale) % (512 * scale);
+	int x = h.x + int((line >> 12) & 511u) * scale;
+	x -= x >= 512 * scale ? 512 * scale : 0;
 	uvec3 c = rgb(word);
 	if (x < 256 * scale) {
 		ivec2 q = ivec2(x, h.y);

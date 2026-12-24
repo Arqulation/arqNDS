@@ -17,6 +17,34 @@ const uint F_SHADOW = 1u << 30;
 // The third word of a pixel no edge covers in part.
 const uint COVERED = 31u << 24;
 
+// A polygon on one of its lines, as scene.vert gives it to polygon.glsl: its mode in bits 0 and 1, alpha
+// from bit 4, ID from bit 10 and texture's repeats, flips and size at bits 16 to 25 (as the texture
+// parameters have them); the depth test for equal, fog, and depth written by translucent pixels.
+const uint P_EQUAL = 1u << 2;
+const uint P_FOG = 1u << 3;
+const uint P_DEPTH = 1u << 9;
+// Its top or bottom line; textured; W-buffered; translucent by its alpha or its texture's format.
+const uint P_ENDS = 1u << 26;
+const uint P_TEXTURED = 1u << 27;
+const uint P_WBUFFER = 1u << 28;
+const uint P_TRANSLUCENT = 1u << 29;
+// The left and the right edge pass more than a pixel on the line.
+const uint P_LEFT_RUN = 1u << 30;
+const uint P_RIGHT_RUN = 1u << 31;
+
+// Two signed numbers in a word.
+uint pack16(int low, int high) {
+	return (uint(low) & 0xFFFFu) | uint(high) << 16;
+}
+
+int low16(uint w) {
+	return int(w << 16) >> 16;
+}
+
+int high16(uint w) {
+	return int(w) >> 16;
+}
+
 // A 24-bit depth as the depth target has it, exactly: a float from 0 to just under 1.
 float depthOf(uint depth) {
 	return float(depth & 0xFFFFFFu) * (1.0 / 16777216.0);

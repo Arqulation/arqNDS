@@ -65,15 +65,16 @@ void main() {
 	}
 	// Anti-aliasing: an opaque polygon's edge pixels mixed with what they covered, by how much of each
 	// the polygon covers. Over a transparent pixel the color stays and the coverage becomes the alpha.
+	// (x * 2115 >> 16 is x / 31 for x up to 63 * 31, without a division)
 	uint cover = (px.z >> 24) & 31u;
 	if ((d3 & 0x10u) != 0u && cover < 31u) {
 		uint ba = (px.z >> 18) & 31u;
 		if (ba == 0u) {
-			a = a * cover / 31u;
+			a = (a * cover * 2115u) >> 16;
 		} else {
 			uvec3 bc = uvec3(px.z & 63u, (px.z >> 6) & 63u, (px.z >> 12) & 63u);
-			c = (c * cover + bc * (31u - cover)) / 31u;
-			a = (a * cover + ba * (31u - cover)) / 31u;
+			c = ((c * cover + bc * (31u - cover)) * 2115u) >> 16;
+			a = ((a * cover + ba * (31u - cover)) * 2115u) >> 16;
 		}
 	}
 	o = uvec4(c.r | c.g << 6 | c.b << 12 | a << 24, 0u, 0u, 0u);

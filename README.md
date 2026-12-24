@@ -201,13 +201,12 @@ OpenGL ES 3 context, or the GPU lacks what it needs) a message says why and Soft
 GPU Renderer Mode is Exact by default: the 3D drawn line by line with the console's rules, the same
 pixels as Software's. Fast draws each polygon as whole triangles with the GPU's own depth test and
 blending and needs no framebuffer fetch, so it suits small GPUs: in RetroArch on a Snapdragon 4 Gen 2
-handheld's Adreno 613, a 3D-heavy map stays at full speed in Fast up to 2x on OpenGL and nearly so at
-3x on Vulkan, where Exact manages 43 frames a second at 1x on OpenGL and 31 at 2x on Vulkan. In exchange, polygon edges and texture positions sit a little
-differently, translucent polygons are blended the GPU's way, and edge marking, fog, anti-aliasing,
-shadow polygons, wire-frame and line polygons and the rear-plane bitmap are left out. 3D
-Anti-Aliasing Off turns off the edge smoothing a game asks for, in every renderer; in Exact mode that
-lets solid polygons take the faster path that doesn't read back the pixels (37 to 45 frames a second
-on that map).
+handheld's Adreno 613, a 3D-heavy map stays at full speed at 3x on Vulkan in Fast, where Exact manages
+41 frames a second (and full speed at 2x, on Vulkan and OpenGL). In exchange, polygon edges and texture
+positions sit a little differently, translucent polygons are blended the GPU's way, and edge marking,
+fog, anti-aliasing, shadow polygons, wire-frame and line polygons and the rear-plane bitmap are left
+out. 3D Anti-Aliasing Off turns off the edge smoothing a game asks for, in every renderer; in Exact mode
+that lets solid polygons take the faster path that doesn't read back the pixels.
 A display capture is made again on the GPU at its resolution, and where a screen shows what it wrote
 (VRAM display, a direct color bitmap background or a bitmap OBJ, as motion blur and the 3D on both
 screens use it) the picture shows the GPU's copy. The game itself still reads the capture at the

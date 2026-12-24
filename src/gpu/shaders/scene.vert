@@ -1,21 +1,11 @@
 #version 450
-// A corner of one line of one of gpu.c's polygons: two triangles over the pixels the polygon covers on
-// the line, as gpu3d.c's drawPolygon finds them. Where its edges cross the line (rounded half up, with
-// x-major edges covering what they pass on the line), less the right pixel for "small" polygons and
-// for a vertical right edge; and the color, texture coordinates and depth where the line meets the
-// left and right edges, which scene.frag takes across the span.
-//
-// The corners come six to a line, and at a scale above 1 that many lines for each 1x line in gpu.c's
-// list (which leaves out the bottom line of "small" polygons). The rules are the same on the finer
-// grid, with the vertices at their pixels' top left corners: the edges cross each of its lines, and
-// what the 3D engine adds past them (the right pixel, the bottom line) is a whole 1x pixel.
+// A corner of one line of one of gpu.c's polygons: two triangles over the pixels lines.frag found the
+// polygon covers on it, four corners to a line, with what polygon.glsl reads of it.
 
-// gpu.c's polygons (struct Shape, two words each), then their corners (struct Point, two words each),
-// then the list of lines (the polygon from bit 8 and the 1x line, four to a word): words of four, as
-// two texels each, 1024 words a row.
-layout(set = 0, binding = 2) uniform usampler2D data;
-// The toon table, DISP3DCNT, the alpha test's reference, the scale, where the lines start and the
-// textures' scale (polygon.glsl's).
+layout(set = 0, binding = 2) uniform usampler2D lines0;
+layout(set = 0, binding = 3) uniform usampler2D lines1;
+layout(set = 0, binding = 4) uniform usampler2D lines2;
+// polygon.glsl's
 layout(push_constant) uniform Constants {
 	uvec4 toon[4];
 	uint disp3dcnt;
@@ -25,197 +15,29 @@ layout(push_constant) uniform Constants {
 	int texScale;
 } k;
 
-// The polygon, the left and right edges' x, and whether the line is the polygon's top or bottom (bit
-// 0) and whether it's textured (bit 1).
-layout(location = 0) flat out ivec4 vSpan;
-// Depth, 1/W, red and green on the left edge, then blue and the texture coordinates; the same on the
-// right. All but depth are times 1/W.
+// What polygon.glsl reads, as it has it.
+layout(location = 0) flat out uvec4 vPoly;
 layout(location = 1) flat out vec4 vLeftA;
 layout(location = 2) flat out vec3 vLeftB;
 layout(location = 3) flat out vec4 vRightA;
 layout(location = 4) flat out vec3 vRightB;
-// The polygon's attributes, texture parameters, texture's place in the atlas and least depth.
-layout(location = 5) flat out uvec4 vShape;
-// For anti-aliasing (polygon.glsl): where the left and right edges cross the line exactly, and the
-// pixels each passes on the line where it's x-major (first and last; first above last where not).
-layout(location = 6) flat out vec2 vEx;
-layout(location = 7) flat out ivec4 vRuns;
-
-// A corner: its position on the grid, its depth above the polygon's least, its 1/W, and its color and
-// texture coordinates times 1/W.
-struct Point {
-	int x, y;
-	float depth, iw, r, g, b, s, t;
-};
-
-// Where an edge crosses the line (rounded, and exactly), whether the edge is vertical, the pixels it
-// passes on the line where it's x-major, and its values there.
-struct Span {
-	int x;
-	bool vertical;
-	float depth, iw, r, g, b, s, t;
-	float ex;
-	int runMin, runMax;
-};
-
-uvec4 word(uint i) {
-	ivec2 at = ivec2(int(i & 1023u) * 2, int(i >> 10));
-	return uvec4(texelFetch(data, at, 0).xy, texelFetch(data, at + ivec2(1, 0), 0).xy);
-}
-
-Point point(uint at) {
-	uvec4 a = word(at), b = word(at + 1u);
-	Point p;
-	p.x = (int(a.x << 16) >> 16) * k.scale;
-	p.y = (int(a.x) >> 16) * k.scale;
-	p.depth = uintBitsToFloat(a.y);
-	p.iw = uintBitsToFloat(a.z);
-	p.r = uintBitsToFloat(a.w);
-	p.g = uintBitsToFloat(b.x);
-	p.b = uintBitsToFloat(b.y);
-	p.s = uintBitsToFloat(b.z);
-	p.t = uintBitsToFloat(b.w);
-	return p;
-}
-
-// floor(a / b) for b above 0, exactly: by floats, which some GPUs divide much faster than integers,
-// then corrected by the remainder. The quotient here is at most the scaled screen's width, so the float
-// one is within 1 of it.
-int floorDiv(int a, int b) {
-	int q = int(floor(float(a) / float(b)));
-	int r = a - q * b;
-	return r < 0 ? q - 1 : r >= b ? q + 1 : q;
-}
-
-// x + dx * m / dy rounded half up, exactly (gpu3d.c's (int) (x + dx * f + 0.5) in doubles).
-int crossing(int x, int dx, int m, int dy) {
-	if (dy < 0) {
-		dy = -dy;
-		m = -m;
-	}
-	return x + floorDiv(2 * dx * m + dy, 2 * dy);
-}
-
-// gpu3d.c's edgeAt: the edge from a to b where it crosses line y (a alone where they're the same).
-Span spanAt(Point a, Point b, int y) {
-	int dy = b.y - a.y;
-	float f = dy != 0 ? float(y - a.y) / float(dy) : 0.0;
-	Span s;
-	s.x = dy != 0 ? crossing(a.x, b.x - a.x, y - a.y, dy) : a.x;
-	s.vertical = false;
-	s.ex = float(a.x) + float(b.x - a.x) * f;
-	s.runMin = 0;
-	s.runMax = -1;
-	s.depth = a.depth + (b.depth - a.depth) * f;
-	s.iw = a.iw + (b.iw - a.iw) * f;
-	s.r = a.r + (b.r - a.r) * f;
-	s.g = a.g + (b.g - a.g) * f;
-	s.b = a.b + (b.b - a.b) * f;
-	s.s = a.s + (b.s - a.s) * f;
-	s.t = a.t + (b.t - a.t) * f;
-	return s;
-}
-
-// The spans found so far on the line: the first that is furthest left and the first furthest right.
-Span left, right;
-bool found = false;
-
-void add(Span s) {
-	if (!found) {
-		left = s;
-		right = s;
-		found = true;
-		return;
-	}
-	if (s.x < left.x) {
-		left = s;
-	}
-	if (s.x > right.x) {
-		right = s;
-	}
-}
+layout(location = 5) flat out uvec2 vEdges;
 
 void main() {
-	int N = k.scale;
-	int corner = gl_VertexIndex % 6;
-	int row = gl_VertexIndex / 6;
-	int entry = row / N;
-	uint line = word(k.lines + uint(entry >> 2))[entry & 3];
-	uint polygon = line >> 8;
-	int y = int(line & 255u) * N + (row - entry * N);
-	uvec4 shape = word(polygon * 2u), more = word(polygon * 2u + 1u);
-	uint info = shape.w;
-	int n = int(info & 15u);
-	bool small = (info & 32u) != 0u, isLine = (info & 64u) != 0u;
-	uint first = info >> 8;
-	int minY = int(more.x), maxY = int(more.y);
-	// The finer lines of the bottom 1x line all have its span.
-	int ey = min(y, maxY * N);
-	int coverMin = 1 << 30, coverMax = -(1 << 30);
-	Point p0 = point(first);
-	Point a = p0;
-	for (int i = 0; i < n; ++i) {
-		Point b = i + 1 < n ? point(first + uint(2 * (i + 1))) : p0;
-		int y0 = min(a.y, b.y), y1 = max(a.y, b.y);
-		if (ey >= y0 && ey <= y1) {
-			int dx = b.x - a.x, dy = b.y - a.y;
-			int runMin = 0, runMax = -1;
-			// An edge moving more than a pixel a line covers every pixel it passes on the line. A line
-			// polygon has nothing between its edges, so on the finer grid it covers what it passes over
-			// the last N lines, to stay a whole 1x pixel thick (on the bottom 1x line's finer lines too,
-			// which taper its end).
-			int from = isLine ? max(y - N + 1, y0) : ey, to = min((isLine ? y : ey) + 1, y1);
-			if (dy != 0 && abs(dx) > abs(dy) && from < to) {
-				bool down = a.y < b.y;
-				int lx = down ? a.x : b.x, ly = down ? a.y : b.y;
-				int c0 = crossing(lx, down ? dx : -dx, from - ly, down ? dy : -dy);
-				int c1 = crossing(lx, down ? dx : -dx, to - ly, down ? dy : -dy);
-				coverMin = min(coverMin, min(c0, c1));
-				coverMax = max(coverMax, max(c0, c1));
-				runMin = min(c0, c1);
-				runMax = max(c0, c1);
-			}
-			if (y0 == y1) {
-				add(spanAt(a, a, ey));
-				add(spanAt(b, b, ey));
-			} else {
-				Span s = spanAt(a, b, ey);
-				s.vertical = a.x == b.x;
-				s.runMin = runMin;
-				s.runMax = runMax;
-				add(s);
-			}
-		}
-		a = b;
-	}
-	int x0 = 0, x1 = 0;
-	if (found) {
-		int lx = min(left.x, coverMin), rx = max(right.x, coverMax);
-		bool shorter = !isLine && (small || (right.vertical && rx == right.x)) && rx > lx;
-		// gpu3d.c's: with anti-aliasing, an opaque polygon's left edge starts at the pixel it crosses.
-		int mode = int((shape.x >> 4) & 3u);
-		bool wire = ((shape.x >> 16) & 31u) == 0u;
-		if ((k.disp3dcnt & 0x10u) != 0u && more.w == 0u && !wire && mode != 3 && left.runMax < left.runMin && !left.vertical) {
-			lx = min(lx, int(floor(left.ex)));
-		}
-		rx = shorter ? rx - 1 : rx + N - 1;
-		x0 = max(lx, 0);
-		x1 = max(min(rx, 256 * N - 1) + 1, x0);
-	} else {
-		left = Span(0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, -1);
-		right = left;
-	}
-	// Corners 0 to 5: top left, bottom left, bottom right, top left, bottom right, top right. A line with
-	// no pixels has all six at one place.
-	bool toRight = corner == 2 || corner == 4 || corner == 5, below = corner == 1 || corner == 2 || corner == 4;
+	int corner = gl_VertexIndex & 3;
+	int row = gl_VertexIndex >> 2;
+	ivec2 at0 = ivec2((row & 1023) * 2, row >> 10), at1 = at0 + ivec2(1, 0);
+	uvec4 a0 = texelFetch(lines0, at0, 0), b0 = texelFetch(lines0, at1, 0);
+	int x0 = int(a0.x & 0xFFFFu), x1 = int(a0.x >> 16), y = int(a0.y);
+	// Corners 0 to 3: top left, bottom left, bottom right, top right. A line with no pixels has all four at
+	// one place.
+	bool toRight = corner >= 2, below = corner == 1 || corner == 2;
 	vec2 at = vec2(toRight ? x1 : x0, below && x1 > x0 ? y + 1 : y);
-	gl_Position = vec4(at / vec2(128.0 * float(N), 96.0 * float(N)) - 1.0, 0.5, 1.0);
-	vSpan = ivec4(int(polygon), left.x, right.x, (y < minY * N + N || y >= maxY * N ? 1 : 0) | int(info & 16u) >> 3 | int(info & 128u) >> 5 | (more.w != 0u ? 8 : 0));
-	vEx = vec2(left.ex, right.ex);
-	vRuns = ivec4(left.runMin, left.runMax, right.runMin, right.runMax);
-	vShape = uvec4(shape.xyz, more.z);
-	vLeftA = vec4(left.depth, left.iw, left.r, left.g);
-	vLeftB = vec3(left.b, left.s, left.t);
-	vRightA = vec4(right.depth, right.iw, right.r, right.g);
-	vRightB = vec3(right.b, right.s, right.t);
+	gl_Position = vec4(at / vec2(128.0 * float(k.scale), 96.0 * float(k.scale)) - 1.0, 0.5, 1.0);
+	vPoly = uvec4(a0.w, b0.x, a0.z, b0.y);
+	vEdges = b0.zw;
+	vLeftA = uintBitsToFloat(texelFetch(lines1, at0, 0));
+	vLeftB = uintBitsToFloat(texelFetch(lines1, at1, 0).xyz);
+	vRightA = uintBitsToFloat(texelFetch(lines2, at0, 0));
+	vRightB = uintBitsToFloat(texelFetch(lines2, at1, 0).xyz);
 }
