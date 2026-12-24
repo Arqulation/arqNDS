@@ -1307,6 +1307,15 @@ bool onlineStart(struct NDS* nds, const char* dns, char* error, size_t size) {
 		snprintf(error, size, "Not while local wireless is on");
 		return false;
 	}
+	// A DSi title finds the access point through its firmware chip's connection entries. The header puts
+	// them in the chip's last 4 KB; a file that says otherwise is something else under that name.
+	if (nds->dsiMode) {
+		uint32_t const settings = (uint32_t) (nds->dsi->firmware[0x20] | nds->dsi->firmware[0x21] << 8) * 8;
+		if (settings < SIZE_DSI_FIRMWARE - 0x1000 || settings > SIZE_DSI_FIRMWARE - 0x200) {
+			snprintf(error, size, "dsi_firmware.bin isn't a DSi's firmware (a 128 KB file)");
+			return false;
+		}
+	}
 	uint32_t const system = hostDns();
 	uint32_t server = 0;
 	struct in_addr a;
