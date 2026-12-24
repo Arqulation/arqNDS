@@ -24,8 +24,7 @@ plainly.
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Linked copies (local wireless, below) hear each other's frames on the channel the RF chip is set to, one frame at a time (frames over each other collide, a copy hears nothing while it sends, and it waits for a busy channel); unicast frames are acknowledged, multiplay commands get their replies, WEP frames are encrypted with the keys in the chip's RAM, and the receive counters count |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-Not there yet: local wireless, online play and the debugger on Windows; online play for DSi titles in
-DSi mode; the DSi's newer wifi; and the DSP's microphone input. Online play has been checked as far
+There are no Windows builds. Not there yet: online play for DSi titles in DSi mode; the DSi's newer wifi; and the DSP's microphone input. Online play has been checked as far
 as logging in to a community server, not yet in a match against other players.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
@@ -249,7 +248,7 @@ network between two handhelds with a 40 ms round trip. The firmware's chat progr
 copies.
 
 While it's on, states can't be loaded, so run-ahead is off. Copies started from the same firmware get
-different MAC addresses. Windows builds don't have it yet. `docs/notes/wifi.md` says what it is built
+different MAC addresses. `docs/notes/wifi.md` says what it is built
 from.
 
 Online lets games play over the internet through a community server that stands in for Nintendo's
@@ -263,7 +262,7 @@ for Nintendo's servers become http ones in memory while it's on. The connection 
 console's Wi-Fi Connection ID that games keep in their saves too, stay in `arqNDS online
 settings.bin` in the save folder; the firmware file isn't written. DS mode only, and not with Local
 Wireless. While it's on, states can't be loaded, so run-ahead is off. `ndsrun --online wiimmfi` (or
-`system`, or a DNS server's address) does the same. Windows builds don't have it yet.
+`system`, or a DNS server's address) does the same.
 
 Input movies record what the player does from a point on and play it back exactly. A movie is a save
 state followed by every frame's keys, pen, lid, microphone and GBA slot devices, so it plays back on
@@ -278,8 +277,7 @@ The debugger speaks GDB's remote protocol: with the Debugger option on (Mode at 
 the next port, with `target remote :3333` in a GDB built for ARM (gdb-multiarch). It has registers,
 memory (not the I/O registers, where reading changes things), breakpoints, write watchpoints,
 stepping and Ctrl-C. While GDB holds a processor stopped, the whole console waits, the other
-processor and the frontend with it, so a run that was stopped and continued is the same run. Windows
-builds don't have it yet.
+processor and the frontend with it, so a run that was stopped and continued is the same run.
 
 Lua scripts (Lua 5.4, in `deps/lua` with its licence) can read and write memory, give each frame's
 input and draw over the screens. With the Lua Script option on, the core runs the script named as

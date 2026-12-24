@@ -44,8 +44,7 @@ boots it, and both reach the game's next screen. It took a CPU fix (a halt enter
 interrupt already requested ended only at the next one, so the downloading console's wifi driver
 missed its reply slots) and a radio one (a transfer software started at once after a frame it took
 went out over the chip's own acknowledgement). Over TCP, two copies could each wait for the other's
-answer to a frame and stall: a copy no longer holds back for one that is waiting on it. Left:
-Windows, which no build here makes yet.
+answer to a frame and stall: a copy no longer holds back for one that is waiting on it.
 
 ## 11. Online wifi: done
 
@@ -54,7 +53,7 @@ src/online.c: an access point of the core's own with DHCP, ARP, DNS forwarded to
 login addresses become http in memory, as the community servers' patchers make them. Checked on
 the Classic: a game's connection test associates, gets its address, resolves through Wiimmfi's DNS,
 gets Wiimmfi's connection-test page, logs in over HTTP and says "Connection successful". Not yet
-tried: a match with other players. Windows and DSi mode don't have it.
+tried: a match with other players. DSi mode doesn't have it.
 
 ## Input movies: done
 
