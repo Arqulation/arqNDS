@@ -52,11 +52,12 @@ struct StateHeader {
 	uint8_t gbaCart;
 	// Sections at the end: bit 0, the sound's history for interpolation (spuHistorySave); bit 1, with
 	// a GBA cartridge, its solar sensor (slot2SensorSave); bit 2, in DSi mode once a title has used
-	// it, the DSP (dsiDspStateSave).
+	// it, the DSP (dsiDspStateSave); bit 6, once a title has turned it on, the DSP's microphone input;
+	// bit 7, once a title has used it, the DSi's own wifi chip.
 	uint8_t extras;
 };
 
-enum { EXTRA_SOUND_HISTORY = 1, EXTRA_SOLAR = 2, EXTRA_DSP = 4, EXTRA_EEPROM = 8, EXTRA_MEMORY = 16, EXTRA_DSI_MIC = 32 };
+enum { EXTRA_SOUND_HISTORY = 1, EXTRA_SOLAR = 2, EXTRA_DSP = 4, EXTRA_EEPROM = 8, EXTRA_MEMORY = 16, EXTRA_DSI_MIC = 32, EXTRA_DSP_MIC = 64, EXTRA_DSI_WIFI = 128 };
 
 static uint32_t layout(void) {
 	// FNV-1a over the sizes and places of what is copied as it is.
@@ -191,6 +192,12 @@ static uint64_t bodySize(const struct StateHeader* h, bool cart) {
 	if (h->extras & EXTRA_DSI_MIC) {
 		size += dsiMicStateSize();
 	}
+	if (h->extras & EXTRA_DSP_MIC) {
+		size += dsiDspMicStateRoom();
+	}
+	if (h->extras & EXTRA_DSI_WIFI) {
+		size += dsiWifiStateRoom();
+	}
 	return size;
 }
 
@@ -209,7 +216,8 @@ static void header(struct NDS* nds, struct StateHeader* h) {
 	h->gbaCart = nds->gba != NULL;
 	h->extras = EXTRA_SOUND_HISTORY | (nds->gba ? EXTRA_SOLAR : 0) | (nds->dsiMode && dsiDspStateSize(nds) ? EXTRA_DSP : 0)
 	    | (slot2HasEeprom(nds) ? EXTRA_EEPROM : 0) | (nds->slot2 == NDS_SLOT2_MEMORY && nds->gba ? EXTRA_MEMORY : 0)
-	    | (nds->dsiMode ? EXTRA_DSI_MIC : 0);
+	    | (nds->dsiMode ? EXTRA_DSI_MIC : 0) | (nds->dsiMode && dsiDspMicStateSize(nds) ? EXTRA_DSP_MIC : 0)
+	    | (nds->dsiMode && dsiWifiStateSize(nds) ? EXTRA_DSI_WIFI : 0);
 	h->size = sizeof(*h) + bodySize(h, nds->cart != NULL);
 }
 
@@ -233,8 +241,8 @@ size_t ndsStateRoom(struct NDS* nds) {
 	// A DSi title's eMMC sectors: room for 2048 more to be written.
 	if (h.dsiMode) {
 		h.sectors += 2048;
-		// And the DSP, which a title can start using at any time.
-		h.extras |= EXTRA_DSP;
+		// And the DSP and the wifi chip, which a title can start using at any time.
+		h.extras |= EXTRA_DSP | EXTRA_DSP_MIC | EXTRA_DSI_WIFI;
 	}
 	return sizeof(h) + (size_t) bodySize(&h, cart != NULL);
 }
@@ -316,6 +324,14 @@ bool ndsSaveState(struct NDS* nds, uint8_t* out, size_t capacity) {
 		dsiMicStateSave(nds, at);
 		at += dsiMicStateSize();
 	}
+	if (h.extras & EXTRA_DSP_MIC) {
+		dsiDspMicStateSave(nds, at);
+		at += dsiDspMicStateRoom();
+	}
+	if (h.extras & EXTRA_DSI_WIFI) {
+		dsiWifiStateSave(nds, at);
+		at += dsiWifiStateRoom();
+	}
 	gpu3dStateSave(nds, gpu3dAt);
 	return true;
 }
@@ -347,9 +363,10 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (memcmp(h.magic, "arqNDS", 7) || h.version != STATE_VERSION || h.layout != layout() || h.size > size
 	    || h.size != sizeof(h) + bodySize(&h, cart != NULL) || h.gameCode != now.gameCode || h.headerCrc != now.headerCrc
 	    || h.romSize != now.romSize || h.dsiMode != nds->dsiMode || h.nandCardSize != nandCardBytes(cart)
-	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~(EXTRA_SOUND_HISTORY | EXTRA_SOLAR | EXTRA_DSP | EXTRA_EEPROM | EXTRA_MEMORY | EXTRA_DSI_MIC))
+	    || (!cart && h.saveSize) || h.saveSize > 0x10000000u || h.gbaCart != (nds->gba != NULL) || (h.extras & ~(EXTRA_SOUND_HISTORY | EXTRA_SOLAR | EXTRA_DSP | EXTRA_EEPROM | EXTRA_MEMORY | EXTRA_DSI_MIC | EXTRA_DSP_MIC | EXTRA_DSI_WIFI))
 	    || ((h.extras & EXTRA_SOLAR) && !h.gbaCart) || ((h.extras & EXTRA_DSP) && !h.dsiMode) || ((h.extras & EXTRA_EEPROM) && !h.gbaCart)
-	    || !(h.extras & EXTRA_MEMORY) != !(nds->slot2 == NDS_SLOT2_MEMORY && nds->gba) || ((h.extras & EXTRA_DSI_MIC) && !h.dsiMode)) {
+	    || !(h.extras & EXTRA_MEMORY) != !(nds->slot2 == NDS_SLOT2_MEMORY && nds->gba) || ((h.extras & EXTRA_DSI_MIC) && !h.dsiMode)
+	    || ((h.extras & EXTRA_DSP_MIC) && !(h.extras & EXTRA_DSP)) || ((h.extras & EXTRA_DSI_WIFI) && !h.dsiMode)) {
 		return false;
 	}
 	const uint8_t* const body = state + sizeof(h);
@@ -364,6 +381,8 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	const uint8_t* const eepromAt = dspAt + ((h.extras & EXTRA_DSP) ? sizeof(struct DsiDsp) : 0);
 	const uint8_t* const memoryAt = eepromAt + ((h.extras & EXTRA_EEPROM) ? slot2EepromBytes() : 0);
 	const uint8_t* const micAt = memoryAt + ((h.extras & EXTRA_MEMORY) ? SLOT2_MEMORY_SIZE : 0);
+	const uint8_t* const dspMicAt = micAt + ((h.extras & EXTRA_DSI_MIC) ? dsiMicStateSize() : 0);
+	const uint8_t* const dsiWifiAt = dspMicAt + ((h.extras & EXTRA_DSP_MIC) ? dsiDspMicStateRoom() : 0);
 	if (h.dsiMode) {
 		uint32_t const sectors = nds->dsi->nandSize / SECTOR;
 		for (uint32_t i = 0; i < h.sectors; ++i) {
@@ -471,6 +490,10 @@ bool ndsLoadState(struct NDS* nds, const uint8_t* state, size_t size) {
 	if (nds->dsiMode) {
 		dsiDspStateLoad(nds, (h.extras & EXTRA_DSP) ? dspAt : NULL);
 		dsiMicStateLoad(nds, (h.extras & EXTRA_DSI_MIC) ? micAt : NULL);
+		dsiDspMicStateLoad(nds, (h.extras & EXTRA_DSP_MIC) ? dspMicAt : NULL);
+		dsiWifiStateLoad(nds, (h.extras & EXTRA_DSI_WIFI) ? dsiWifiAt : NULL);
+	} else {
+		ndsUnschedule(nds, EV_DSIWIFI);
 	}
 	if (cart) {
 		uint8_t* rom = cart->rom;

@@ -103,6 +103,7 @@ void ndsDestroy(struct NDS* nds) {
 	spuDestroy(nds->spu);
 	dsiDspDestroy(nds);
 	dsiMicDestroy(nds);
+	dsiWifiDestroy(nds);
 	if (nds->dsi) {
 		free(nds->dsi->nand);
 		free(nds->dsi->nandOldSlot);
@@ -404,6 +405,7 @@ static void reset(struct NDS* nds, bool powerOn) {
 		dsiReset(nds);
 		dsiDspDestroy(nds);
 		dsiMicDestroy(nds);
+		dsiWifiDestroy(nds);
 	}
 	memset(nds->vram, 0, SIZE_VRAM);
 	for (int i = 0; i < EV_COUNT; ++i) {
@@ -698,13 +700,16 @@ static void runEvents(struct NDS* nds) {
 		case EV_SPI:
 			break;
 		case EV_SDMMC:
-			sdmmcEvent(nds);
+			sdmmcEvent(nds, &nds->dsi->sd);
 			break;
 		case EV_CAMERA:
 			cameraEvent(nds);
 			break;
 		case EV_MIC:
 			dsiMicEvent(nds, when);
+			break;
+		case EV_DSIWIFI:
+			dsiWifiEvent(nds, when);
 			break;
 		case EV_WIFI:
 			wifiEvent(nds, when);

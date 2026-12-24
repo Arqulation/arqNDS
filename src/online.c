@@ -25,6 +25,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include "dsi.h"
 #include "nds.h"
 #include "link.h"
 #include "online.h"
@@ -33,8 +34,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The firmware's three connection entries: [20h] * 8 (the user settings) less 400h.
+// The firmware's three connection entries: [20h] * 8 (the user settings) less 400h. The DSi's are in
+// its own, smaller chip; titles in DSi mode use these three too.
 uint8_t* onlineSettings(struct NDS* nds) {
+	if (nds->dsiMode) {
+		uint8_t* const flash = nds->dsi->firmware;
+		uint32_t const settings = (uint32_t) (flash[0x20] | flash[0x21] << 8) * 8;
+		return flash + (settings >= 0x400 && settings <= SIZE_DSI_FIRMWARE ? settings - 0x400 : 0x1FA00);
+	}
 	uint32_t const user = (uint32_t) (nds->firmware[0x20] | nds->firmware[0x21] << 8) * 8;
 	uint32_t const at = user >= 0x400 && user <= SIZE_FIRMWARE ? user - 0x400 : 0x3FA00;
 	return nds->firmware + at;
@@ -77,6 +84,21 @@ void onlineRebase(struct NDS* nds) {
 	(void) nds;
 }
 
+size_t onlineNetwork(const struct NDS* nds, uint8_t mac[6], uint8_t* body) {
+	(void) nds;
+	(void) body;
+	memset(mac, 0, 6);
+	return 0;
+}
+
+void onlineEthernet(struct NDS* nds, const uint8_t* from, uint16_t type, const uint8_t* data, size_t size) {
+	(void) nds;
+	(void) from;
+	(void) type;
+	(void) data;
+	(void) size;
+}
+
 #else
 
 #include <arpa/inet.h>
@@ -111,7 +133,7 @@ enum { NET = 0x0A000200, ROUTER = NET | 2, NAMES = NET | 3, CONSOLE = NET | 15 }
 
 static uint8_t const apMac[6] = { 0x02, 0xA7, 0x4E, 0x44, 0x53, 0x01 };
 static uint8_t const broadcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
-static char const ssid[] = "arqNDS";
+static char const ssid[] = ONLINE_SSID;
 
 enum { TCP_CONNECTING = 1, TCP_SYN_ACK, TCP_OPEN };
 
@@ -133,6 +155,8 @@ static struct {
 	unsigned beacons;
 	uint8_t station[6];
 	bool haveStation;
+	// The console is on the network through the DSi's own wifi chip.
+	bool dsiChip;
 	uint16_t lastSeq;
 	bool haveLastSeq;
 	struct Out out[OUT];
@@ -357,6 +381,10 @@ static void toAir(struct NDS* nds, int64_t when) {
 
 static void ethernetSend(uint16_t type, const uint8_t* data, size_t size, const uint8_t* to) {
 	if (!ap.haveStation || size + 32 > FRAME_BYTES) {
+		return;
+	}
+	if (ap.dsiChip) {
+		dsiWifiDeliver(ap.nds, to, apMac, type, data, size);
 		return;
 	}
 	struct Out* const o = frameStart(0x08, 0x02, to, apMac);
@@ -645,7 +673,7 @@ static void tcpPush(struct Tcp* t) {
 	}
 	for (;;) {
 		uint32_t const sent = t->sndNxt - t->sndUna;
-		if (sent >= t->length || sent >= t->window || ap.outCount > OUT - 8) {
+		if (sent >= t->length || sent >= t->window || (ap.dsiChip ? !dsiWifiRoom(ap.nds) : ap.outCount > OUT - 8)) {
 			break;
 		}
 		uint32_t n = t->length - sent;
@@ -1026,6 +1054,7 @@ void onlineSend(struct NDS* nds, const struct LinkFrame* f) {
 		}
 		memcpy(ap.station, f->data + 10, 6);
 		ap.haveStation = true;
+		ap.dsiChip = false;
 		uint16_t const ether = get16(f->data + 30);
 		TRACE("data %04x, %u bytes\n", ether, f->length - 32u);
 		if (ether == 0x0800) {
@@ -1038,6 +1067,40 @@ void onlineSend(struct NDS* nds, const struct LinkFrame* f) {
 		ap.nextPoll = nds->now + us(2000);
 	}
 	toAir(nds, nds->now);
+}
+
+size_t onlineNetwork(const struct NDS* nds, uint8_t mac[6], uint8_t* body) {
+	memcpy(mac, apMac, 6);
+	if (!ap.on) {
+		return 0;
+	}
+	uint64_t const stamp = (uint64_t) ((nds->now - ap.base) * 250000 / 16756991);
+	for (int i = 0; i < 8; ++i) {
+		body[i] = (uint8_t) (stamp >> (8 * i));
+	}
+	struct Out o = { .length = 0 };
+	networkBody(&o, true);
+	memcpy(body + 8, o.data + 32, o.length - 32u);
+	return o.length - 24u;
+}
+
+void onlineEthernet(struct NDS* nds, const uint8_t* from, uint16_t type, const uint8_t* data, size_t size) {
+	if (!ap.on) {
+		return;
+	}
+	ap.now = nds->now;
+	memcpy(ap.station, from, 6);
+	ap.haveStation = true;
+	ap.dsiChip = true;
+	if (type == 0x0800) {
+		ipv4(data, size);
+	} else if (type == 0x0806) {
+		arp(data, size);
+	}
+	if (ap.nextPoll == INT64_MAX && anyOpen()) {
+		ap.nextPoll = nds->now + us(2000);
+		wifiOnlineChanged(nds);
+	}
 }
 
 // ---- The game's addresses
@@ -1205,6 +1268,7 @@ static void forget(void) {
 	ap.outCount = 0;
 	ap.outHead = 0;
 	ap.haveStation = false;
+	ap.dsiChip = false;
 	ap.haveLastSeq = false;
 }
 
@@ -1243,10 +1307,6 @@ bool onlineStart(struct NDS* nds, const char* dns, char* error, size_t size) {
 		snprintf(error, size, "Not while local wireless is on");
 		return false;
 	}
-	if (nds->dsiMode) {
-		snprintf(error, size, "Online play is for games in DS mode");
-		return false;
-	}
 	uint32_t const system = hostDns();
 	uint32_t server = 0;
 	struct in_addr a;
@@ -1282,6 +1342,9 @@ bool onlineStart(struct NDS* nds, const char* dns, char* error, size_t size) {
 		ap.tcp[i].state = 0;
 	}
 	setUpEntry(nds);
+	if (nds->dsiMode) {
+		dsiAllowNetwork(nds);
+	}
 	ap.on = true;
 	onlineRebase(nds);
 	wifiLinkChanged(nds);

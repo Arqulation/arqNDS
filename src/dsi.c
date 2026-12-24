@@ -196,14 +196,7 @@ void dsiReset(struct NDS* nds) {
 	aptinaReset(&dsi->aptina[1]);
 	dsi->gpioDirection = 0x80;
 	dsi->gpioOut = 0x80;
-	dsi->sd.softReset = 0x0007;
-	dsi->sd.cardOption = 0x40EE;
-	dsi->sd.portSelect = 0x0200;
-	dsi->sd.errorDetail = 0x2000;
-	dsi->sd.irqMask = 0x8B7F031D;
-	dsi->sd.cardIrqMask = 0xC007;
-	dsi->sd.dataControl = 0x1010;
-	dsi->sd.extIrqMask = 0x00240024;
+	sdmmcReset(&dsi->sd);
 	dsiRemapWram(dsi);
 	if (nds->dsiMode) {
 		nds->mainMask = dsiMainMask(nds);
@@ -588,7 +581,11 @@ bool dsiIo7Read(struct NDS* nds, uint32_t address, int size, uint32_t* value) {
 		}
 	} else if (a >= 0x800 && a < 0xA00) {
 		if (ext & (1u << 18)) {
-			*value = sdmmcRead(nds, address, size);
+			*value = sdmmcRead(nds, &dsi->sd, address, size);
+		}
+	} else if (a >= 0xA00 && a < 0xC00) {
+		if (ext & (1u << 19)) {
+			*value = dsiWifiRead(nds, address, size);
 		}
 	} else if (a >= 0xC00 && a < 0xC06) {
 		if (ext & (1u << 23)) {
@@ -667,7 +664,11 @@ bool dsiIo7Write(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		}
 	} else if (a >= 0x800 && a < 0xA00) {
 		if (ext & (1u << 18)) {
-			sdmmcWrite(nds, address, value, size);
+			sdmmcWrite(nds, &dsi->sd, address, value, size);
+		}
+	} else if (a >= 0xA00 && a < 0xC00) {
+		if (ext & (1u << 19)) {
+			dsiWifiWrite(nds, address, value, size);
 		}
 	} else if (a >= 0xC00 && a < 0xC06) {
 		if (ext & (1u << 23)) {

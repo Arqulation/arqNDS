@@ -342,7 +342,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Games' online play through a community server that stands in for Nintendo's Wi-Fi Connection: the "
 		"console sees an access point named arqNDS, set up in its connection settings, and reaches the server "
 		"through this machine's network. Wiimmfi uses its DNS server; System DNS uses this machine's own, for a "
-		"server of your own. DS mode only, and not with Local Wireless. While it's on, states can't be loaded, "
+		"server of your own. Not with Local Wireless. While it's on, states can't be loaded, "
 		"so run-ahead is off.",
 		NULL, "link", { { "off", "Off" }, { "wiimmfi", "Wiimmfi" }, { "system", "System DNS" }, { NULL, NULL } }, "off" },
 	{ "arq_nds_save_chip", "Save Chip", NULL,

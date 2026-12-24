@@ -475,6 +475,7 @@ enum Event {
 	EV_WIFI,
 	// (Past the events states from before it was added had: events has room for 16.)
 	EV_MIC,
+	EV_DSIWIFI,
 	EV_COUNT,
 };
 

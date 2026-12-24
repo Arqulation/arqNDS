@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "dsi.h"
+#include "online.h"
 
 #include "cart.h"
 
@@ -804,6 +805,21 @@ static void deviceEntry(uint8_t* e, char letter, uint8_t flags, uint8_t access, 
 	memcpy(e + 0x14, path, strlen(path) < 0x40 ? strlen(path) : 0x40);
 }
 
+// Titles go online only with the wifi switched on and the network services agreement accepted in the
+// console's settings (2000400h, "DSi System Settings Data Files": bits 3 and 24, and the agreement's
+// version at +10h). Turning online play on does both, in the running console's copy alone.
+void dsiAllowNetwork(struct NDS* nds) {
+	uint32_t const at = 0x02000400;
+	uint32_t const flags = ndsRead9(nds, at, 4);
+	// (Not when a title has put something else there.)
+	if (ndsRead9(nds, 0x02FFFDFC, 4) == at && !(flags & ~0x0100001Fu)) {
+		put32(nds, at, flags | 0x01000008);
+		if (!ndsRead9(nds, at + 0x10, 1)) {
+			put8(nds, at + 0x10, 1);
+		}
+	}
+}
+
 void dsiDirectBoot(struct NDS* nds) {
 	struct Dsi* dsi = nds->dsi;
 	struct Cart* cart = nds->cart;
@@ -960,6 +976,15 @@ void dsiDirectBoot(struct NDS* nds) {
 		}
 	}
 	putBytes(nds, 0x02FFFC80, userSettings(nds), 0x70);
+	// The wifi chip's kind (firmware [1FDh]: 1 AR6002, 2 AR6013) and, as the launcher's firmware upload
+	// leaves them, where its variables and memory are, after a CRC16 of these.
+	bool const newer = dsi->firmware[0x1FD] != 1;
+	put8(nds, 0x020005E0, dsi->firmware[0x1FD]);
+	put8(nds, 0x020005E2, newer ? 0xCA : 0x7E);
+	put8(nds, 0x020005E3, newer ? 0x5B : 0xB5);
+	put32(nds, 0x020005E4, newer ? 0x00520000 : 0x00500400);
+	put32(nds, 0x020005E8, newer ? 0x00520000 : 0x00500000);
+	put32(nds, 0x020005EC, newer ? 0x00020000 : 0x0002E000);
 	putBytes(nds, 0x02FFFCF4, dsi->firmware + 0x36, 6);
 	put8(nds, 0x02FFFCFA, 0x41);
 	put8(nds, 0x02FFFCFB, 0x10);
@@ -979,6 +1004,9 @@ void dsiDirectBoot(struct NDS* nds) {
 	put8(nds, 0x02FFFDFA, 0x80);
 	put8(nds, 0x02FFFDFB, 0x01);
 	put32(nds, 0x02FFFDFC, 0x02000400);
+	if (onlineOn(nds)) {
+		dsiAllowNetwork(nds);
+	}
 	ndsWrite7(nds, 0x0380FFC4, dsi->scfgExt7, 4);
 	ndsWrite7(nds, 0x0380FFC8, 0xF0C4, 2);
 	put8(nds, 0x02FFFDF4, 0xC4);

@@ -188,7 +188,9 @@ bool ndmaRequestLevel(struct NDS* nds, bool arm9, int mode) {
 	}
 	switch (mode) {
 	case 0x08:
-		return sdmmcDataRequest(nds);
+		return sdmmcDataRequest(&nds->dsi->sd);
+	case 0x09:
+		return dsiWifiDataRequest(nds);
 	case 0x0C:
 		return dsiMicDataRequest(nds);
 	case 0x0A:

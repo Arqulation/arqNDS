@@ -45,12 +45,33 @@ static int64_t sdclk(const struct Sdmmc* sd) {
 	return hclk * 2;
 }
 
+// The same controller serves the wifi chip at 4004A00h (dsiwifi.c), with interrupts, a DMA request and
+// an event of its own.
+static bool wifiPort(const struct NDS* nds, const struct Sdmmc* sd) {
+	return sd != &nds->dsi->sd;
+}
+
+static uint32_t irqBit(const struct NDS* nds, const struct Sdmmc* sd) {
+	return wifiPort(nds, sd) ? IRQ2_SDIO : IRQ2_SDMMC;
+}
+
+static void trigger(struct NDS* nds, const struct Sdmmc* sd) {
+	ndmaTrigger(nds, false, wifiPort(nds, sd) ? 0x09 : 0x08);
+}
+
+static void arm(struct NDS* nds, const struct Sdmmc* sd, int64_t when) {
+	if (wifiPort(nds, sd)) {
+		dsiWifiArm(nds, when);
+	} else {
+		ndsSchedule(nds, EV_SDMMC, when);
+	}
+}
+
 static bool dataMode32(const struct Sdmmc* sd) {
 	return (sd->dataControl & 2) && (sd->data32Irq & 2);
 }
 
-static void updateIrq(struct NDS* nds, uint32_t before, uint16_t before32) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void updateIrq(struct NDS* nds, struct Sdmmc* sd, uint32_t before, uint16_t before32) {
 	uint32_t const now = sd->irqStatus & ~sd->irqMask & SD_FLAGS;
 	uint32_t const was = before & ~sd->irqMask & SD_FLAGS;
 	bool edge = (now & ~was) != 0;
@@ -61,16 +82,15 @@ static void updateIrq(struct NDS* nds, uint32_t before, uint16_t before32) {
 	bool const txWas = !(before32 & 0x200) && (sd->data32Irq & 0x1000);
 	edge = edge || (rx && !rxWas) || (tx && !txWas);
 	if (edge) {
-		ndsRequestIrq7Ext(nds, IRQ2_SDMMC);
+		ndsRequestIrq7Ext(nds, irqBit(nds, sd));
 	}
 }
 
-static void setFlags(struct NDS* nds, uint32_t flags) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void setFlags(struct NDS* nds, struct Sdmmc* sd, uint32_t flags) {
 	uint32_t const before = sd->irqStatus;
 	uint16_t const before32 = sd->data32Irq;
 	sd->irqStatus |= flags;
-	updateIrq(nds, before, before32);
+	updateIrq(nds, sd, before, before32);
 }
 
 static uint32_t cardStatus(const struct Sdmmc* sd) {
@@ -94,11 +114,12 @@ static uint32_t sectorBytes(const struct NDS* nds) {
 	return nds->dsi->nandSize;
 }
 
-static void loadBlock(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void loadBlock(struct NDS* nds, struct Sdmmc* sd) {
 	uint32_t const length = sd->blockLength ? sd->blockLength : 0x200;
 	sd->bufferLength = (int) (length > 0x200 ? 0x200 : length);
-	if (sd->address + (uint32_t) sd->bufferLength <= sectorBytes(nds)) {
+	if (wifiPort(nds, sd)) {
+		sd->bufferLength = dsiWifiTake(nds, sd->buffer, sd->bufferLength);
+	} else if (sd->address + (uint32_t) sd->bufferLength <= sectorBytes(nds)) {
 		memcpy(sd->buffer, nds->dsi->nand + sd->address, (size_t) sd->bufferLength);
 	} else {
 		memset(sd->buffer, 0xFF, sizeof(sd->buffer));
@@ -109,16 +130,15 @@ static void loadBlock(struct NDS* nds) {
 	uint16_t const before32 = sd->data32Irq;
 	if (dataMode32(sd)) {
 		sd->data32Irq |= 0x100;
-		updateIrq(nds, sd->irqStatus, before32);
-		setFlags(nds, SD_RXRDY);
-		ndmaTrigger(nds, false, 0x08);
+		updateIrq(nds, sd, sd->irqStatus, before32);
+		setFlags(nds, sd, SD_RXRDY);
+		trigger(nds, sd);
 	} else {
-		setFlags(nds, SD_RXRDY);
+		setFlags(nds, sd, SD_RXRDY);
 	}
 }
 
-static void endData(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void endData(struct NDS* nds, struct Sdmmc* sd) {
 	sd->reading = false;
 	sd->writing = false;
 	sd->bufferReady = false;
@@ -126,7 +146,7 @@ static void endData(struct NDS* nds) {
 	if (sd->state == EMMC_DATA || sd->state == EMMC_RCV || sd->state == EMMC_PRG) {
 		sd->state = EMMC_TRAN;
 	}
-	setFlags(nds, SD_DATAEND);
+	setFlags(nds, sd, SD_DATAEND);
 }
 
 // A block left the FIFO (reads) or filled it (writes).
@@ -135,24 +155,24 @@ static int blockBytes(const struct Sdmmc* sd) {
 }
 
 // Asks for the next block to write: the FIFO is empty.
-static void requestWrite(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void requestWrite(struct NDS* nds, struct Sdmmc* sd) {
 	uint16_t const before32 = sd->data32Irq;
 	if (dataMode32(sd)) {
 		sd->data32Irq &= ~0x200;
-		updateIrq(nds, sd->irqStatus, before32);
+		updateIrq(nds, sd, sd->irqStatus, before32);
 	}
-	setFlags(nds, SD_TXRQ);
+	setFlags(nds, sd, SD_TXRQ);
 	if (dataMode32(sd)) {
-		ndmaTrigger(nds, false, 0x08);
+		trigger(nds, sd);
 	}
 }
 
 // A written block has crossed the bus: it goes to the eMMC, and the next one is asked for.
-static void writeBlockDone(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void writeBlockDone(struct NDS* nds, struct Sdmmc* sd) {
 	uint32_t const length = (uint32_t) blockBytes(sd);
-	if (sd->address + length <= sectorBytes(nds)) {
+	if (wifiPort(nds, sd)) {
+		dsiWifiGive(nds, sd->buffer, (int) length);
+	} else if (sd->address + length <= sectorBytes(nds)) {
 		dsiNandWriting(nds->dsi, sd->address, length);
 		memcpy(nds->dsi->nand + sd->address, sd->buffer, length);
 	}
@@ -164,17 +184,16 @@ static void writeBlockDone(struct NDS* nds) {
 	if (dataMode32(sd) && sd->blockCount32 > 1) {
 		--sd->blockCount32;
 	}
-	bool const more = (sd->command & 0x3F) == 25 && (sd->blockCountLeft > 0 || !(sd->stopAction & 0x100));
+	bool const more = wifiPort(nds, sd) ? dsiWifiLeft(nds) > 0 : (sd->command & 0x3F) == 25 && (sd->blockCountLeft > 0 || !(sd->stopAction & 0x100));
 	if (!more) {
-		endData(nds);
+		endData(nds, sd);
 		return;
 	}
 	sd->state = EMMC_RCV;
-	requestWrite(nds);
+	requestWrite(nds, sd);
 }
 
-static void blockDone(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void blockDone(struct NDS* nds, struct Sdmmc* sd) {
 	bool const multiple = (sd->command & 0x3F) == 18;
 	sd->bufferReady = false;
 	sd->bufferPos = 0;
@@ -184,25 +203,59 @@ static void blockDone(struct NDS* nds) {
 	if (dataMode32(sd) && sd->blockCount32 > 1) {
 		--sd->blockCount32;
 	}
-	bool const more = multiple && (sd->blockCountLeft > 0 || !(sd->stopAction & 0x100));
+	bool const more = wifiPort(nds, sd) ? dsiWifiLeft(nds) > 0 : multiple && (sd->blockCountLeft > 0 || !(sd->stopAction & 0x100));
 	if (!more) {
-		endData(nds);
+		endData(nds, sd);
 		return;
 	}
 	sd->phase = PHASE_READ_BLOCK;
-	ndsSchedule(nds, EV_SDMMC, nds->now + 1100 * sdclk(sd));
+	arm(nds, sd, nds->now + 1100 * sdclk(sd));
 }
 
-static void command(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+// The command is answered: its data, if any, starts.
+static void startData(struct NDS* nds, struct Sdmmc* sd) {
+	setFlags(nds, sd, SD_CMDRESPEND);
+	if (sd->reading) {
+		sd->phase = PHASE_READ_BLOCK;
+		arm(nds, sd, nds->now + 1100 * sdclk(sd));
+	} else if (sd->writing) {
+		// A block may already wait in the FIFO.
+		if (sd->bufferPos >= blockBytes(sd)) {
+			sd->state = EMMC_PRG;
+			sd->phase = PHASE_WRITE_BLOCK;
+			arm(nds, sd, nds->now + 1100 * sdclk(sd));
+		} else {
+			requestWrite(nds, sd);
+		}
+	}
+}
+
+static void command(struct NDS* nds, struct Sdmmc* sd) {
 	int const index = sd->command & 0x3F;
 	bool const app = (sd->command & 0xC0) == 0x40 || sd->appCommand;
 	sd->errorDetail = 0x2000;
 	sd->appCommand = false;
+	if (wifiPort(nds, sd)) {
+		// The wifi chip is on port 0.
+		uint32_t answer = 0;
+		sd->reading = sd->writing = false;
+		if (app || (sd->portSelect & 1) || !dsiWifiCommand(nds, index, sd->argument, &answer)) {
+			sd->errorDetail |= 1u << 16;
+			setFlags(nds, sd, SD_CMDTIMEOUT);
+			return;
+		}
+		respond32(sd, answer);
+		if (index == 53) {
+			sd->writing = sd->argument >> 31;
+			sd->reading = !sd->writing;
+		}
+		startData(nds, sd);
+		return;
+	}
 	if (!(sd->portSelect & 1)) {
 		// No card in the SD slot.
 		sd->errorDetail |= 1u << 16;
-		setFlags(nds, SD_CMDTIMEOUT);
+		setFlags(nds, sd, SD_CMDTIMEOUT);
 		return;
 	}
 	uint32_t const status = cardStatus(sd);
@@ -298,7 +351,7 @@ static void command(struct NDS* nds) {
 			}
 			respond32(sd, status);
 			if (sd->reading || sd->writing) {
-				endData(nds);
+				endData(nds, sd);
 			}
 			sd->state = EMMC_TRAN;
 			break;
@@ -342,57 +395,66 @@ static void command(struct NDS* nds) {
 	}
 	if (timeout) {
 		sd->errorDetail |= 1u << 16;
-		setFlags(nds, SD_CMDTIMEOUT);
+		setFlags(nds, sd, SD_CMDTIMEOUT);
 		return;
 	}
-	setFlags(nds, SD_CMDRESPEND);
-	if (sd->reading) {
-		sd->phase = PHASE_READ_BLOCK;
-		ndsSchedule(nds, EV_SDMMC, nds->now + 1100 * sdclk(sd));
-	} else if (sd->writing) {
-		// A block may already wait in the FIFO.
-		if (sd->bufferPos >= blockBytes(sd)) {
-			sd->state = EMMC_PRG;
-			sd->phase = PHASE_WRITE_BLOCK;
-			ndsSchedule(nds, EV_SDMMC, nds->now + 1100 * sdclk(sd));
-		} else {
-			requestWrite(nds);
-		}
-	}
+	startData(nds, sd);
 }
 
-bool sdmmcDataRequest(const struct NDS* nds) {
-	const struct Sdmmc* sd = &nds->dsi->sd;
+bool sdmmcDataRequest(const struct Sdmmc* sd) {
 	if (!dataMode32(sd)) {
 		return false;
 	}
 	return (sd->reading && sd->bufferReady) || (sd->writing && !(sd->data32Irq & 0x200));
 }
 
-void sdmmcEvent(struct NDS* nds) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+void sdmmcEvent(struct NDS* nds, struct Sdmmc* sd) {
 	int const p = sd->phase;
 	sd->phase = PHASE_NONE;
 	switch (p) {
 	case PHASE_RESPONSE:
 		sd->busy = false;
-		command(nds);
+		command(nds, sd);
 		break;
 	case PHASE_READ_BLOCK:
 		if (sd->reading) {
-			loadBlock(nds);
+			loadBlock(nds, sd);
 		}
 		break;
 	case PHASE_WRITE_BLOCK:
 		if (sd->writing) {
-			writeBlockDone(nds);
+			writeBlockDone(nds, sd);
 		}
 		break;
 	}
 }
 
-static uint32_t fifoRead(struct NDS* nds, int bytes) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+// The registers at power-on.
+void sdmmcReset(struct Sdmmc* sd) {
+	sd->softReset = 0x0007;
+	sd->cardOption = 0x40EE;
+	sd->portSelect = 0x0200;
+	sd->errorDetail = 0x2000;
+	sd->irqMask = 0x8B7F031D;
+	sd->cardIrqMask = 0xC007;
+	sd->dataControl = 0x1010;
+	sd->extIrqMask = 0x00240024;
+}
+
+// The card's own interrupt (its Data1 pin, low while it asks), where SD_CARD_IRQ_CTL lets it in:
+// SD_CARD_IRQ_STAT bit 0 follows the pin, and rising past the mask it raises both of the port's
+// IF2 bits.
+void sdmmcCardIrq(struct NDS* nds, struct Sdmmc* sd, bool asking, uint16_t oldMask) {
+	bool const was = sd->cardIrqStatus & ~oldMask & 1;
+	if (sd->cardIrqControl & 1) {
+		sd->cardIrqStatus = (uint16_t) ((sd->cardIrqStatus & ~1) | asking);
+	}
+	if ((sd->cardIrqStatus & ~sd->cardIrqMask & 1) && !was) {
+		ndsRequestIrq7Ext(nds, irqBit(nds, sd) | irqBit(nds, sd) << 1);
+	}
+}
+
+static uint32_t fifoRead(struct NDS* nds, struct Sdmmc* sd, int bytes) {
 	if (!sd->reading || !sd->bufferReady) {
 		return 0;
 	}
@@ -402,15 +464,14 @@ static uint32_t fifoRead(struct NDS* nds, int bytes) {
 	}
 	if (sd->bufferPos >= sd->bufferLength) {
 		sd->data32Irq &= ~0x100;
-		blockDone(nds);
+		blockDone(nds, sd);
 	}
 	return value;
 }
 
 // The FIFO takes a block even before the write command ("SD_DATA32_FIFO"); a full block goes out
 // once a write is under way.
-static void fifoWrite(struct NDS* nds, uint32_t value, int bytes) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static void fifoWrite(struct NDS* nds, struct Sdmmc* sd, uint32_t value, int bytes) {
 	int const length = blockBytes(sd);
 	if (sd->reading || sd->bufferPos >= length) {
 		return;
@@ -423,13 +484,12 @@ static void fifoWrite(struct NDS* nds, uint32_t value, int bytes) {
 		if (sd->writing && sd->phase != PHASE_WRITE_BLOCK) {
 			sd->state = EMMC_PRG;
 			sd->phase = PHASE_WRITE_BLOCK;
-			ndsSchedule(nds, EV_SDMMC, nds->now + 1100 * sdclk(sd));
+			arm(nds, sd, nds->now + 1100 * sdclk(sd));
 		}
 	}
 }
 
-static uint16_t read16(struct NDS* nds, uint32_t a) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+static uint16_t read16(struct NDS* nds, struct Sdmmc* sd, uint32_t a) {
 	if (a >= 0x0C && a < 0x1C) {
 		return sd->response[(a - 0x0C) / 2];
 	}
@@ -450,7 +510,7 @@ static uint16_t read16(struct NDS* nds, uint32_t a) {
 		// The eMMC (port 1) is always there and writable; the SD slot (port 0) is empty. DATA0 high
 		// when idle.
 		uint32_t s = sd->irqStatus | (1u << 23);
-		if (sd->portSelect & 1) {
+		if (wifiPort(nds, sd) || (sd->portSelect & 1)) {
 			s |= SD_INSERTED | SD_WRITABLE;
 		}
 		if (!sd->busy) {
@@ -480,7 +540,7 @@ static uint16_t read16(struct NDS* nds, uint32_t a) {
 	case 0x2E:
 		return (uint16_t) (sd->errorDetail >> 16);
 	case 0x30:
-		return dataMode32(sd) ? 0 : (uint16_t) fifoRead(nds, 2);
+		return dataMode32(sd) ? 0 : (uint16_t) fifoRead(nds, sd, 2);
 	case 0x34:
 		return sd->cardIrqControl;
 	case 0x36:
@@ -502,7 +562,7 @@ static uint16_t read16(struct NDS* nds, uint32_t a) {
 	case 0xE2:
 		return 0x0009;
 	case 0xF8:
-		return (uint16_t) (sd->extIrqStatus | 4);
+		return (uint16_t) (sd->extIrqStatus | (wifiPort(nds, sd) ? 0 : 4));
 	case 0xFA:
 		return (uint16_t) (sd->extIrqStatus >> 16);
 	case 0xFC:
@@ -519,16 +579,15 @@ static uint16_t read16(struct NDS* nds, uint32_t a) {
 	return 0;
 }
 
-uint32_t sdmmcRead(struct NDS* nds, uint32_t address, int size) {
+uint32_t sdmmcRead(struct NDS* nds, struct Sdmmc* sd, uint32_t address, int size) {
 	uint32_t const a = address & 0x1FF & ~(uint32_t) (size - 1);
 	if (a == 0x10C) {
-		struct Sdmmc* sd = &nds->dsi->sd;
-		return dataMode32(sd) ? fifoRead(nds, size) : 0;
+		return dataMode32(sd) ? fifoRead(nds, sd, size) : 0;
 	}
 	if (size == 4) {
-		return read16(nds, a) | (uint32_t) read16(nds, a + 2) << 16;
+		return read16(nds, sd, a) | (uint32_t) read16(nds, sd, a + 2) << 16;
 	}
-	uint16_t const half = read16(nds, a & ~1u);
+	uint16_t const half = read16(nds, sd, a & ~1u);
 	return size == 2 ? half : (a & 1) ? half >> 8 : half & 0xFF;
 }
 
@@ -546,19 +605,26 @@ static void softReset(struct Sdmmc* sd) {
 	sd->bufferReady = false;
 }
 
-static void write16(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
-	struct Sdmmc* sd = &nds->dsi->sd;
+// After a change to the card interrupt's registers: a pin still low counts at once.
+static void cardLine(struct NDS* nds, struct Sdmmc* sd, uint16_t oldMask) {
+	if (wifiPort(nds, sd)) {
+		sdmmcCardIrq(nds, sd, dsiWifiAsking(nds), oldMask);
+	}
+}
+
+static void write16(struct NDS* nds, struct Sdmmc* sd, uint32_t a, uint16_t v, uint16_t mask) {
 #define MERGE(reg, writable) ((reg) = (uint16_t) (((reg) & ~((mask) & (writable))) | ((v) & (mask) & (writable))))
+	uint16_t oldMask;
 	switch (a) {
 	case 0x00:
 		MERGE(sd->command, 0xFFFF);
 		if (sd->busy) {
-			setFlags(nds, SD_ILA);
+			setFlags(nds, sd, SD_ILA);
 			return;
 		}
 		sd->busy = true;
 		sd->phase = PHASE_RESPONSE;
-		ndsSchedule(nds, EV_SDMMC, nds->now + 128 * sdclk(sd));
+		arm(nds, sd, nds->now + 128 * sdclk(sd));
 		return;
 	case 0x02:
 		MERGE(sd->portSelect, 0x000F);
@@ -594,7 +660,7 @@ static void write16(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 		uint32_t const nowPending = before & ~sd->irqMask & SD_FLAGS;
 		uint32_t const wasPending = before & ~oldMask & SD_FLAGS;
 		if (nowPending & ~wasPending) {
-			ndsRequestIrq7Ext(nds, IRQ2_SDMMC);
+			ndsRequestIrq7Ext(nds, irqBit(nds, sd));
 		}
 		return;
 	}
@@ -612,17 +678,21 @@ static void write16(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 		return;
 	case 0x30:
 		if (!dataMode32(sd)) {
-			fifoWrite(nds, v, 2);
+			fifoWrite(nds, sd, v, 2);
 		}
 		return;
 	case 0x34:
 		MERGE(sd->cardIrqControl, 0x0305);
+		cardLine(nds, sd, sd->cardIrqMask);
 		return;
 	case 0x36:
 		sd->cardIrqStatus &= (uint16_t) ~(~v & mask);
+		cardLine(nds, sd, sd->cardIrqMask);
 		return;
 	case 0x38:
+		oldMask = sd->cardIrqMask;
 		MERGE(sd->cardIrqMask, 0xC007);
+		cardLine(nds, sd, oldMask);
 		return;
 	case 0xD8:
 		MERGE(sd->dataControl, 0x0022);
@@ -655,7 +725,7 @@ static void write16(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 				sd->bufferPos = 0;
 			}
 		}
-		updateIrq(nds, sd->irqStatus, before32);
+		updateIrq(nds, sd, sd->irqStatus, before32);
 		return;
 	}
 	case 0x104:
@@ -668,22 +738,21 @@ static void write16(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 #undef MERGE
 }
 
-void sdmmcWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
+void sdmmcWrite(struct NDS* nds, struct Sdmmc* sd, uint32_t address, uint32_t value, int size) {
 	uint32_t const a = address & 0x1FF & ~(uint32_t) (size - 1);
 	if (a == 0x10C) {
-		struct Sdmmc* sd = &nds->dsi->sd;
 		if (dataMode32(sd)) {
-			fifoWrite(nds, value, size);
+			fifoWrite(nds, sd, value, size);
 		}
 		return;
 	}
 	if (size == 4) {
-		write16(nds, a, (uint16_t) value, 0xFFFF);
-		write16(nds, a + 2, (uint16_t) (value >> 16), 0xFFFF);
+		write16(nds, sd, a, (uint16_t) value, 0xFFFF);
+		write16(nds, sd, a + 2, (uint16_t) (value >> 16), 0xFFFF);
 	} else if (size == 2) {
-		write16(nds, a, (uint16_t) value, 0xFFFF);
+		write16(nds, sd, a, (uint16_t) value, 0xFFFF);
 	} else {
 		int const shift = (int) (a & 1) * 8;
-		write16(nds, a & ~1u, (uint16_t) (value << shift), (uint16_t) (0xFF << shift));
+		write16(nds, sd, a & ~1u, (uint16_t) (value << shift), (uint16_t) (0xFF << shift));
 	}
 }

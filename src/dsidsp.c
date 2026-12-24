@@ -37,15 +37,35 @@ enum { SAMPLE_CYCLES = 4096 };
 
 // The DSP lives beside the machine, not in it, so struct NDS and struct Dsi (and so every state's
 // layout) are as they were. A machine has at most one.
+// The audio port's receive side, the microphone: its FIFO and the cycles to the next sample. Beside
+// struct DsiDsp, which states carry as it is, and in a state only once a title has turned it on.
+struct DspMic {
+	uint16_t fifo[16];
+	int32_t count;
+	int32_t head;
+	int32_t cycles;
+	uint8_t used;
+};
+
 static struct {
 	const struct NDS* nds;
 	struct DsiDsp* dsp;
+	struct DspMic mic;
 } owners[8];
 
 static struct DsiDsp* find(const struct NDS* nds) {
 	for (size_t i = 0; i < sizeof(owners) / sizeof(owners[0]); ++i) {
 		if (owners[i].nds == nds) {
 			return owners[i].dsp;
+		}
+	}
+	return NULL;
+}
+
+static struct DspMic* micOf(const struct DsiDsp* d) {
+	for (size_t i = 0; i < sizeof(owners) / sizeof(owners[0]); ++i) {
+		if (owners[i].dsp == d) {
+			return &owners[i].mic;
 		}
 	}
 	return NULL;
@@ -67,6 +87,7 @@ static struct DsiDsp* make(struct NDS* nds) {
 			teakInit();
 			owners[i].nds = nds;
 			owners[i].dsp = d;
+			memset(&owners[i].mic, 0, sizeof(owners[i].mic));
 			d->config = CFG_RESET;
 			dspReset(d);
 			return d;
@@ -126,7 +147,7 @@ static bool tracing(void) {
 	return traceOn;
 }
 static unsigned traceReads[16], traceMmio;
-static uint64_t traceSteps, traceSpins, traceFrames, traceLoud, traceFifo, traceFifoLoud;
+static uint64_t traceSteps, traceSpins, traceFrames, traceLoud, traceFifo, traceFifoLoud, traceMic, traceMicLoud;
 
 static void spinStop(struct DsiDsp* d) {
 	d->spinning = 0;
@@ -366,8 +387,31 @@ static bool transmitting(const struct DsiDsp* d) {
 	return (d->btdmpTransmit[15] & 0x8000) != 0;
 }
 
+static bool receiving(const struct DsiDsp* d) {
+	return (d->btdmpReceive[15] & 0x8000) != 0;
+}
+
+// The I2S rate's spacing (SNDEXCNT bit 13: 32.73 or 47.61 kHz), as the DSi's own microphone port has it.
+static int32_t micCycles(const struct NDS* nds) {
+	return (nds->dsi->soundExt & 0x2000) ? 2816 : 4096;
+}
+
+// What the microphone hears at a DSP cycle, twice as the port is stereo. With no room it's lost.
+static void micSample(const struct NDS* nds, struct DsiDsp* d, struct DspMic* m, int64_t when) {
+	int64_t const t = when / 2 - nds->micStart;
+	int64_t const at = t < 0 ? 0 : t * NDS_MIC_RATE / (2 * (int64_t) NDS_BUS_HZ);
+	uint16_t const sample = (uint16_t) (at < nds->micCount ? nds->mic[at] : 0);
+	for (int i = 0; i < 2 && m->count < 16; ++i) {
+		m->fifo[(m->head + m->count) & 15] = sample;
+		if (++m->count == 16) {
+			// Filled: the transmit FIFO's emptying the other way round.
+			icuSignal(d, DSP_IRQ_BTDMP0);
+		}
+	}
+}
+
 // The peripherals over cycles of the DSP.
-static void advance(struct DsiDsp* d, int64_t cycles) {
+static void advance(const struct NDS* nds, struct DsiDsp* d, int64_t cycles) {
 	for (int i = 0; i < 2; ++i) {
 		if (timerAdvance(&d->timer[i], cycles)) {
 			icuSignal(d, i ? DSP_IRQ_TIMER1 : DSP_IRQ_TIMER0);
@@ -378,6 +422,15 @@ static void advance(struct DsiDsp* d, int64_t cycles) {
 		while (d->sampleCycles <= 0) {
 			d->sampleCycles += SAMPLE_CYCLES;
 			btdmpSample(d);
+		}
+	}
+	// Its clock stops with SNDEXCNT bit 15.
+	if (receiving(d) && (nds->dsi->soundExt & 0x8000)) {
+		struct DspMic* m = micOf(d);
+		m->cycles -= (int32_t) cycles;
+		while (m->cycles <= 0) {
+			micSample(nds, d, m, d->now + m->cycles);
+			m->cycles += micCycles(nds);
 		}
 	}
 }
@@ -484,8 +537,23 @@ static uint16_t mmioRead(struct NDS* nds, struct DsiDsp* d, uint16_t offset) {
 		return d->icuPolarity;
 	case 0x2C2:
 		return (uint16_t) ((d->txCount == 0) << 4 | (d->txCount == 16) << 3);
-	case 0x2C0:
-		return 1 << 4;
+	case 0x2C0: {
+		int const count = micOf(d)->count;
+		return (uint16_t) ((count == 0) << 4 | (count == 16) << 3);
+	}
+	case 0x2C4: {
+		struct DspMic* m = micOf(d);
+		if (!m->count) {
+			return 0;
+		}
+		uint16_t const v = m->fifo[m->head];
+		m->head = (m->head + 1) & 15;
+		--m->count;
+		++traceMic;
+		traceMicLoud += v != 0;
+		d->spinTouched = 1;
+		return v;
+	}
 	case 0x2C8:
 	case 0x2CA:
 		return 0;
@@ -642,6 +710,12 @@ static void mmioWrite(struct NDS* nds, struct DsiDsp* d, uint16_t offset, uint16
 			++d->txCount;
 		}
 		return;
+	case 0x2C8:
+		if (value & 4) {
+			micOf(d)->count = 0;
+			micOf(d)->head = 0;
+		}
+		return;
 	case 0x2CA:
 		if (value & 4) {
 			d->txCount = 0;
@@ -714,7 +788,12 @@ static void mmioWrite(struct NDS* nds, struct DsiDsp* d, uint16_t offset, uint16
 		return;
 	}
 	if (offset >= 0x280 && offset < 0x2A0) {
+		bool const was = receiving(d);
 		d->btdmpReceive[(offset - 0x280) >> 1] = value;
+		if (!was && receiving(d)) {
+			micOf(d)->cycles = micCycles(nds);
+			micOf(d)->used = 1;
+		}
 		return;
 	}
 	if (offset >= 0x2A0 && offset < 0x2C0) {
@@ -760,6 +839,8 @@ static void dspReset(struct DsiDsp* d) {
 	d->txCount = 0;
 	d->txHead = 0;
 	d->sampleCycles = SAMPLE_CYCLES;
+	micOf(d)->count = 0;
+	micOf(d)->head = 0;
 	memset(d->other, 0, sizeof(d->other));
 	spinStop(d);
 	d->spinTarget = 0;
@@ -1039,12 +1120,15 @@ void dsiDspRun(struct NDS* nds, int64_t target) {
 			if (transmitting(d) && d->sampleCycles < skip) {
 				skip = d->sampleCycles;
 			}
+			if (receiving(d) && (nds->dsi->soundExt & 0x8000) && micOf(d)->cycles < skip) {
+				skip = micOf(d)->cycles;
+			}
 			if (skip < 1) {
 				skip = 1;
 			}
 			bool const event = skip < end - d->now;
 			d->now += skip;
-			advance(d, skip);
+			advance(nds, d, skip);
 			if (d->spinning) {
 				// Nothing changes before an event: at one, the loop runs again to see it.
 				if (event) {
@@ -1055,7 +1139,7 @@ void dsiDspRun(struct NDS* nds, int64_t target) {
 			// One step either takes the interrupt (ending the wait) or branches again.
 			teakStep(t, &bus);
 			d->now += 1;
-			advance(d, 1);
+			advance(nds, d, 1);
 			continue;
 		}
 		int64_t batch = end - d->now;
@@ -1073,7 +1157,7 @@ void dsiDspRun(struct NDS* nds, int64_t target) {
 		traceSteps += (uint64_t) i;
 		traceSpins += d->spinning;
 		d->now += batch;
-		advance(d, batch);
+		advance(nds, d, batch);
 	}
 	if (tracing()) {
 		static int64_t next;
@@ -1083,7 +1167,7 @@ void dsiDspRun(struct NDS* nds, int64_t target) {
 			for (int i = 0; i < 14; ++i) {
 				fprintf(stderr, " %u", traceReads[i]);
 			}
-			fprintf(stderr, " st %04X frames %llu loud %llu fifo %llu/%llu sndext %04X tx %04X\n", hostStatus(d), (unsigned long long) traceFrames, (unsigned long long) traceLoud, (unsigned long long) traceFifo, (unsigned long long) traceFifoLoud, nds->dsi->soundExt, d->btdmpTransmit[0]);
+			fprintf(stderr, " st %04X frames %llu loud %llu fifo %llu/%llu mic %llu/%llu sndext %04X tx %04X\n", hostStatus(d), (unsigned long long) traceFrames, (unsigned long long) traceLoud, (unsigned long long) traceFifo, (unsigned long long) traceFifoLoud, (unsigned long long) traceMic, (unsigned long long) traceMicLoud, nds->dsi->soundExt, d->btdmpTransmit[0]);
 		}
 	}
 }
@@ -1119,5 +1203,36 @@ void dsiDspStateLoad(struct NDS* nds, const uint8_t* at) {
 	struct DsiDsp* d = make(nds);
 	if (d) {
 		memcpy(d, at, sizeof(*d));
+	}
+}
+
+size_t dsiDspMicStateSize(const struct NDS* nds) {
+	const struct DsiDsp* d = find(nds);
+	return d && micOf(d)->used ? sizeof(struct DspMic) : 0;
+}
+
+size_t dsiDspMicStateRoom(void) {
+	return sizeof(struct DspMic);
+}
+
+void dsiDspMicStateSave(const struct NDS* nds, uint8_t* at) {
+	memcpy(at, micOf(find(nds)), sizeof(struct DspMic));
+}
+
+void dsiDspMicStateLoad(struct NDS* nds, const uint8_t* at) {
+	struct DsiDsp* d = find(nds);
+	if (!d) {
+		return;
+	}
+	struct DspMic* m = micOf(d);
+	memset(m, 0, sizeof(*m));
+	if (at) {
+		memcpy(m, at, sizeof(*m));
+		m->head &= 15;
+		m->count = m->count < 0 || m->count > 16 ? 0 : m->count;
+	} else if (receiving(d)) {
+		// A state from before the port took samples, of a title that had turned it on.
+		m->cycles = micCycles(nds);
+		m->used = 1;
 	}
 }

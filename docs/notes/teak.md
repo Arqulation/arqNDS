@@ -42,6 +42,10 @@ makes 1,678 cases fail, so the checker does catch faults.
   both timers; DMA (done all at once when a channel is enabled, with external addresses going to the
   ARM9's bus); and the audio port (BTDMP), whose transmit FIFO gives a stereo sample every 4096 DSP
   cycles into a ring the mixer reads. SNDEXCNT's ratio mixes that with the DS sound.
+- The audio port's receive side is the microphone: while it is enabled (29Eh bit 15) and SNDEXCNT bit
+  15 runs the I2S clock, a sample arrives every 4096 DSP cycles (2816 at 47.61 kHz), as a stereo pair
+  of the same value, into a FIFO of 16 words (status 2C0h, data 2C4h, flushed by 2C8h bit 2). The
+  FIFO filling up raises the port's interrupt; samples arriving at a full one are lost.
 - MMIO +0x01A reads the chip ID, 0xC902 (Teakra's `mmio.cpp`). Nintendo's DSP firmware checks it at
   start-up and, on a mismatch, halts in a branch to itself before it answers the ARM9, which then
   polls PSTS forever.

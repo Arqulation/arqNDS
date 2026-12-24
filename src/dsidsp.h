@@ -114,5 +114,10 @@ void dsiDspDestroy(struct NDS*);
 size_t dsiDspStateSize(const struct NDS*);
 void dsiDspStateSave(const struct NDS*, uint8_t* at);
 void dsiDspStateLoad(struct NDS*, const uint8_t* at);
+// The same for the DSP's microphone input, after the DSP itself: size 0 until a title turns it on.
+size_t dsiDspMicStateSize(const struct NDS*);
+size_t dsiDspMicStateRoom(void);
+void dsiDspMicStateSave(const struct NDS*, uint8_t* at);
+void dsiDspMicStateLoad(struct NDS*, const uint8_t* at);
 
 #endif

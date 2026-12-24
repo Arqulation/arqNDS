@@ -72,6 +72,8 @@ void linkRebase(struct NDS*);
 // The wifi chip's side (wifi.c): a frame heard, and the link come or gone.
 void wifiHear(struct NDS*, const struct LinkFrame*);
 void wifiLinkChanged(struct NDS*);
+// The access point has something to do sooner than it had.
+void wifiOnlineChanged(struct NDS*);
 // The peer this copy answers as a multiplay slave, which it stays behind (-1 none).
 int wifiLinkMaster(const struct NDS*);
 // How long after a frame's end its sender waits for answers to it (an acknowledgement, or a multiplay

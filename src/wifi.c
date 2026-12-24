@@ -1431,6 +1431,10 @@ void wifiLinkChanged(struct NDS* nds) {
 	reschedule(nds);
 }
 
+void wifiOnlineChanged(struct NDS* nds) {
+	reschedule(nds);
+}
+
 // Timers -------------------------------------------------------------------------------------
 
 // IRQ14: from W_BEACON_COUNT (which reloads whether or not the interrupt is on), a W_US_COMPARE

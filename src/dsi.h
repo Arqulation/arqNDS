@@ -27,6 +27,8 @@ enum {
 // IE2/IF2 bits (ARM7).
 enum {
 	IRQ2_SDMMC = 1 << 8,
+	// The wifi chip's controller; the bit above it is the chip's own interrupt.
+	IRQ2_SDIO = 1 << 10,
 	IRQ2_AES = 1 << 12,
 	IRQ2_I2C = 1 << 13,
 };
@@ -246,6 +248,8 @@ void dsiNandMark(struct Dsi*);
 void dsiRemapWram(struct Dsi*);
 // Starts a DSi title as the launcher would (direct boot), in place of cartDirectBoot.
 void dsiDirectBoot(struct NDS*);
+// Online play for a DSi title: the console's settings allow it.
+void dsiAllowNetwork(struct NDS*);
 // A DSi title's public.sav (0) or private.sav (1) on the eMMC, as a copy to free.
 uint8_t* dsiTitleSave(struct NDS*, int which, uint32_t* size);
 
@@ -296,9 +300,34 @@ void cameraWrite(struct NDS*, uint32_t address, uint32_t value, int size);
 void cameraEvent(struct NDS*);
 bool cameraDataRequest(const struct NDS*);
 
-uint32_t sdmmcRead(struct NDS*, uint32_t address, int size);
-void sdmmcWrite(struct NDS*, uint32_t address, uint32_t value, int size);
-void sdmmcEvent(struct NDS*);
-bool sdmmcDataRequest(const struct NDS*);
+uint32_t sdmmcRead(struct NDS*, struct Sdmmc*, uint32_t address, int size);
+void sdmmcWrite(struct NDS*, struct Sdmmc*, uint32_t address, uint32_t value, int size);
+void sdmmcEvent(struct NDS*, struct Sdmmc*);
+void sdmmcReset(struct Sdmmc*);
+void sdmmcCardIrq(struct NDS*, struct Sdmmc*, bool asking, uint16_t oldMask);
+bool sdmmcDataRequest(const struct Sdmmc*);
+
+// The DSi's own wifi chip (dsiwifi.c): its controller's registers, and whether that asks for DMA.
+uint32_t dsiWifiRead(struct NDS*, uint32_t address, int size);
+void dsiWifiWrite(struct NDS*, uint32_t address, uint32_t value, int size);
+bool dsiWifiDataRequest(const struct NDS*);
+void dsiWifiEvent(struct NDS*, int64_t when);
+void dsiWifiDestroy(struct NDS*);
+// The controller's side of the chip (sdmmc.c): when it next has something to do; a command (false
+// when the chip doesn't answer); the data of a CMD53 and how much of it is left; the chip's interrupt.
+void dsiWifiArm(struct NDS*, int64_t when);
+bool dsiWifiCommand(struct NDS*, int index, uint32_t argument, uint32_t* answer);
+int dsiWifiTake(struct NDS*, uint8_t* out, int length);
+void dsiWifiGive(struct NDS*, const uint8_t* data, int length);
+uint32_t dsiWifiLeft(const struct NDS*);
+bool dsiWifiAsking(const struct NDS*);
+// The network's side (online.c): a packet for the console; whether there is room for one.
+void dsiWifiDeliver(struct NDS*, const uint8_t* to, const uint8_t* from, uint16_t type, const uint8_t* data, size_t size);
+bool dsiWifiRoom(const struct NDS*);
+// Save states: a section once a title has used the chip (0 before), of dsiWifiStateRoom bytes.
+size_t dsiWifiStateSize(const struct NDS*);
+size_t dsiWifiStateRoom(void);
+void dsiWifiStateSave(const struct NDS*, uint8_t* at);
+void dsiWifiStateLoad(struct NDS*, const uint8_t* at);
 
 #endif

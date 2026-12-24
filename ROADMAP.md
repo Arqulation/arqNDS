@@ -22,7 +22,8 @@ thick at every scale.
 ## 9. DSi DSP: done
 
 The DSi's Teak DSP runs: its processor (checked against recorded hardware results), its registers,
-its link to the ARM9, DMA and its sound. The titles in the test sets that waited on it run, and
+its link to the ARM9, DMA, its sound and the microphone (checked with a
+program of its own; no title tried reads the DSP's port). The titles in the test sets that waited on it run, and
 one card's sound effects play through it. Waits are skipped, so it costs 2-6 ms a frame on a
 handheld's big core.
 
@@ -53,7 +54,10 @@ src/online.c: an access point of the core's own with DHCP, ARP, DNS forwarded to
 login addresses become http in memory, as the community servers' patchers make them. Checked on
 the Classic: a game's connection test associates, gets its address, resolves through Wiimmfi's DNS,
 gets Wiimmfi's connection-test page, logs in over HTTP and says "Connection successful". Not yet
-tried: a match with other players. DSi mode doesn't have it.
+tried: a match with other players. DSi titles go through
+the DSi's own wifi chip (src/dsiwifi.c, docs/notes/dsiwifi.md): the DSi's browser connects,
+passes the connection test and opens web pages. While online play is on, the running console's settings
+have the wifi on and the network services agreement accepted, without which titles don't try.
 
 ## Input movies: done
 
