@@ -7,7 +7,7 @@ set(APP_ACCENT White)
 set(APP_JAVA_PACKAGE org.arq_nds.app)
 set(APP_JAVA_CLASS Arq_nds)
 # Its version, and how it's built: the CMake option that turns it on, and its target.
-set(APP_VERSION 1.4.1)
+set(APP_VERSION 1.4.2)
 set(APP_BUILD_OPTION ARQ_NDS_APP)
 set(APP_BUILD_TARGET arq_nds-app)
 # For the desktop: what it is, and the files it opens.
