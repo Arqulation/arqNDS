@@ -2,7 +2,9 @@
 // A corner of one triangle of one of gpu.c's polygons for the Fast mode (fast.frag): the polygon's own
 // corners in a fan, drawn by the GPU's rasterizer, depth test and blending rather than line by line as
 // the 3D engine does (scene.vert). The depth is taken across the triangle in a straight line, W too for
-// W-buffered polygons, and the color and texture coordinates by 1/W.
+// W-buffered polygons, and the color and texture coordinates by 1/W. Every corner has a W of 1 here, so what
+// goes to fast.frag is taken in straight lines as it is: noperspective would say the same, but GLES has it
+// only as an extension, which Mali drivers lack.
 
 // gpu.c's polygons (struct Shape, two words each), then their corners (struct Point, two words each),
 // then the triangles (the polygon from bit 8, the fan's second corner in bits 0-7), four to a word.
@@ -17,8 +19,8 @@ layout(push_constant) uniform Constants {
 } k;
 
 // 1/W, then red, green and blue times 1/W; the texture coordinates times 1/W.
-layout(location = 0) noperspective out vec4 vColor;
-layout(location = 1) noperspective out vec2 vTex;
+layout(location = 0) out vec4 vColor;
+layout(location = 1) out vec2 vTex;
 // The polygon's attributes, texture parameters and texture's place in the atlas.
 layout(location = 2) flat out uvec4 vShape;
 

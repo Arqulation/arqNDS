@@ -16,8 +16,8 @@ layout(push_constant) uniform Constants {
 	int texScale;
 } k;
 
-layout(location = 0) noperspective in vec4 vColor;
-layout(location = 1) noperspective in vec2 vTex;
+layout(location = 0) in vec4 vColor;
+layout(location = 1) in vec2 vTex;
 layout(location = 2) flat in uvec4 vShape;
 layout(location = 0) out vec4 o;
 
