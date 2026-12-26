@@ -45,7 +45,7 @@
 #endif
 
 #ifndef ARQ_NDS_VERSION
-#define ARQ_NDS_VERSION "1.4.2"
+#define ARQ_NDS_VERSION "1.5"
 #endif
 
 static retro_environment_t environ_cb;
