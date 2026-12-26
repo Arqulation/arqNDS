@@ -261,8 +261,9 @@ server of your own that its DNS points the Nintendo names at. Nintendo's servers
 old SSL that the community servers don't speak, so, as their patchers do, the game's https addresses
 for Nintendo's servers become http ones in memory while it's on. The connection settings, with the
 console's Wi-Fi Connection ID that games keep in their saves too, stay in `arqNDS online
-settings.bin` in the save folder; the firmware file isn't written. DS mode only, and not with Local
-Wireless. While it's on, states can't be loaded, so run-ahead is off. `ndsrun --online wiimmfi` (or
+settings.bin` in the save folder; the firmware file isn't written. An online server knows a console by
+its MAC address, so without a firmware.bin the console gets one of its own the first time, kept with
+its settings in `arqNDS online console.bin`: keep that file with your saves. Not with Local Wireless. While it's on, states can't be loaded, so run-ahead is off. `ndsrun --online wiimmfi` (or
 `system`, or a DNS server's address) does the same.
 
 Input movies record what the player does from a point on and play it back exactly. A movie is a save

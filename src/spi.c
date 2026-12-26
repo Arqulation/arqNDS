@@ -39,12 +39,19 @@ static void putCrc(uint8_t* at, uint16_t crc) {
 	at[1] = (uint8_t) (crc >> 8);
 }
 
-void firmwareSetMacLow(uint8_t* firmware, uint8_t value) {
+void firmwareSetMac(uint8_t* firmware, const uint8_t mac[6]) {
 	bool const intact = crc16From(0, firmware + 0x2C, 0x138) == (firmware[0x2A] | firmware[0x2B] << 8);
-	firmware[0x3B] = value;
+	memcpy(firmware + 0x36, mac, 6);
 	if (intact) {
 		putCrc(firmware + 0x2A, crc16From(0, firmware + 0x2C, 0x138));
 	}
+}
+
+void firmwareSetMacLow(uint8_t* firmware, uint8_t value) {
+	uint8_t mac[6];
+	memcpy(mac, firmware + 0x36, sizeof(mac));
+	mac[5] = value;
+	firmwareSetMac(firmware, mac);
 }
 
 void firmwareSetLanguage(uint8_t* settings, int language) {
@@ -114,6 +121,8 @@ void firmwareSetOwner(uint8_t* settings, const struct NdsOwner* owner) {
 	}
 }
 
+const uint8_t firmwareMadeMac[6] = { 0x00, 0x09, 0xBF, 0x12, 0x34, 0x56 };
+
 void firmwareMake(uint8_t* f) {
 	memset(f, 0xFF, SIZE_FIRMWARE);
 	// The header ("DS Firmware Header"): no boot code, as the game is started directly; an original
@@ -137,8 +146,7 @@ void firmwareMake(uint8_t* f) {
 	memset(f + 0x2C, 0, 0x138);
 	f[0x2C] = 0x38;
 	f[0x2D] = 0x01;
-	static const uint8_t mac[6] = { 0x00, 0x09, 0xBF, 0x12, 0x34, 0x56 };
-	memcpy(f + 0x36, mac, sizeof(mac));
+	memcpy(f + 0x36, firmwareMadeMac, sizeof(firmwareMadeMac));
 	f[0x3C] = 0xFE;
 	f[0x3D] = 0x3F;
 	f[0x3E] = f[0x3F] = 0xFF;

@@ -853,6 +853,9 @@ void firmwareSetLanguage(uint8_t* settings, int language);
 // A firmware image for a console without the dump: an original DS's header and wifi settings (no
 // access points set up), and user settings in both copies for a new owner, in English.
 void firmwareMake(uint8_t* firmware);
+// The MAC address of a firmware made so, the same in every copy, and changing a firmware's.
+extern const uint8_t firmwareMadeMac[6];
+void firmwareSetMac(uint8_t* firmware, const uint8_t mac[6]);
 // Sets the last byte of the console's MAC address (firmware 36h-3Bh), with the wifi settings' CRC
 // if it was right.
 void firmwareSetMacLow(uint8_t* firmware, uint8_t value);

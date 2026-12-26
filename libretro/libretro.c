@@ -2244,6 +2244,8 @@ static char savePaths[2][4096];
 static char scriptPath[4096];
 // The game's connection settings from the firmware while online (online.h), kept for every game.
 static char onlinePath[4096];
+// The same for the built-in firmware, whose console has an address of its own there too.
+static char onlineMadePath[4096];
 // The homebrew SD card's image, which all homebrew shares as it would a flashcard's card.
 static char sdPath[4096];
 static uint32_t saveSeen, saveWritten, gbaSaveWritten;
@@ -2331,6 +2333,7 @@ static void namesaves(const char* gamePath) {
 	snprintf(sdPath, sizeof(sdPath), "%s/arqNDS SD card.img", dir);
 	snprintf(scriptPath, sizeof(scriptPath), "%s/%s.lua", dir, stem);
 	snprintf(onlinePath, sizeof(onlinePath), "%s/arqNDS online settings.bin", dir);
+	snprintf(onlineMadePath, sizeof(onlineMadePath), "%s/arqNDS online console.bin", dir);
 }
 
 // ---- Loading
@@ -2789,13 +2792,71 @@ static void localWireless(void) {
 // Online play: the access point while the option is on. The connection settings (the console's
 // Wi-Fi Connection ID with them) come from their own file, and go back to it once a second when the
 // game has changed them.
-static uint8_t onlineKept[ONLINE_SETTINGS_SIZE];
+//
+// An online server knows a console by its MAC address, and the built-in firmware's is the same in every
+// copy, so all its players would share one account. Online, it gets one of its own, made the first time
+// and kept in front of its settings, in a file apart from those of the user's own firmware.bin.
+static struct {
+	uint8_t mac[6];
+	uint8_t settings[ONLINE_SETTINGS_SIZE];
+} onlineKept;
+static bool onlineMade;
 
 static void keepOnlineSettings(void) {
 	uint8_t const* const now = onlineSettings(nds);
-	if (memcmp(now, onlineKept, sizeof(onlineKept))) {
-		memcpy(onlineKept, now, sizeof(onlineKept));
-		writeFile(onlinePath, onlineKept, sizeof(onlineKept));
+	if (memcmp(now, onlineKept.settings, sizeof(onlineKept.settings))) {
+		memcpy(onlineKept.settings, now, sizeof(onlineKept.settings));
+		if (onlineMade) {
+			writeFile(onlineMadePath, (const uint8_t*) &onlineKept, sizeof(onlineKept));
+		} else {
+			writeFile(onlinePath, onlineKept.settings, sizeof(onlineKept.settings));
+		}
+	}
+}
+
+// Before going online: the settings kept, and the built-in firmware's console's address.
+static void loadOnlineSettings(void) {
+	uint8_t* const now = onlineSettings(nds);
+	onlineMade = !nds->dsiMode && !memcmp(nds->firmware + 0x36, firmwareMadeMac, sizeof(firmwareMadeMac));
+	bool known = false;
+	FILE* f = fopen(onlineMade ? onlineMadePath : onlinePath, "rb");
+	if (f) {
+		void* const to = onlineMade ? (void*) &onlineKept : (void*) onlineKept.settings;
+		size_t const size = onlineMade ? sizeof(onlineKept) : sizeof(onlineKept.settings);
+		known = fread(to, 1, size, f) == size;
+		fclose(f);
+	}
+	if (known) {
+		memcpy(now, onlineKept.settings, sizeof(onlineKept.settings));
+	} else {
+		memcpy(onlineKept.settings, now, sizeof(onlineKept.settings));
+	}
+	if (!onlineMade) {
+		return;
+	}
+	if (!known) {
+		// Nintendo's prefix, as the consoles' own, and three bytes of chance.
+		memcpy(onlineKept.mac, firmwareMadeMac, sizeof(onlineKept.mac));
+		f = fopen("/dev/urandom", "rb");
+		if (!f || fread(onlineKept.mac + 3, 1, 3, f) != 3) {
+			uint64_t const mixed = ((uint64_t) time(NULL) << 20 ^ (uint64_t) clock() ^ (uintptr_t) &f) * 0x9E3779B97F4A7C15;
+			for (int i = 0; i < 3; ++i) {
+				onlineKept.mac[3 + i] = (uint8_t) (mixed >> (40 + 8 * i));
+			}
+		}
+		if (f) {
+			fclose(f);
+		}
+	}
+	firmwareSetMac(nds->firmware, onlineKept.mac);
+}
+
+// Offline again, the built-in firmware is as it was, the same in every copy (states, netplay).
+static void leaveOnline(void) {
+	keepOnlineSettings();
+	onlineStop(nds);
+	if (onlineMade) {
+		firmwareSetMac(nds->firmware, firmwareMadeMac);
 	}
 }
 
@@ -2803,8 +2864,7 @@ static void online(void) {
 	static int current, failed, frames;
 	int const want = optionIs(environ_cb, "arq_nds_online", "wiimmfi") ? 1 : optionIs(environ_cb, "arq_nds_online", "system") ? 2 : 0;
 	if (want != current && onlineOn(nds)) {
-		keepOnlineSettings();
-		onlineStop(nds);
+		leaveOnline();
 	}
 	if (!want || (want == current && onlineOn(nds))) {
 		current = want;
@@ -2819,17 +2879,12 @@ static void online(void) {
 	if (failed == want) {
 		return;
 	}
-	FILE* const f = fopen(onlinePath, "rb");
-	if (f) {
-		uint8_t kept[ONLINE_SETTINGS_SIZE];
-		if (fread(kept, 1, sizeof(kept), f) == sizeof(kept)) {
-			memcpy(onlineSettings(nds), kept, sizeof(kept));
-		}
-		fclose(f);
-	}
-	memcpy(onlineKept, onlineSettings(nds), sizeof(onlineKept));
+	loadOnlineSettings();
 	char error[256];
 	if (!onlineStart(nds, want == 1 ? ONLINE_WIIMMFI_DNS : "system", error, sizeof(error))) {
+		if (onlineMade) {
+			firmwareSetMac(nds->firmware, firmwareMadeMac);
+		}
 		failed = want;
 		if (log_cb) {
 			log_cb(RETRO_LOG_WARN, "arqNDS: online: %s\n", error);
@@ -2930,8 +2985,7 @@ void retro_unload_game(void) {
 	ndsMovieStop(nds);
 	ndsScriptStop();
 	if (onlineOn(nds)) {
-		keepOnlineSettings();
-		onlineStop(nds);
+		leaveOnline();
 	}
 	ndsDebugClose();
 	pairStop();
