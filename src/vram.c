@@ -49,7 +49,8 @@ static void pagePointers(const struct NDS* nds, const uint16_t* pages, int count
 }
 
 void vramRemap(struct NDS* nds) {
-	gpu3dSync(nds);
+	// The 3D renderer reads its own copy of the texture pages (gpu3d.c's texVramCopy), so a frame being
+	// drawn, or waiting to be, isn't waited for.
 	video2dSync(nds);
 	nds->video2dGen[0]++;
 	nds->video2dGen[1]++;

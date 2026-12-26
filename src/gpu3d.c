@@ -79,6 +79,12 @@ struct TexCache {
 	uint32_t* pool;
 	uint32_t used;
 	uint32_t count;
+	// VRAM as the frame set up last reads it: a copy of each 16K page mapped as texture or palette
+	// space, laid out as VRAM is, and the page's count of changes (vramGen) it was copied at. The CPUs
+	// can then remap and write the banks while the frame is drawn, or waits to be.
+	uint8_t* vram;
+	uint32_t vramGen[SIZE_VRAM >> 14];
+	bool vramHeld[SIZE_VRAM >> 14];
 };
 
 struct RenderThread {
@@ -332,8 +338,9 @@ struct Gpu3D* gpu3dCreate(void) {
 	g->texCache = calloc(1, sizeof(struct TexCache));
 	if (g->texCache) {
 		g->texCache->pool = malloc(TEX_POOL * sizeof(uint32_t));
+		g->texCache->vram = malloc(SIZE_VRAM);
 	}
-	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo || !g->lastPolys || !g->texCache || !g->texCache->pool) {
+	if (!g->polys[0] || !g->polys[1] || !g->thread || !g->geo || !g->lastPolys || !g->texCache || !g->texCache->pool || !g->texCache->vram) {
 		gpu3dDestroy(g);
 		return NULL;
 	}
@@ -405,6 +412,7 @@ void gpu3dDestroy(struct Gpu3D* g) {
 	free(geo);
 	if (g->texCache) {
 		free(g->texCache->pool);
+		free(g->texCache->vram);
 	}
 	free(g->texCache);
 	free(g->lastPolys);
@@ -474,6 +482,7 @@ void gpu3dReset(struct NDS* nds) {
 	texCache->count = 0;
 	texCache->used = 0;
 	memset(texCache->slots, 0, sizeof(texCache->slots));
+	memset(texCache->vramHeld, 0, sizeof(texCache->vramHeld));
 	memset(g, 0, sizeof(*g));
 	g->texCache = texCache;
 	g->polys[0] = p0;
@@ -2187,14 +2196,33 @@ static int texPages(struct NDS* nds, uint32_t param, struct TexPage* out) {
 		count = count > 32 ? 32 : count;
 		for (uint32_t i = 0; i < count && n < TEX_PAGES - 8; ++i) {
 			const uint8_t* p = g->r.texture[(first + i) & 31];
-			out[n++] = (struct TexPage) { (uintptr_t) p, p ? nds->vramGen[(p - nds->vram) >> 14] : 0 };
+			out[n++] = (struct TexPage) { (uintptr_t) p, p ? g->texCache->vramGen[(p - g->texCache->vram) >> 14] : 0 };
 		}
 	}
 	for (int i = 0; i < 8; ++i) {
 		const uint8_t* p = g->r.texPalette[i];
-		out[n++] = (struct TexPage) { (uintptr_t) p, p ? nds->vramGen[(p - nds->vram) >> 14] : 0 };
+		out[n++] = (struct TexPage) { (uintptr_t) p, p ? g->texCache->vramGen[(p - g->texCache->vram) >> 14] : 0 };
 	}
 	return n;
+}
+
+// Points a frame's pages at their copies, made again where the page changed since. No frame is being
+// drawn, and none waits, as this is called.
+static void texVramCopy(struct NDS* nds, const uint8_t** pages, int count) {
+	struct TexCache* cache = nds->gpu3d->texCache;
+	for (int i = 0; i < count; ++i) {
+		if (!pages[i]) {
+			continue;
+		}
+		size_t const page = (size_t) (pages[i] - nds->vram) >> 14;
+		uint8_t* const copy = cache->vram + (page << 14);
+		if (!cache->vramHeld[page] || cache->vramGen[page] != nds->vramGen[page]) {
+			memcpy(copy, pages[i], 1u << 14);
+			cache->vramGen[page] = nds->vramGen[page];
+			cache->vramHeld[page] = true;
+		}
+		pages[i] = copy;
+	}
 }
 
 static void texCacheClear(struct TexCache* cache) {
@@ -3680,8 +3708,10 @@ void gpu3dRender(struct NDS* nds) {
 	// A deferred frame no line drew is replaced by this one.
 	t->deferred = false;
 	gpu3dSync(nds);
+	g->lastR = r;
 	g->r = r;
-	g->lastR = g->r;
+	texVramCopy(nds, g->r.texture, 32);
+	texVramCopy(nds, g->r.texPalette, 8);
 	g->lastCount = count;
 	g->lastSort = g->manualSort[buffer];
 	g->lastMaps = nds->vramMaps;
