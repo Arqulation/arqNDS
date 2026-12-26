@@ -8,11 +8,12 @@
 // The access point beacons ten times a second as "arqNDS" (open, 1 and 2 Mbit/s, channel 6), answers
 // probes, authentication and association, and acknowledges each frame sent to it as the hardware
 // would, 10 us after it. Its data frames carry Ethernet frames (LLC/SNAP), and behind it is a network
-// of its own: the console gets 10.0.2.15 by DHCP, with 10.0.2.2 as its router and 10.0.2.3 as its DNS
-// server, and the access point answers ARP for every other address. DNS questions go to the chosen
-// server (falling back to the host's own for names it doesn't know), UDP goes out through a host
-// socket for each of the console's ports (so a peer that learns the address it comes from reaches
-// it), and TCP through a host connection for each of the console's: what the console sends is
+// of its own: the console gets the host's own address on its home network by DHCP, or 10.0.2.15 when
+// the host has none, with a router and a DNS server that only it sees, and the access point answers
+// ARP for every other address. DNS questions go to the chosen server (falling back to the host's own
+// for names it doesn't know), UDP goes out through a host socket for each of the console's ports (so
+// a peer that learns the address it comes from reaches it), on the same port of the host's where that
+// is free, and TCP through a host connection for each of the console's: what the console sends is
 // written to it, what comes back is sent on in segments the console's window takes, sent again from
 // the first it hasn't acknowledged when it goes 0.4 s without.
 //
@@ -129,7 +130,8 @@ enum {
 	TCP_WINDOW = 16384,
 };
 
-enum { NET = 0x0A000200, ROUTER = NET | 2, NAMES = NET | 3, CONSOLE = NET | 15 };
+// The addresses when the host's own can't be used (setAddresses).
+enum { NET = 0x0A000200, NET_MASK = 0xFFFFFF00 };
 
 static uint8_t const apMac[6] = { 0x02, 0xA7, 0x4E, 0x44, 0x53, 0x01 };
 static uint8_t const broadcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -148,6 +150,8 @@ static struct {
 	bool on;
 	struct NDS* nds;
 	uint32_t dns, systemDns;
+	// The console's network: its own address, the router's, the DNS server's.
+	uint32_t console, router, names, mask;
 	// Console time: when the access point's clock started, its next beacon, its next look at the
 	// sockets, when the air is next free, the latest time known (what replies are ready at).
 	int64_t base, nextBeacon, nextPoll, airFree, now;
@@ -438,7 +442,13 @@ static void udpSend(uint32_t from, uint16_t fromPort, uint32_t to, uint16_t toPo
 	ipSend(from, to, 17, segment, 8 + size);
 }
 
-// DHCP: an offer for a discover, an acknowledgement for a request or an inform, always 10.0.2.15.
+// Whether an address is one of the console's network's own, which nothing is sent on to.
+static bool ours(uint32_t a) {
+	return a == ap.console || a == ap.router || a == ap.names;
+}
+
+// DHCP: an offer for a discover, an acknowledgement for a request or an inform, always the
+// same address.
 static void dhcp(const uint8_t* m, size_t size) {
 	if (size < 240 || m[0] != 1 || get32(m + 236) != 0x63825363) {
 		return;
@@ -470,20 +480,20 @@ static void dhcp(const uint8_t* m, size_t size) {
 	memcpy(r + 4, m + 4, 4);
 	memcpy(r + 10, m + 10, 2);
 	if (type != 8) {
-		put32(r + 16, CONSOLE);
+		put32(r + 16, ap.console);
 	}
-	put32(r + 20, ROUTER);
+	put32(r + 20, ap.router);
 	memcpy(r + 28, m + 28, 16);
 	put32(r + 236, 0x63825363);
 	uint8_t* p = r + 240;
 	*p++ = 53, *p++ = 1, *p++ = (uint8_t) reply;
-	*p++ = 54, *p++ = 4, put32(p, ROUTER), p += 4;
+	*p++ = 54, *p++ = 4, put32(p, ap.router), p += 4;
 	*p++ = 51, *p++ = 4, put32(p, 86400), p += 4;
-	*p++ = 1, *p++ = 4, put32(p, 0xFFFFFF00), p += 4;
-	*p++ = 3, *p++ = 4, put32(p, ROUTER), p += 4;
-	*p++ = 6, *p++ = 4, put32(p, NAMES), p += 4;
+	*p++ = 1, *p++ = 4, put32(p, ap.mask), p += 4;
+	*p++ = 3, *p++ = 4, put32(p, ap.router), p += 4;
+	*p++ = 6, *p++ = 4, put32(p, ap.names), p += 4;
 	*p++ = 255;
-	udpSend(ROUTER, 67, 0xFFFFFFFF, 68, r, (size_t) (p - r));
+	udpSend(ap.router, 67, 0xFFFFFFFF, 68, r, (size_t) (p - r));
 }
 
 static void dnsAsk(struct DnsWait* w, uint32_t server) {
@@ -543,7 +553,7 @@ static void dnsAnswers(void) {
 				break;
 			}
 			TRACE("dns answer %04x: rcode %d, %d answers\n", id, a[3] & 0xF, get16(a + 6));
-			udpSend(w->asked, 53, CONSOLE, w->port, a, (size_t) n);
+			udpSend(w->asked, 53, ap.console, w->port, a, (size_t) n);
 			w->used = false;
 			break;
 		}
@@ -583,6 +593,15 @@ static void udpOut(uint16_t port, uint32_t to, uint16_t toPort, const uint8_t* d
 			u->fd = -1;
 			return;
 		}
+		// Players behind one router are told each other's private address and port, so the host's port is
+		// the console's. When it's taken (another copy on this machine), any other does for the rest.
+		struct sockaddr_in own = { 0 };
+		own.sin_family = AF_INET;
+		own.sin_port = htons(port);
+		own.sin_addr.s_addr = htonl(INADDR_ANY);
+		if (bind(u->fd, (struct sockaddr*) &own, sizeof(own))) {
+			TRACE("udp %u: the host's port is taken\n", port);
+		}
 		u->port = port;
 	}
 	u->last = ap.now;
@@ -604,7 +623,7 @@ static void udpIn(struct Udp* u) {
 			break;
 		}
 		if (from.sin_family == AF_INET) {
-			udpSend(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port), CONSOLE, u->port, data, (size_t) n);
+			udpSend(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port), ap.console, u->port, data, (size_t) n);
 			u->last = ap.now;
 		}
 	}
@@ -621,7 +640,7 @@ static void udp(uint32_t from, uint32_t to, const uint8_t* s, size_t size) {
 		dhcp(s + 8, size - 8);
 	} else if (toPort == 53) {
 		dnsQuestion(to, port, s + 8, size - 8);
-	} else if ((to & 0xFFFFFF00) != NET && to != 0xFFFFFFFF && (to >> 28) != 0xE) {
+	} else if (!ours(to) && to != 0xFFFFFFFF && (to >> 28) != 0xE) {
 		udpOut(port, to, toPort, s + 8, size - 8);
 	}
 }
@@ -648,8 +667,8 @@ static void tcpSend(const struct Tcp* t, uint8_t flags, uint32_t seq, const uint
 		put16(s + 22, TCP_MSS);
 	}
 	memcpy(s + header, data, size);
-	put16(s + 16, fold(sumOf(pseudoSum(t->remote, CONSOLE, 6, header + size), s, header + size)));
-	ipSend(t->remote, CONSOLE, 6, s, header + size);
+	put16(s + 16, fold(sumOf(pseudoSum(t->remote, ap.console, 6, header + size), s, header + size)));
+	ipSend(t->remote, ap.console, 6, s, header + size);
 }
 
 static void tcpClose(struct Tcp* t) {
@@ -711,7 +730,7 @@ static void tcp(uint32_t from, uint32_t to, const uint8_t* s, size_t size) {
 	}
 	if (!t) {
 		TRACE("tcp new %u -> %08x:%u flags %02x\n", port, to, toPort, flags);
-		if ((flags & 0x12) != 0x02 || (to & 0xFFFFFF00) == NET) {
+		if ((flags & 0x12) != 0x02 || ours(to)) {
 			return;
 		}
 		for (int i = 0; i < TCPS && !t; ++i) {
@@ -917,7 +936,7 @@ static void ipv4(const uint8_t* p, size_t size) {
 	switch (p[9]) {
 	case 1:
 		// Pings to the router and the DNS server.
-		if ((to == ROUTER || to == NAMES) && length >= 8 && body[0] == 8) {
+		if ((to == ap.router || to == ap.names) && length >= 8 && body[0] == 8) {
 			static uint8_t echo[FRAME_BYTES];
 			if (length <= sizeof(echo) - 60) {
 				memcpy(echo, body, length);
@@ -943,7 +962,7 @@ static void arp(const uint8_t* p, size_t size) {
 	}
 	uint32_t const asker = get32(p + 14), wanted = get32(p + 24);
 	TRACE("arp %08x asks for %08x\n", asker, wanted);
-	if (wanted == CONSOLE || wanted == asker || !wanted) {
+	if (wanted == ap.console || wanted == asker || !wanted) {
 		return;
 	}
 	uint8_t r[28];
@@ -1301,6 +1320,41 @@ static uint32_t hostDns(void) {
 	return found;
 }
 
+// The console's addresses. A game tells the online server its own address, and the server gives it to
+// a player behind the same router, who then sends to it: so it is the host's on its home network. The
+// router and the DNS server are the last addresses of the private range, which home networks don't use.
+static void setAddresses(void) {
+	ap.console = NET | 15;
+	ap.router = NET | 2;
+	ap.names = NET | 3;
+	ap.mask = NET_MASK;
+	int const fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		return;
+	}
+	// Connecting a UDP socket sends nothing; it picks the address that packets to the
+	// internet leave from (not to the DNS server, which can be one on this machine).
+	struct sockaddr_in a = { 0 };
+	socklen_t length = sizeof(a);
+	a.sin_family = AF_INET;
+	a.sin_port = htons(53);
+	inet_pton(AF_INET, ONLINE_WIIMMFI_DNS, &a.sin_addr);
+	uint32_t host = 0;
+	if (!connect(fd, (struct sockaddr*) &a, sizeof(a)) && !getsockname(fd, (struct sockaddr*) &a, &length)) {
+		host = ntohl(a.sin_addr.s_addr);
+	}
+	close(fd);
+	uint32_t const mask = (host >> 24) == 10 ? 0xFF000000 : (host >> 20) == 0xAC1 ? 0xFFF00000
+		: (host >> 16) == 0xC0A8 ? 0xFFFF0000 : 0;
+	uint32_t const last = host | ~mask;
+	if (mask && host < last - 3) {
+		ap.console = host;
+		ap.router = last - 2;
+		ap.names = last - 3;
+		ap.mask = mask;
+	}
+}
+
 bool onlineStart(struct NDS* nds, const char* dns, char* error, size_t size) {
 	onlineStop(nds);
 	if (linkJoined(nds)) {
@@ -1342,6 +1396,8 @@ bool onlineStart(struct NDS* nds, const char* dns, char* error, size_t size) {
 	ap.dnsFd = fd;
 	ap.dns = server;
 	ap.systemDns = system;
+	setAddresses();
+	TRACE("the console is %08x, its router %08x\n", ap.console, ap.router);
 	ap.nds = nds;
 	for (int i = 0; i < UDPS; ++i) {
 		ap.udp[i].fd = -1;

@@ -53,8 +53,8 @@ src/online.c: an access point of the core's own with DHCP, ARP, DNS forwarded to
 (Wiimmfi's by default, or the host's), and UDP and TCP through host sockets; the game's https
 login addresses become http in memory, as the community servers' patchers make them. Checked on
 the Classic: a game's connection test associates, gets its address, resolves through Wiimmfi's DNS,
-gets Wiimmfi's connection-test page, logs in over HTTP and says "Connection successful". Not yet
-tried: a match with other players. DSi titles go through
+gets Wiimmfi's connection-test page, logs in over HTTP and says "Connection successful". Two
+handhelds on one home network have raced each other in a friends match; not yet tried: two homes. DSi titles go through
 the DSi's own wifi chip (src/dsiwifi.c, docs/notes/dsiwifi.md): the DSi's browser connects,
 passes the connection test and opens web pages. While online play is on, the running console's settings
 have the wifi on and the network services agreement accepted, without which titles don't try.

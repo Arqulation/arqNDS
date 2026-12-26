@@ -24,8 +24,8 @@ plainly.
 | Wifi | The chip's registers, its power states, the baseband and RF chips' ports, the microsecond counter with the beacon timers, and sending, timed by each frame's length and rate. Alone, a game's wireless mode starts, hosts or searches, and finds nobody. Linked copies (local wireless, below) hear each other's frames on the channel the RF chip is set to, one frame at a time (frames over each other collide, a copy hears nothing while it sends, and it waits for a busy channel); unicast frames are acknowledged, multiplay commands get their replies, WEP frames are encrypted with the keys in the chip's RAM, and the receive counters count |
 | DSi | SCFG, the new shared WRAM, NDMA, the AES unit, the SD/MMC controller with the eMMC (its FAT filesystem for a title's saves), I2C and the BPTWL chip, the cameras (test bars, a picture, or the frontend's camera), the microphone port with its FIFO, the DSP with its sound and microphone, the newer wifi chip (for online play), the touchscreen controller's DSi mode, modcrypt. DSiware and DSi game cards start directly, without the DSi menu |
 
-There are no Windows builds. Online play has been checked as far
-as logging in to a community server, not yet in a match against other players.
+There are no Windows builds. Online play has been checked with a friends match between two handhelds
+on one home network, not yet between two homes.
 
 Two modes, as in the other Arqulation emulators. **Exact** runs both processors through the
 interpreter, an instruction at a time. **Fast** runs them as recompiled code. Both are
@@ -254,7 +254,8 @@ from.
 Online lets games play over the internet through a community server that stands in for Nintendo's
 Wi-Fi Connection, Wiimmfi or one of your own. The console finds an access point named arqNDS, which
 the game's connection settings list (Connection 1, 2 or 3, whichever was free); behind it the core
-gives the console an address, asks the server's DNS for names and carries the game's traffic through
+gives the console this machine's address on the home network (so players in one home can reach each
+other), asks the server's DNS for names and carries the game's traffic through
 this machine's network. Wiimmfi uses Wiimmfi's DNS server; System DNS uses this machine's own, for a
 server of your own that its DNS points the Nintendo names at. Nintendo's servers took logins over an
 old SSL that the community servers don't speak, so, as their patchers do, the game's https addresses
