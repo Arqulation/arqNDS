@@ -53,13 +53,17 @@ enum { CHUNK = 16, CHUNKS = 192 / CHUNK, TASKS = 2 * CHUNKS };
 
 // Decoded textures (renderFrame): each by its parameters but the repeat and flip bits, and its
 // palette, with what it was decoded from: for each 16K page of texture and palette space texel()
-// reads for it, the page's memory and its count of changes (vramGen). A texture is decoded when it
-// is met unchanged in a later frame than the first; the cache empties when full.
-enum { TEX_SLOTS = 1024, TEX_POOL = 1 << 22, TEX_PAGES = 32 + 8 + 8 };
+// reads for it, the page's memory and when the part it reads last changed (chunkGen). A texture is
+// decoded when it is met unchanged in a later frame than the first; the cache empties when full. It
+// holds more textures than a frame has polygons, or a frame with too many would empty it every time.
+enum { TEX_SLOTS = 4096, TEX_MAX = 3072, TEX_POOL = 1 << 22, TEX_PAGES = 32 + 8 + 8, TEX_CHUNK = 512 };
+
+_Static_assert((int) TEX_MAX > (int) MAX_POLYGONS, "a frame's textures must fit the cache");
 
 struct TexPage {
-	uint64_t memory;
-	uint64_t gen;
+	// The page of VRAM plus 1, or 0 where nothing is mapped.
+	uint32_t memory;
+	uint32_t gen;
 };
 
 struct TexEntry {
@@ -70,6 +74,9 @@ struct TexEntry {
 	// The frame it was met in first, unchanged since.
 	uint32_t frame;
 	uint32_t offset;
+	// Where in palette space its colors are.
+	uint32_t paletteStart;
+	uint32_t paletteLength;
 	int pageCount;
 	struct TexPage pages[TEX_PAGES];
 };
@@ -85,6 +92,10 @@ struct TexCache {
 	uint8_t* vram;
 	uint32_t vramGen[SIZE_VRAM >> 14];
 	bool vramHeld[SIZE_VRAM >> 14];
+	// For each TEX_CHUNK bytes of the copy, the count of copies made (texVramCopy) when its bytes last
+	// changed.
+	uint32_t chunkGen[SIZE_VRAM / TEX_CHUNK];
+	uint32_t copies;
 };
 
 struct RenderThread {
@@ -2176,40 +2187,78 @@ static void texel(struct NDS* nds, uint32_t param, uint32_t paletteBase, int s, 
 	*a = alpha;
 }
 
-// The pages a texture's texels come from (its own, the 4x4 format's block data, the palettes), in
-// the frame being drawn.
+// Adds the pages a range of texture or palette space is in, in the frame being drawn, each with when
+// its part of the range last changed.
+static int texRange(const struct TexCache* cache, const uint8_t* const* map, uint32_t mask, uint32_t start, uint32_t length, struct TexPage* out, int n, int limit) {
+	uint32_t const end = start + length;
+	for (uint32_t at = start; at < end && n < limit;) {
+		uint32_t const next = (at | 0x3FFF) + 1;
+		uint32_t const stop = next < end ? next : end;
+		const uint8_t* p = map[(at >> 14) & mask];
+		struct TexPage page = { 0 };
+		if (p) {
+			size_t const offset = (size_t) (p - cache->vram);
+			page.memory = (uint32_t) (offset >> 14) + 1;
+			size_t const last = (offset + ((stop - 1) & 0x3FFF)) / TEX_CHUNK;
+			for (size_t i = (offset + (at & 0x3FFF)) / TEX_CHUNK; i <= last; ++i) {
+				page.gen = cache->chunkGen[i] > page.gen ? cache->chunkGen[i] : page.gen;
+			}
+		}
+		out[n++] = page;
+		at = stop;
+	}
+	return n;
+}
+
+// The pages a texture's texels come from (its own, and the 4x4 format's block data), and then those
+// its colors do.
 static int texPages(struct NDS* nds, uint32_t param, struct TexPage* out) {
 	struct Gpu3D* g = nds->gpu3d;
 	static const uint8_t bits[8] = { 0, 8, 2, 4, 8, 2, 8, 16 };
 	int const format = (param >> 26) & 7;
 	uint32_t const texels = (8u << ((param >> 20) & 7)) * (8u << ((param >> 23) & 7));
 	uint32_t const base = (param & 0xFFFF) * 8;
-	uint32_t starts[2] = { base, 0x20000 + ((base & 0x1FFFF) >> 1) + (base >= 0x40000 ? 0x10000 : 0) };
-	uint32_t lengths[2] = { texels * bits[format] / 8, format == 5 ? texels / 8 : 0 };
-	int n = 0;
-	for (int range = 0; range < 2; ++range) {
-		if (!lengths[range]) {
-			continue;
-		}
-		uint32_t const first = starts[range] >> 14;
-		uint32_t count = ((starts[range] & 0x3FFF) + lengths[range] + 0x3FFF) >> 14;
-		count = count > 32 ? 32 : count;
-		for (uint32_t i = 0; i < count && n < TEX_PAGES - 8; ++i) {
-			const uint8_t* p = g->r.texture[(first + i) & 31];
-			out[n++] = (struct TexPage) { (uintptr_t) p, p ? g->texCache->vramGen[(p - g->texCache->vram) >> 14] : 0 };
-		}
-	}
-	for (int i = 0; i < 8; ++i) {
-		const uint8_t* p = g->r.texPalette[i];
-		out[n++] = (struct TexPage) { (uintptr_t) p, p ? g->texCache->vramGen[(p - g->texCache->vram) >> 14] : 0 };
+	int n = texRange(g->texCache, g->r.texture, 31, base, texels * bits[format] / 8, out, 0, 32);
+	if (format == 5) {
+		uint32_t const blocks = 0x20000 + ((base & 0x1FFFF) >> 1) + (base >= 0x40000 ? 0x10000 : 0);
+		n = texRange(g->texCache, g->r.texture, 31, blocks, texels / 8, out, n, TEX_PAGES - 8);
 	}
 	return n;
+}
+
+static int texPalettePages(struct NDS* nds, uint32_t start, uint32_t length, struct TexPage* out, int n) {
+	struct Gpu3D* g = nds->gpu3d;
+	return texRange(g->texCache, g->r.texPalette, 7, start, length, out, n, TEX_PAGES);
+}
+
+// Where in palette space texel() reads a texture's colors.
+static void texPaletteRange(struct NDS* nds, uint32_t param, uint32_t palette, uint32_t* start, uint32_t* length) {
+	static const uint16_t lengths[8] = { 0, 32 * 2, 4 * 2, 16 * 2, 256 * 2, 0, 8 * 2, 0 };
+	int const format = (param >> 26) & 7;
+	*start = palette * (format == 2 ? 8 : 16);
+	*length = lengths[format];
+	if (format != 5) {
+		return;
+	}
+	// Each 4x4 block has its own place for its (up to four) colors.
+	uint32_t const base = (param & 0xFFFF) * 8;
+	uint32_t const blocks = ((8u << ((param >> 20) & 7)) * (8u << ((param >> 23) & 7))) / 16;
+	uint32_t low = 0x3FFF, high = 0;
+	for (uint32_t i = 0; i < blocks; ++i) {
+		uint32_t const at = base + i * 4;
+		uint32_t const offset = texWord16(nds, 0x20000 + ((at & 0x1FFFF) >> 1) + (at >= 0x40000 ? 0x10000 : 0)) & 0x3FFFu;
+		low = offset < low ? offset : low;
+		high = offset > high ? offset : high;
+	}
+	*start += low * 4;
+	*length = (high - low) * 4 + 8;
 }
 
 // Points a frame's pages at their copies, made again where the page changed since. No frame is being
 // drawn, and none waits, as this is called.
 static void texVramCopy(struct NDS* nds, const uint8_t** pages, int count) {
 	struct TexCache* cache = nds->gpu3d->texCache;
+	cache->copies++;
 	for (int i = 0; i < count; ++i) {
 		if (!pages[i]) {
 			continue;
@@ -2217,7 +2266,12 @@ static void texVramCopy(struct NDS* nds, const uint8_t** pages, int count) {
 		size_t const page = (size_t) (pages[i] - nds->vram) >> 14;
 		uint8_t* const copy = cache->vram + (page << 14);
 		if (!cache->vramHeld[page] || cache->vramGen[page] != nds->vramGen[page]) {
-			memcpy(copy, pages[i], 1u << 14);
+			for (size_t at = 0; at < 1u << 14; at += TEX_CHUNK) {
+				if (!cache->vramHeld[page] || memcmp(copy + at, pages[i] + at, TEX_CHUNK)) {
+					memcpy(copy + at, pages[i] + at, TEX_CHUNK);
+					cache->chunkGen[((page << 14) + at) / TEX_CHUNK] = cache->copies;
+				}
+			}
 			cache->vramGen[page] = nds->vramGen[page];
 			cache->vramHeld[page] = true;
 		}
@@ -2237,22 +2291,27 @@ static const uint32_t* texDecoded(struct NDS* nds, uint32_t param, uint32_t pale
 	struct TexCache* cache = g->texCache;
 	uint32_t const key = param & 0x3FF0FFFF;
 	struct TexPage pages[TEX_PAGES];
-	int const pageCount = texPages(nds, param, pages);
+	int const ownPages = texPages(nds, param, pages);
 	uint32_t const hash = (key * 0x9E3779B1u) ^ (palette * 0x85EBCA6Bu);
 	for (uint32_t i = 0; i < TEX_SLOTS; ++i) {
 		struct TexEntry* t = &cache->slots[(hash + i) & (TEX_SLOTS - 1)];
 		if (t->used && (t->key != key || t->palette != palette)) {
 			continue;
 		}
+		uint32_t paletteStart = t->paletteStart, paletteLength = t->paletteLength;
+		if (!t->used || t->pageCount < ownPages || memcmp(t->pages, pages, (size_t) ownPages * sizeof(pages[0]))) {
+			texPaletteRange(nds, param, palette, &paletteStart, &paletteLength);
+		}
+		int const pageCount = texPalettePages(nds, paletteStart, paletteLength, pages, ownPages);
 		if (!t->used || t->pageCount != pageCount || memcmp(t->pages, pages, (size_t) pageCount * sizeof(pages[0]))) {
 			if (!t->used) {
-				if (cache->count >= TEX_SLOTS / 2) {
+				if (cache->count >= TEX_MAX) {
 					texCacheClear(cache);
 					return NULL;
 				}
 				cache->count++;
 			}
-			*t = (struct TexEntry) { .used = true, .key = key, .palette = palette, .frame = g->r.frame, .pageCount = pageCount };
+			*t = (struct TexEntry) { .used = true, .key = key, .palette = palette, .frame = g->r.frame, .paletteStart = paletteStart, .paletteLength = paletteLength, .pageCount = pageCount };
 			memcpy(t->pages, pages, (size_t) pageCount * sizeof(pages[0]));
 			return NULL;
 		}
@@ -3923,8 +3982,10 @@ void gpu3dTexels(struct NDS* nds, uint32_t param, uint32_t palette, uint8_t* tex
 
 uint64_t gpu3dTextureStamp(struct NDS* nds, uint32_t param, uint32_t palette) {
 	struct TexPage pages[TEX_PAGES];
-	int const count = texPages(nds, param, pages);
-	// FNV-1a over the pages' memory and counts of changes, with the parameters and the palette.
+	uint32_t start, length;
+	texPaletteRange(nds, param, palette, &start, &length);
+	int const count = texPalettePages(nds, start, length, pages, texPages(nds, param, pages));
+	// FNV-1a over the pages' memory and when they last changed, with the parameters and the palette.
 	uint64_t h = 0xCBF29CE484222325ull;
 	uint64_t const words[2] = { param & 0x3FF0FFFFu, palette };
 	for (int i = 0; i < 2 + 2 * count; ++i) {
