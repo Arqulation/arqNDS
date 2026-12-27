@@ -356,6 +356,7 @@ struct NDS {
 	uint32_t dispcapcnt;
 	uint16_t disp3dcnt;
 	uint32_t dispMmemFifo;
+	// Two pictures each (video2d.c); ndsPicture gives the one to show.
 	uint32_t* screenTop;
 	uint32_t* screenBottom;
 	// The windows' vertical states, latched per line as the hardware compares VCOUNT's low 8 bits;
@@ -508,6 +509,13 @@ void ndsRunFrame(struct NDS*);
 // the 3D frame drawn for it at line 214 waits until a line needs it. The machine runs the same
 // either way; a guess that turns out wrong only costs time.
 void ndsSkipFrame(struct NDS*, bool skip, bool skipNext);
+// One Frame Late: each frame gives the picture of the one before, whose lines were drawn while it ran.
+// Not with the GPU renderer, nor for the first frame after a reset or a state, which gives its own.
+void ndsLatePicture(bool on);
+// A screen's picture after ndsRunFrame (0x00RRGGBB, NDS_WIDTH by NDS_HEIGHT), good until the next; and
+// whether it is one not given before.
+const uint32_t* ndsPicture(const struct NDS*, bool bottom);
+bool ndsPictureFresh(void);
 void ndsSetKeys(struct NDS*, uint16_t keys, uint16_t extKeys);
 // The lid: closed shows in EXTKEYIN bit 7, and opening it raises the ARM7's hinge IRQ, which wakes a
 // game that went to sleep when it closed.
@@ -841,6 +849,8 @@ void video2dForget(struct NDS*);
 void video2dReset(struct NDS*);
 void video2dFrameStart(struct NDS*);
 void video2dSkip(bool skip);
+// At a frame's end: waits for the lines of the picture to show.
+void video2dFrameEnd(struct NDS*);
 void video2dWindowLine(struct NDS*, int line);
 
 void spiWrite(struct NDS*, uint8_t value);

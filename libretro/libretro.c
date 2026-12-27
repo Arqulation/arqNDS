@@ -135,6 +135,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"frame drawn. The game itself runs exactly the same, so netplay and replays are unaffected.",
 		NULL, "system_performance", { { "Off", NULL }, { "Auto", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL }, { NULL, NULL } },
 		"Off" },
+	{ "arq_nds_late_picture", "One Frame Late", NULL,
+		"Faster when drawing is what slows the game down, for one frame more input lag: each picture is finished "
+		"while the next frame runs. Software renderer only. The game itself runs exactly the same.",
+		NULL, "system_performance", { { "Off", NULL }, { "On", NULL }, { NULL, NULL } }, "Off" },
 	{ "arq_nds_renderer", "Renderer", NULL,
 		"Software draws the 3D on the CPU at the console's resolution. Vulkan and OpenGL draw it on the GPU at the "
 		"Resolution below, with the 2D at the console's; Auto picks whichever the frontend draws with. A GPU that "
@@ -2166,7 +2170,7 @@ static void compose(void) {
 	const struct {
 		const struct Place* at;
 		const uint32_t* pixels;
-	} screens[2] = { { &topAt, lidClosed ? closedScreen : nds->screenTop }, { &bottomAt, lidClosed ? closedScreen : nds->screenBottom } };
+	} screens[2] = { { &topAt, lidClosed ? closedScreen : ndsPicture(nds, false) }, { &bottomAt, lidClosed ? closedScreen : ndsPicture(nds, true) } };
 	// The large screen first, so an inset goes over it.
 	int const firstDrawn = topAt.zoom >= bottomAt.zoom ? 0 : 1;
 	for (int k = 0; k < 2; ++k) {
@@ -3173,12 +3177,14 @@ void retro_run(void) {
 	bool const skipNext = hidden ? false : (frameSkip && skipAfter(skipRun)) || lastHidden;
 	lastHidden = hidden;
 	ndsSkipFrame(nds, skip, skipNext);
+	// Run-ahead's second copy of the core (bit 3) is there to take lag away.
+	ndsLatePicture(!(shown & 8) && optionIs(environ_cb, "arq_nds_late_picture", "On"));
 	pairControls = optionIs(environ_cb, "arq_nds_together_controls", "second");
 	pairFrameStart();
 	ndsRunFrame(nds);
 	pairFrameEnd();
 	updateRumble();
-	if (skip && canDupe && shownW() == oldW && shownH() == oldH) {
+	if (!ndsPictureFresh() && canDupe && shownW() == oldW && shownH() == oldH) {
 		video_cb(NULL, shownW() * (unsigned) pictureScale(), shownH() * (unsigned) pictureScale(), 0);
 	} else {
 		compose();

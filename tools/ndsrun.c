@@ -76,6 +76,7 @@
 //                          what runs with them) and the whole program's (with the drawing threads).
 //   --interpolation N      smooths what is heard (spu.h's SPU_INTERPOLATE_ order: 0 none, 1 linear,
 //                          2 cosine, 3 cubic, 4 gaussian)
+//   --late                 One Frame Late: each frame gives the picture of the one before
 //   --frame-skip N         draws one frame in N + 1: --hash and --ppm-every give only frames drawn
 //   --link FILE            local wireless with the other copies on the channel in FILE (link.c)
 //   --link-wait N          with a link, starts once N copies are on it
@@ -178,10 +179,10 @@ static uint32_t* readPpm(const char* path, int* width, int* height) {
 static uint64_t hashScreens(const struct NDS* nds) {
 	uint64_t h = 1469598103934665603ull;
 	for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
-		h = (h ^ nds->screenTop[i]) * 1099511628211ull;
+		h = (h ^ ndsPicture(nds, false)[i]) * 1099511628211ull;
 	}
 	for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
-		h = (h ^ nds->screenBottom[i]) * 1099511628211ull;
+		h = (h ^ ndsPicture(nds, true)[i]) * 1099511628211ull;
 	}
 	return h;
 }
@@ -195,7 +196,7 @@ static void writePpm(const struct NDS* nds, const char* prefix, unsigned frame) 
 	}
 	fprintf(f, "P6\n256 384\n255\n");
 	for (int s = 0; s < 2; ++s) {
-		const uint32_t* screen = s ? nds->screenBottom : nds->screenTop;
+		const uint32_t* screen = ndsPicture(nds, s);
 		// A script's drawing over it (the hash leaves it out).
 		const uint32_t* over = ndsScriptOverlay(s);
 		for (int i = 0; i < NDS_WIDTH * NDS_HEIGHT; ++i) {
@@ -570,6 +571,8 @@ int main(int argc, char** argv) {
 			fast = true;
 		} else if (!strcmp(argv[i], "--interpolation") && i + 1 < argc) {
 			interpolation = atoi(argv[++i]);
+		} else if (!strcmp(argv[i], "--late")) {
+			ndsLatePicture(true);
 		} else if (!strcmp(argv[i], "--frame-skip") && i + 1 < argc) {
 			frameSkip = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--runahead") && i + 1 < argc) {
@@ -1017,7 +1020,7 @@ int main(int argc, char** argv) {
 		if (times && f >= timeFrom) {
 			times[timed++] = milliseconds() - start;
 		}
-		if (hash && drawn) {
+		if (hash && (runahead > 0 ? drawn : ndsPictureFresh())) {
 			printf("%ld %016llx\n", f, (unsigned long long) hashScreens(nds));
 		}
 		bool const shot = every && prefix && (f + 1) % every == 0 && drawn;
@@ -1025,8 +1028,8 @@ int main(int argc, char** argv) {
 		if (pictureTarget && drawn) {
 			// The two screens stacked, as libretro.c's present gives them to gpuPicture.
 			static uint32_t layout[384][256];
-			memcpy(layout[0], nds->screenTop, sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
-			memcpy(layout[192], nds->screenBottom, sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
+			memcpy(layout[0], ndsPicture(nds, false), sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
+			memcpy(layout[192], ndsPicture(nds, true), sizeof(uint32_t) * NDS_WIDTH * NDS_HEIGHT);
 			int const top[3] = { 0, 0, 1 }, bottom[3] = { 0, 192, 1 }, copy[4] = { -1, 0, 0, 1 };
 			gpuPicture(gpu, pictureTarget, gpuScale(gpu), layout[0], 256, 384, video2d3dInfo(), video2dSourceInfo(), video2dAffine(), top, bottom, copy, 0, NULL, 256);
 			gpuCapture(gpu, video2dCapture());

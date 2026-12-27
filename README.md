@@ -154,14 +154,17 @@ the screen swap, the microphone) is off while it is.
 
 The options are in Arqulators' layout (`arqulators/docs/OPTIONS.md`): the mode, the firmware's language,
 what is in the GBA slot (nothing, a Rumble Pak, a GBA cartridge, the Guitar Grip, the Memory Expansion Pak, the Paddle or the Piano) and where the clock starts (the host's time, or fixed at 1 January 2000 so every run is the same) the console a DSi-enhanced game runs on (DS, or DSi with what the game adds there), and whether a game starts straight away or from the console's own menu (Start From, which needs the console's BIOS and firmware) under System, the owner's nickname, favorite
-color and birthday under System: Firmware, frame skipping under System: Performance, the renderer, its
+color and birthday under System: Firmware, frame skipping and One Frame Late under System: Performance, the renderer, its
 resolution and mode (Exact or Fast), 3D Anti-Aliasing (Game, or Off), the screens' layout, their sizes, the inset screen's size, opacity and corner, the gap between them, the picture's shape and its rotation, background and overlay images, and Texture Upscaling (Scale2x or an xBR-style smoothing filter, for the Vulkan and OpenGL renderers) under Video, Sound Interpolation under Audio, the stick's cursor, the Cursor Button, Left Stick as
 D-Pad, the microphone, the cameras, the lid and the sunlight on the solar sensor of a GBA cartridge that has one (the Boktai games, which Lunar Knights reads too) under Input, up to four touch buttons under Input: Touch Buttons, Shared Controls, Local Wireless and Online under Link, and the Save Chip (Auto, or a chosen EEPROM, FRAM or FLASH size for a game that can't save) under Media and Saves, and the Lua Script and the Debugger under Advanced. With the language on Auto, a DSi title made only for other regions gets its
 region's language. The owner's details stay the firmware's until set; the nickname can be the
 frontend's username (RetroArch's User: Username, or the app's netplay nickname), and a DSi title gets
 them in its system settings too. Frame skipping leaves frames undrawn (Auto when the sound is about to
 run short, or one to three after each frame drawn) and nothing else: the game runs exactly as it would,
-and the frames drawn are the same.
+and the frames drawn are the same. One Frame Late, there too and off by default, helps where drawing
+is what slows a game down: each picture is finished while the next frame runs, and shown one frame later, so
+there is one frame more input lag. It is for the Software renderer; the pictures and the game are otherwise
+the same.
 
 The layouts put the screens one over the other, side by side, one alone, or one large with
 the other in a corner over it (inset), or Hybrid: one large with both beside it at the

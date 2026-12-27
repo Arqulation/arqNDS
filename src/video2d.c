@@ -111,6 +111,8 @@ static uint32_t capturedSource(const struct NDS* nds, const uint8_t* p) {
 // in turn with them (video2dWrite).
 struct LineJob {
 	int line;
+	// Which of the two pictures it is drawn into (late).
+	int picture;
 	// Frame skipping: the line isn't drawn, but the writes before it are made as for any other.
 	bool skip;
 	// The 3D engine's frame count and buffer, and where each engine's log of writes was, when it was
@@ -136,7 +138,23 @@ struct LineKey {
 	struct Engine2D e;
 };
 
-static struct LineKey lineKeys[2][192];
+// By picture, engine and line.
+static struct LineKey lineKeys[2][2][192];
+
+// The screens are kept twice, one picture after the other in screenTop and screenBottom. Lines go into
+// `draw`; the frontend is given `shown`. The two are the same but with One Frame Late (wanted), where a
+// frame ends without waiting for its own lines: the last frame's picture is shown, and this one's lines
+// are drawn on while the next frame runs. `last` is the last picture drawn (-1: none that may still be
+// shown, after a reset or a state), whose lines are the first lastQueued queued.
+static struct {
+	bool wanted;
+	int draw, shown;
+	int last;
+	unsigned lastQueued;
+	bool lastShown;
+	// Whether the last frame run gave the frontend a picture it hadn't had.
+	bool fresh;
+} late = { .last = -1 };
 
 // Lines are drawn on a thread of their own, in the order they were queued.
 enum { QUEUE = 256, SPINS = 4000 };
@@ -1593,12 +1611,16 @@ static void wait(int* spins) {
 	}
 }
 
+static uint32_t* screenLine(const struct NDS* nds, bool top, int picture, int line) {
+	return (top ? nds->screenTop : nds->screenBottom) + (picture * NDS_HEIGHT + line) * NDS_WIDTH;
+}
+
 static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 	int const line = job->line;
 	memcpy(lines[0].winVertical, job->winVertical[0], sizeof(lines[0].winVertical));
 	lines[0].buffer3d = job->buffer3d;
 	bool const swap = job->powcnt1 & 0x8000;
-	uint32_t* outA = (swap ? nds->screenTop : nds->screenBottom) + line * NDS_WIDTH;
+	uint32_t* outA = screenLine(nds, swap, job->picture, line);
 	uint32_t graphics[256];
 	uint16_t vramLine[256];
 	struct Engine2D e = job->a;
@@ -1706,7 +1728,7 @@ static void drawEngineB(struct NDS* nds, const struct LineJob* job) {
 	int const line = job->line;
 	memcpy(lines[1].winVertical, job->winVertical[1], sizeof(lines[1].winVertical));
 	bool const swap = job->powcnt1 & 0x8000;
-	uint32_t* outB = (swap ? nds->screenBottom : nds->screenTop) + line * NDS_WIDTH;
+	uint32_t* outB = screenLine(nds, !swap, job->picture, line);
 	struct Engine2D e = job->b;
 	uint32_t bl[256];
 	bool const shown = ((e.dispcnt >> 16) & 1) && (job->powcnt1 & 0x200);
@@ -1745,11 +1767,18 @@ static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* j
 	if (!engine && (key.e.dispcnt & 0x108) == 0x108) {
 		key.frame3d = job->frame3d;
 	}
-	struct LineKey* last = &lineKeys[engine][job->line];
+	struct LineKey* last = &lineKeys[job->picture][engine][job->line];
 	if (!memcmp(last, &key, sizeof(key))) {
 		return true;
 	}
 	*last = key;
+	// The other picture's line may be the one wanted: this thread drew it, so it is finished. (The GPU
+	// renderer wants more of a line than its colors.)
+	if (!keepInfo3d && !memcmp(&lineKeys[!job->picture][engine][job->line], &key, sizeof(key))) {
+		bool const top = !(job->powcnt1 & 0x8000) == !!engine;
+		memcpy(screenLine(nds, top, job->picture, job->line), screenLine(nds, top, !job->picture, job->line), NDS_WIDTH * sizeof(uint32_t));
+		return true;
+	}
 	return false;
 }
 
@@ -1758,7 +1787,7 @@ static bool unchanged(const struct NDS* nds, int engine, const struct LineJob* j
 // it.
 static bool skipLine(const struct NDS* nds, int engine, const struct LineJob* job) {
 	if (!engine && (((job->a.dispcnt >> 16) & 3) != 1 || job->capturing)) {
-		lineKeys[0][job->line].valid = false;
+		lineKeys[job->picture][0][job->line].valid = false;
 		return false;
 	}
 	return unchanged(nds, engine, job);
@@ -1999,6 +2028,7 @@ void video2dRead(struct NDS* nds, int engine) {
 void video2dReset(struct NDS* nds) {
 	video2dSync(nds);
 	memset(lineKeys, 0, sizeof(lineKeys));
+	late.last = -1;
 	memset(lines, 0, sizeof(lines));
 	memset(capturedSet, 0, sizeof(capturedSet));
 	memset(snapValid, 0, sizeof(snapValid));
@@ -2028,6 +2058,7 @@ void video2dReset(struct NDS* nds) {
 void video2dForget(struct NDS* nds) {
 	video2dSync(nds);
 	memset(lineKeys, 0, sizeof(lineKeys));
+	late.last = -1;
 	// The renderer's copies of captured texels are of what VRAM held before.
 	memset(capturedSet, 0, sizeof(capturedSet));
 	memset(snapValid, 0, sizeof(snapValid));
@@ -2078,9 +2109,71 @@ void video2dSkip(bool skip) {
 	skipping = skip;
 }
 
+void ndsLatePicture(bool on) {
+	late.wanted = on;
+}
+
+const uint32_t* ndsPicture(const struct NDS* nds, bool bottom) {
+	return screenLine(nds, !bottom, late.shown, 0);
+}
+
+bool ndsPictureFresh(void) {
+	return late.fresh;
+}
+
+// Waits for every thread to have drawn the last picture's lines.
+static void waitLast(void) {
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	// A count from before the threads were last stopped: they had drawn it all.
+	if ((int) (queued - late.lastQueued) < 0) {
+		return;
+	}
+	int spins = 0;
+	for (int i = 0; i < queue.drawers; ++i) {
+		while ((int) (late.lastQueued - atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire)) > 0) {
+			wait(&spins);
+		}
+	}
+}
+
+void video2dFrameEnd(struct NDS* nds) {
+	bool const delay = late.wanted && !keepInfo3d && queue.started;
+	if (!delay) {
+		video2dSync(nds);
+	}
+	late.fresh = false;
+	if (skipping) {
+		// With no picture of this frame's own, the last one needn't wait for the next.
+		if (late.last >= 0 && !late.lastShown) {
+			waitLast();
+			late.shown = late.last;
+			late.fresh = late.lastShown = true;
+		}
+		return;
+	}
+	int const drawn = late.draw;
+	bool const direct = !delay || late.last < 0;
+	if (direct) {
+		video2dSync(nds);
+		late.shown = drawn;
+		late.fresh = true;
+	} else {
+		waitLast();
+		late.shown = late.last;
+		late.fresh = !late.lastShown;
+	}
+	late.last = drawn;
+	late.lastShown = direct;
+	late.lastQueued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	if (delay) {
+		late.draw = !drawn;
+	}
+}
+
 void video2dRenderLine(struct NDS* nds, int line) {
 	struct LineJob job;
 	job.line = line;
+	job.picture = late.draw;
 	job.capturing = nds->capturing;
 	memcpy(job.winVertical, nds->winVertical, sizeof(job.winVertical));
 	job.powcnt1 = nds->powcnt1;

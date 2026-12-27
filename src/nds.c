@@ -71,8 +71,8 @@ struct NDS* ndsCreate(void) {
 	}
 	nds->main = calloc(1, SIZE_DSI_MAIN);
 	nds->vram = calloc(1, SIZE_VRAM);
-	nds->screenTop = calloc(NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
-	nds->screenBottom = calloc(NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
+	nds->screenTop = calloc(2 * NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
+	nds->screenBottom = calloc(2 * NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
 	nds->cp15.cachable = calloc(1, 1 << 20);
 	nds->gpu3d = gpu3dCreate();
 	nds->spu = spuCreate();
@@ -765,7 +765,7 @@ void ndsRunFrame(struct NDS* nds) {
 		nds->now = target;
 		runEvents(nds);
 	}
-	video2dSync(nds);
+	video2dFrameEnd(nds);
 	// The frontend gives each frame its own sound.
 	nds->micCount = 0;
 	if (ndsScripting) {
