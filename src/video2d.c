@@ -16,7 +16,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#if defined(__arm__) && defined(__ARM_NEON)
+#ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
 
@@ -307,13 +307,27 @@ static inline void store4(uint32_t* p, u32x4 v) {
 #endif
 
 static inline u32x4 widen4(const uint8_t* p) {
-#ifdef NEON32
+#ifdef __ARM_NEON
 	uint32_t w;
 	memcpy(&w, p, sizeof(w));
 	return (u32x4) vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(w)))));
 #else
 	return (u32x4) { p[0], p[1], p[2], p[3] };
 #endif
+}
+
+// Four 15-bit colors as they are in VRAM (little-endian halfwords).
+static inline u32x4 widen4x16(const uint8_t* p) {
+#ifdef __ARM_NEON
+	return (u32x4) vmovl_u16(vreinterpret_u16_u8(vld1_u8(p)));
+#else
+	return (u32x4) { read16(p), read16(p + 2), read16(p + 4), read16(p + 6) };
+#endif
+}
+
+// rgb6 of four at once.
+static inline u32x4 rgb6x4(u32x4 v) {
+	return (v & 31) << 1 | ((v >> 5) & 31) << 7 | ((v >> 10) & 31) << 13;
 }
 
 typedef uint16_t u16x8 __attribute__((vector_size(16)));
@@ -363,9 +377,16 @@ static inline bool all4(u32x4 v) {
 	uint32x2_t m = vpmin_u32(vget_low_u32((uint32x4_t) v), vget_high_u32((uint32x4_t) v));
 	m = vpmin_u32(m, m);
 	return vget_lane_u32(m, 0) == ~0u;
+#elif defined(__aarch64__)
+	return vminvq_u32((uint32x4_t) v) == ~0u;
 #else
 	return (v[0] & v[1] & v[2] & v[3]) == ~0u;
 #endif
+}
+
+// Whether any lane is set.
+static inline bool any4(u32x4 v) {
+	return !all4(~v);
 }
 
 static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line, uint32_t* out) {
@@ -394,10 +415,20 @@ static void textBg(struct NDS* nds, bool b, struct Engine2D* e, int bg, int line
 			unsigned const flip = (entry & 0x400) ? 7 : 0;
 			uint32_t const paletteBase = (entry >> 12) * 16;
 			int const n = 8 - (int) (x & 7) < 256 - px ? 8 - (int) (x & 7) : 256 - px;
-			// A whole tile row from the standard palette: its indices at once.
-			if (n == 8 && row && !extended) {
+			// A whole tile row: its indices at once.
+			if (n == 8 && row) {
 				const uint32_t* pal = &nds->palette6[b ? 0x200 : 0];
-				if (color256) {
+				uint64_t any = 0;
+				memcpy(&any, row, color256 ? 8 : 4);
+				if (!any || (extended && !slot)) {
+					memset(out + px, 0, 8 * sizeof(*out));
+				} else if (extended) {
+					const uint8_t* const colors = slot + (entry >> 12) * 512;
+					for (int i = 0; i < 8; ++i) {
+						unsigned const index = row[(unsigned) i ^ flip];
+						out[px + i] = index ? PX_OPAQUE | rgb6(read16(colors + index * 2)) : 0;
+					}
+				} else if (color256) {
 					for (int i = 0; i < 8; ++i) {
 						unsigned const index = row[(unsigned) i ^ flip];
 						out[px + i] = index ? PX_OPAQUE | pal[index] : 0;
@@ -619,6 +650,46 @@ static void affineDraw(struct NDS* nds, bool b, struct Engine2D* e, int bg, int 
 		int32_t const ix0 = e->bgxNow[i] >> 8;
 		uint32_t c[256];
 		uint32_t* const source = keepInfo3d ? lines[b].bgSource[i] : NULL;
+		if (!source) {
+			// A run at a time: up to the bitmap's edge or the end of the VRAM page.
+			int32_t const iy = wrap ? iy0 & ((int32_t) height - 1) : iy0;
+			for (int px = 0; px < 256;) {
+				int32_t const ix = wrap ? (ix0 + px) & ((int32_t) width - 1) : ix0 + px;
+				int n = 256 - px;
+				if (iy < 0 || iy >= (int32_t) height || ix >= (int32_t) width) {
+					memset(out + px, 0, (size_t) n * sizeof(*out));
+					break;
+				}
+				if (ix < 0) {
+					n = -ix < n ? -ix : n;
+					memset(out + px, 0, (size_t) n * sizeof(*out));
+					px += n;
+					continue;
+				}
+				uint32_t const at = bitmapBase + ((unsigned) iy * width + (unsigned) ix) * 2;
+				int const inPage = (int) (0x4000 - (at & 0x3FFF)) / 2;
+				n = (int32_t) width - ix < n ? (int32_t) width - ix : n;
+				n = inPage < n ? inPage : n;
+				const uint8_t* const p = bgVram(nds, b, at);
+				if (!p) {
+					memset(out + px, 0, (size_t) n * sizeof(*out));
+					px += n;
+					continue;
+				}
+				int k = 0;
+				for (; k + 4 <= n; k += 4) {
+					u32x4 const v = widen4x16(p + k * 2);
+					u32x4 const result = (rgb6x4(v) | (uint32_t) PX_OPAQUE) & anySet(v, 0x8000);
+					store4(out + px + k, result);
+				}
+				for (; k < n; ++k) {
+					uint16_t const v = read16(p + k * 2);
+					out[px + k] = v & 0x8000 ? PX_OPAQUE | rgb6(v) : 0;
+				}
+				px += n;
+			}
+			return;
+		}
 		for (int px = 0; px < 256; ++px) {
 			int32_t ix = ix0 + px, iy = iy0;
 			if (wrap) {
@@ -630,14 +701,12 @@ static void affineDraw(struct NDS* nds, bool b, struct Engine2D* e, int bg, int 
 			}
 			const uint8_t* const p = bgVram(nds, b, (bitmapBase + ((unsigned) iy * width + (unsigned) ix) * 2) & ~1u);
 			c[px] = p ? read16(p) : 0;
-			if (source) {
-				source[px] = capturedSource(nds, p);
-				c[px] |= source[px] && (c[px] & 0x8000) ? 0x10000u : 0;
-			}
+			source[px] = capturedSource(nds, p);
+			c[px] |= source[px] && (c[px] & 0x8000) ? 0x10000u : 0;
 		}
 		for (int px = 0; px < 256; px += 4) {
 			u32x4 const v = load4(c + px);
-			u32x4 const rgb = (v & 31) << 1 | ((v >> 5) & 31) << 7 | ((v >> 10) & 31) << 13;
+			u32x4 const rgb = rgb6x4(v);
 			u32x4 const shown = anySet(v, 0x8000);
 			u32x4 const result = (rgb | (uint32_t) PX_OPAQUE | ((v >> 16) & 1) << 27) & shown;
 			store4(out + px, result);
@@ -789,6 +858,47 @@ static const uint8_t* objVram(struct NDS* nds, bool b, uint32_t offset) {
 	return page ? page + (offset & 0x3FFF) : NULL;
 }
 
+// A bitmap OBJ's row that lies in one run of VRAM, without rotation or mosaic: 15-bit colors with an
+// alpha bit, from texel first (stepping back for a flipped one) to the pixels from sx on.
+static void bitmapObjRow(struct Line* l, const uint8_t* row, int first, bool flip, int sx, int n, int priority, unsigned alpha) {
+	uint32_t const flags = PX_OPAQUE | PX_BITMAP | (uint32_t) alpha << PX_ALPHA_SHIFT;
+	bool drawn = false;
+	int k = 0;
+	if (!flip) {
+		for (; k + 4 <= n; k += 4) {
+			u32x4 const v = widen4x16(row + (first + k) * 2);
+			u32x4 const under = widen4(l->objPriority + sx + k);
+			u32x4 const shown = anySet(v, 0x8000) & (u32x4) (under > (uint32_t) priority);
+			if (!any4(shown)) {
+				continue;
+			}
+			u32x4 const color = pick(shown, rgb6x4(v) | flags, load4(l->obj + sx + k));
+			store4(l->obj + sx + k, color);
+			if (all4(shown)) {
+				memset(l->objPriority + sx + k, priority, 4);
+			} else {
+				for (int i = 0; i < 4; ++i) {
+					if (shown[i]) {
+						l->objPriority[sx + k + i] = (uint8_t) priority;
+					}
+				}
+			}
+			drawn = true;
+		}
+	}
+	for (; k < n; ++k) {
+		uint16_t const c = read16(row + (flip ? first - k : first + k) * 2);
+		if ((c & 0x8000) && priority < l->objPriority[sx + k]) {
+			l->obj[sx + k] = flags | rgb6(c);
+			l->objPriority[sx + k] = (uint8_t) priority;
+			drawn = true;
+		}
+	}
+	if (drawn) {
+		l->objPriorities |= (uint8_t) (1u << priority);
+	}
+}
+
 static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struct Line* l) {
 	memset(l->obj, 0, sizeof(l->obj));
 	memset(l->objPriority, 4, sizeof(l->objPriority));
@@ -902,6 +1012,25 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 				}
 			}
 			continue;
+		}
+		if (mode == 3 && !affine && !(mosaic && omh) && !keepInfo3d) {
+			int const ty = (a1 & 0x2000) ? h - 1 - dy : dy;
+			bool const flip = a1 & 0x1000;
+			uint32_t base;
+			if (dispcnt & 0x40) {
+				base = tile * ((dispcnt & (1u << 22)) ? 256 : 128) + (uint32_t) (ty * w) * 2;
+			} else {
+				uint32_t const maskX = (dispcnt & 0x20) ? 0x1F : 0x0F;
+				base = (tile & maskX) * 0x10 + (tile & ~maskX) * 0x80 + (uint32_t) ty * ((dispcnt & 0x20) ? 512 : 256);
+			}
+			if ((base & 0x3FFF) + (uint32_t) w * 2 <= 0x4000) {
+				const uint8_t* const row = objVram(nds, b, base);
+				int const from = x < 0 ? -x : 0, to = x + w > 256 ? 256 - x : w;
+				if (row && (a2 >> 12) && from < to) {
+					bitmapObjRow(l, row, flip ? w - 1 - from : from, flip, x + from, to - from, priority, a2 >> 12);
+				}
+				continue;
+			}
 		}
 		for (int bx = 0; bx < bw; ++bx) {
 			int sx = x + bx;
@@ -1255,6 +1384,30 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		target1[layer] = (bldcnt >> layer) & 1 ? ~0u : 0;
 		target2[layer] = (bldcnt >> (layer + 8)) & 1 ? ~0u : 0;
 	}
+	// Without a 2nd target nothing blends, and without a brightness effect either, the top layer is all
+	// that shows.
+	if (!info && !(bldcnt & 0x3F00) && effect < 2) {
+		for (int x = 0; x < 256; x += 4) {
+			u32x4 const w = widen4(win + x);
+			u32x4 top = zero + backdrop, found = zero;
+			for (int k = 0; k < candidates; ++k) {
+				uint32_t const layer = (uint32_t) layerOf[k];
+				u32x4 const candidate = load4((layer == 4 ? l->obj : l->bg[layer]) + x);
+				u32x4 there = anySet(w, 1u << layer) & anySet(candidate, (uint32_t) PX_OPAQUE) & ~found;
+				if (layer == 4) {
+					there &= equal(widen4(l->objPriority + x), priorityOf[k]);
+				}
+				top = pick(there, candidate, top);
+				found |= there;
+				if (all4(found)) {
+					break;
+				}
+			}
+			u32x4 const color = top & (uint32_t) PX_RGB;
+			store4(out + x, color);
+		}
+		return;
+	}
 	for (int x = 0; x < 256; x += 4) {
 		u32x4 const w = widen4(win + x);
 		// The top two layers: by priority, OBJ before BGs and lower BGs first at equal priority.
@@ -1306,7 +1459,9 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		fb = pick(bitmap | blend3d, 16 - fa, fb);
 		u32x4 color = top & (uint32_t) PX_RGB;
 		u32x4 const blended = objBlend | blend3d | (effect == 1 ? special & secondTarget : zero);
-		color = pick(blended, blend4(top, second, fa, fb), color);
+		if (any4(blended)) {
+			color = pick(blended, blend4(top, second, fa, fb), color);
+		}
 		if (effect >= 2) {
 			color = pick(special, brighten4(top, evy, effect == 2), color);
 		}
