@@ -106,9 +106,9 @@ static uint32_t capturedSource(const struct NDS* nds, const uint8_t* p) {
 	return 1u << 18 | bank << 16 | texel;
 }
 
-// A line as the renderer needs it: the registers when its HBlank began. The VRAM mapping doesn't
-// change while lines wait (see video2dSync); the memories they read (VRAM, palette, OAM) are written
-// in turn with them (video2dWrite).
+// A line as the renderer needs it: the registers when its HBlank began. The memories lines read
+// (VRAM, palette, OAM) are written in turn with them (video2dWrite), and so is the VRAM mapping they
+// read changed (mapLater), or else the lines are waited for first (video2dSync).
 struct LineJob {
 	int line;
 	// Which of the two pictures it is drawn into (late).
@@ -121,6 +121,10 @@ struct LineJob {
 	int buffer3d;
 	unsigned writes[2];
 	bool capturing;
+	// Whether the capture's bank is in the LCDC area, where a capture can write it.
+	bool captureMapped;
+	// The last change of the 2D engines' areas before it (mapLater).
+	unsigned map;
 	bool winVertical[2][2];
 	uint16_t powcnt1;
 	uint32_t dispcapcnt;
@@ -1540,7 +1544,9 @@ static void masterBright(const struct Engine2D* e, uint32_t* line) {
 }
 
 // Display capture into a VRAM bank ("DS Video Capture and Main Memory Display Mode").
-static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graphics, const uint16_t* vramLine, int buffer3d) {
+static void capture(struct NDS* nds, const struct LineJob* job, const uint32_t* graphics, const uint16_t* vramLine) {
+	uint32_t const c = job->dispcapcnt;
+	int const line = job->line, buffer3d = job->buffer3d;
 	static const int heights[4] = { 128, 64, 128, 192 };
 	static const int widths[4] = { 128, 256, 256, 256 };
 	int const size = (c >> 20) & 3;
@@ -1548,7 +1554,7 @@ static void capture(struct NDS* nds, uint32_t c, int line, const uint32_t* graph
 		return;
 	}
 	int const bank = (c >> 16) & 3;
-	if ((nds->vramControl[bank] & 0x87) != 0x80) {
+	if (!job->captureMapped) {
 		return;
 	}
 	uint32_t const writeOffset = ((c >> 18) & 3) * 0x8000;
@@ -1715,7 +1721,7 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		break;
 	}
 	if (job->capturing) {
-		capture(nds, job->dispcapcnt, line, graphics, vramLine, job->buffer3d);
+		capture(nds, job, graphics, vramLine);
 	}
 	if (keepInfo3d && line == 191) {
 		affineSnapshot(nds, false);
@@ -1864,6 +1870,66 @@ static void applyWrites(struct NDS* nds, int engine, unsigned upTo) {
 	atomic_store_explicit(&log->made, at, memory_order_release);
 }
 
+// A change of the 2D engines' areas (VRAMCNT) while lines wait to be drawn: it is made between the
+// lines queued before it and those after. Each drawing thread stops at the first line after it, and
+// the last to get there makes it; or the CPUs' thread does, when it waits for the lines. One at a time.
+static struct {
+	// Changes asked for so far, and (the CPUs' thread's) how many lines were queued before the last and
+	// each engine's log of writes then.
+	unsigned asked;
+	unsigned queued;
+	unsigned writes[2];
+	// Changes made, and how many drawing threads are at the one being made.
+	atomic_uint made;
+	atomic_int arrived;
+} mapLater;
+
+static bool mapWaiting(void) {
+	return atomic_load_explicit(&mapLater.made, memory_order_acquire) != mapLater.asked;
+}
+
+// Everything left to make before the CPUs' thread goes on, with every line drawn.
+static void applyAll(struct NDS* nds) {
+	if (mapWaiting()) {
+		applyWrites(nds, 0, mapLater.writes[0]);
+		applyWrites(nds, 1, mapLater.writes[1]);
+		vramMap2d(nds);
+		atomic_store_explicit(&mapLater.made, mapLater.asked, memory_order_release);
+	}
+	applyWrites(nds, 0, writeLog[0].put);
+	applyWrites(nds, 1, writeLog[1].put);
+}
+
+// A drawing thread at the first line after change `map`.
+static void reachMap(struct NDS* nds, int engine, bool writes, unsigned map) {
+	if (atomic_load_explicit(&mapLater.made, memory_order_acquire) == map) {
+		return;
+	}
+	if (writes) {
+		applyWrites(nds, engine, mapLater.writes[engine]);
+	}
+	if (atomic_fetch_add(&mapLater.arrived, 1) + 1 == queue.drawers) {
+		vramMap2d(nds);
+		atomic_store(&mapLater.arrived, 0);
+		pthread_mutex_lock(&queue.mutex);
+		atomic_store(&mapLater.made, map);
+		pthread_cond_broadcast(&queue.cond);
+		pthread_mutex_unlock(&queue.mutex);
+		return;
+	}
+	for (int spins = 0; spins < SPINS; ++spins) {
+		if (atomic_load_explicit(&mapLater.made, memory_order_acquire) == map) {
+			return;
+		}
+		relax();
+	}
+	pthread_mutex_lock(&queue.mutex);
+	while (atomic_load(&mapLater.made) != map) {
+		pthread_cond_wait(&queue.cond, &queue.mutex);
+	}
+	pthread_mutex_unlock(&queue.mutex);
+}
+
 // Engine A's lines from job `next` on wait while held for the GPU renderer's frame.
 static void waitHeld(unsigned next) {
 	int spins = 0;
@@ -1906,7 +1972,7 @@ static void* drawThread(void* argument) {
 	int const engine = drawer >= queue.drawersA;
 	int const shares = engine ? queue.drawers - queue.drawersA : queue.drawersA;
 	int const share = engine ? drawer - queue.drawersA : drawer;
-	unsigned next = 0;
+	unsigned next = 0, map = 0;
 	int const spinFor = ndsIdleSpins(), yields = ndsIdleYields();
 	for (;;) {
 		int spins = 0;
@@ -1933,6 +1999,10 @@ static void* drawThread(void* argument) {
 		if (!engine) {
 			waitHeld(next);
 		}
+		if (job->map != map) {
+			map = job->map;
+			reachMap(queue.nds, engine, shares == 1, map);
+		}
 		if (shares == 1) {
 			applyWrites(queue.nds, engine, job->writes[engine]);
 		}
@@ -1957,8 +2027,7 @@ void video2dSync(struct NDS* nds) {
 			wait(&spins);
 		}
 	}
-	applyWrites(nds, 0, writeLog[0].put);
-	applyWrites(nds, 1, writeLog[1].put);
+	applyAll(nds);
 }
 
 // Whether an engine's threads have drawn every line queued.
@@ -1974,6 +2043,11 @@ static bool drawnAll(int engine) {
 }
 
 void video2dSyncEngine(struct NDS* nds, int engine) {
+	// A bank may go from one engine to the other.
+	if (mapWaiting()) {
+		video2dSync(nds);
+		return;
+	}
 	if (!engine) {
 		takeHeld(nds);
 	}
@@ -2009,12 +2083,33 @@ void video2dDrawnA(struct NDS* nds, unsigned n) {
 }
 
 void video2dSyncBanks(struct NDS* nds) {
-	// The GPU renderer follows captured texels, wherever they are.
-	if (keepInfo3d) {
+	// The GPU renderer follows captured texels, wherever they are; and lines before a change of the 2D
+	// engines' areas may read a bank that has left them.
+	if (keepInfo3d || mapWaiting()) {
 		video2dSync(nds);
 		return;
 	}
 	video2dDrawnA(nds, banksUntil);
+}
+
+bool video2dMapLater(struct NDS* nds) {
+	(void) nds;
+	if (!queue.started || keepInfo3d) {
+		return false;
+	}
+	unsigned const queued = atomic_load_explicit(&queue.queued, memory_order_relaxed);
+	if (mapWaiting()) {
+		// With no line or write since the last change, the two are made as one.
+		return mapLater.queued == queued && mapLater.writes[0] == writeLog[0].put && mapLater.writes[1] == writeLog[1].put;
+	}
+	if (drawnAll(0) && drawnAll(1)) {
+		return false;
+	}
+	mapLater.queued = queued;
+	mapLater.writes[0] = writeLog[0].put;
+	mapLater.writes[1] = writeLog[1].put;
+	++mapLater.asked;
+	return true;
 }
 
 void video2dWrite(struct NDS* nds, int engine, int kind, uint32_t offset, uint32_t value, int size) {
@@ -2022,7 +2117,7 @@ void video2dWrite(struct NDS* nds, int engine, int kind, uint32_t offset, uint32
 	int const drawers = engine ? queue.drawers - queue.drawersA : queue.drawersA;
 	if (queue.started && drawers == 1) {
 		unsigned const made = atomic_load_explicit(&log->made, memory_order_acquire);
-		if ((log->put != made || !drawnAll(engine)) && log->put - made < WRITES) {
+		if ((log->put != made || !drawnAll(engine) || mapWaiting()) && log->put - made < WRITES) {
 			log->w[log->put % WRITES] = (struct Write) { offset, value, (uint8_t) kind, (uint8_t) size };
 			++log->put;
 			return;
@@ -2093,8 +2188,7 @@ void video2dStop(void) {
 	}
 	queue.started = false;
 	atomic_store(&queue.quit, false);
-	applyWrites(queue.nds, 0, writeLog[0].put);
-	applyWrites(queue.nds, 1, writeLog[1].put);
+	applyAll(queue.nds);
 	// Threads started again begin at the first job.
 	atomic_store(&queue.queued, 0);
 	queue.room = 0;
@@ -2192,6 +2286,8 @@ void video2dRenderLine(struct NDS* nds, int line) {
 	memcpy(job.winVertical, nds->winVertical, sizeof(job.winVertical));
 	job.powcnt1 = nds->powcnt1;
 	job.dispcapcnt = nds->dispcapcnt;
+	job.captureMapped = (nds->vramControl[(nds->dispcapcnt >> 16) & 3] & 0x87) == 0x80;
+	job.map = mapLater.asked;
 	job.a = nds->engineA;
 	job.b = nds->engineB;
 	job.frame3d = nds->video3dFrames;

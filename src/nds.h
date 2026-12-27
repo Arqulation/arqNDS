@@ -788,6 +788,8 @@ void io7Write(struct NDS*, uint32_t address, uint32_t value, int size);
 void vramRemap(struct NDS*);
 // Writes a bank's VRAMCNT, and maps the banks again if it changes.
 void vramSetControl(struct NDS*, int bank, uint8_t value);
+// Works out the 2D engines' areas alone from VRAMCNT, while no line is being drawn (video2dMapLater).
+void vramMap2d(struct NDS*);
 uint32_t vramRead(const struct NDS*, const uint16_t* pages, uint32_t offset, int size);
 void vramWrite(struct NDS*, const uint16_t* pages, uint32_t offset, uint32_t value, int size);
 // Where ARM7 code at address runs from VRAM bank C or D alone: its 4K page in the two banks (CODE_VRAM7
@@ -827,6 +829,9 @@ void video2dSyncEngine(struct NDS*, int engine);
 // The same for the lines that read or write VRAM banks as such, wherever they are mapped: VRAM display
 // and display capture. Before a bank in no 2D engine's area changes, or moves to another such area.
 void video2dSyncBanks(struct NDS*);
+// Has the drawing threads work out the 2D engines' areas (vramMap2d) between the lines queued so far and
+// the next. False if they can't: then video2dSync, and they are worked out at once.
+bool video2dMapLater(struct NDS*);
 // The lines queued so far, and a wait for engine A's threads to have drawn the first n of them.
 unsigned video2dQueued(void);
 void video2dDrawnA(struct NDS*, unsigned n);

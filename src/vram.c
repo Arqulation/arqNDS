@@ -71,11 +71,17 @@ static bool mapped2d(int bank, uint8_t c) {
 	}
 }
 
-static void remap(struct NDS*, bool with2d);
+// The areas remap works out: the 2D engines', which the drawing threads read, and all the others.
+enum { AREAS_2D = 1, AREAS_OTHER = 2 };
+static void remap(struct NDS*, int areas);
 
 void vramRemap(struct NDS* nds) {
 	video2dSync(nds);
-	remap(nds, true);
+	remap(nds, AREAS_2D | AREAS_OTHER);
+}
+
+void vramMap2d(struct NDS* nds) {
+	remap(nds, AREAS_2D);
 }
 
 void vramSetControl(struct NDS* nds, int bank, uint8_t value) {
@@ -86,23 +92,31 @@ void vramSetControl(struct NDS* nds, int bank, uint8_t value) {
 	// A bank that goes between the 3D engine, the LCDC area and the ARM7 leaves the 2D engines' areas
 	// as they are, so their lines needn't be waited for: only those that read or write the banks
 	// themselves. (The lines may wait for the 3D engine's frame, so that is a long wait.)
-	bool const with2d = mapped2d(bank, old) || mapped2d(bank, value);
-	if (with2d) {
-		video2dSync(nds);
-	} else {
+	int areas = AREAS_OTHER;
+	if (!mapped2d(bank, old) && !mapped2d(bank, value)) {
 		video2dSyncBanks(nds);
+	} else {
+		// A game that shows the 3D on both screens captures it to one of banks A-D while a 2D engine
+		// shows the other, and swaps them each frame. The drawing threads change their areas when the
+		// lines before are drawn. Not where the 3D engine or the ARM7 gets the bank, which wouldn't wait
+		// for those lines; and a smaller bank's start (vramBankBase) differs between areas within its
+		// size, where for A-D it's always a multiple of it.
+		bool const lcdc = !(value & 0x80) || !(value & (bank <= BANK_B ? 3 : 7));
+		if (bank > BANK_D || !(lcdc || mapped2d(bank, value)) || !video2dMapLater(nds)) {
+			video2dSync(nds);
+			areas |= AREAS_2D;
+		}
 	}
 	nds->vramControl[bank] = value;
-	remap(nds, with2d);
+	remap(nds, areas);
 }
 
-// Works out the areas from VRAMCNT. Without with2d the drawing threads may be reading the 2D engines'
+// Works out areas from VRAMCNT. Without AREAS_2D the drawing threads may be reading the 2D engines'
 // areas: those, and where their banks start, aren't touched.
-static void remap(struct NDS* nds, bool with2d) {
+static void remap(struct NDS* nds, int areas) {
 	// The 3D renderer reads its own copy of the texture pages (gpu3d.c's texVramCopy), so a frame being
 	// drawn, or waiting to be, isn't waited for.
-	nds->vramMaps++;
-	if (with2d) {
+	if (areas & AREAS_2D) {
 		nds->video2dGen[0]++;
 		nds->video2dGen[1]++;
 		memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
@@ -114,14 +128,17 @@ static void remap(struct NDS* nds, bool with2d) {
 		nds->vramObjExtA = 0;
 		nds->vramObjExtB = 0;
 	}
-	memset(nds->vramLcdc, 0, sizeof(nds->vramLcdc));
-	memset(nds->vramArm7, 0, sizeof(nds->vramArm7));
-	memset(nds->vramTexture, 0, sizeof(nds->vramTexture));
-	memset(nds->vramTexPalette, 0, sizeof(nds->vramTexPalette));
+	if (areas & AREAS_OTHER) {
+		nds->vramMaps++;
+		memset(nds->vramLcdc, 0, sizeof(nds->vramLcdc));
+		memset(nds->vramArm7, 0, sizeof(nds->vramArm7));
+		memset(nds->vramTexture, 0, sizeof(nds->vramTexture));
+		memset(nds->vramTexPalette, 0, sizeof(nds->vramTexPalette));
+	}
 	static const int lcdcPage[BANKS] = { 0, 8, 16, 24, 32, 36, 37, 38, 40 };
 	for (int bank = 0; bank < BANKS; ++bank) {
 		uint8_t c = nds->vramControl[bank];
-		if (!(c & 0x80) || (!with2d && mapped2d(bank, c))) {
+		if (!(c & 0x80) || !(areas & (mapped2d(bank, c) ? AREAS_2D : AREAS_OTHER))) {
 			continue;
 		}
 		int mst = c & 7;
@@ -258,16 +275,18 @@ static void remap(struct NDS* nds, bool with2d) {
 			break;
 		}
 	}
-	if (with2d) {
+	if (areas & AREAS_2D) {
 		pagePointers(nds, nds->vramBgA, 32, nds->vramPageBgA);
 		pagePointers(nds, nds->vramBgB, 8, nds->vramPageBgB);
 		pagePointers(nds, nds->vramObjA, 16, nds->vramPageObjA);
 		pagePointers(nds, nds->vramObjB, 8, nds->vramPageObjB);
 	}
-	pagePointers(nds, nds->vramTexture, 32, nds->vramPageTexture);
-	pagePointers(nds, nds->vramTexPalette, 8, nds->vramPageTexPalette);
-	if (nds->jit) {
-		jitMemoryChanged(nds);
+	if (areas & AREAS_OTHER) {
+		pagePointers(nds, nds->vramTexture, 32, nds->vramPageTexture);
+		pagePointers(nds, nds->vramTexPalette, 8, nds->vramPageTexPalette);
+		if (nds->jit) {
+			jitMemoryChanged(nds);
+		}
 	}
 }
 
