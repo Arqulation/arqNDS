@@ -1822,6 +1822,10 @@ static struct WriteLog {
 	alignas(64) atomic_uint made;
 } writeLog[2];
 
+// How many lines were queued with the last one that reads or writes VRAM banks as such (VRAM display,
+// display capture).
+static unsigned banksUntil;
+
 static void writeNow(struct NDS* nds, int engine, int kind, uint32_t offset, uint32_t value, int size) {
 	if (kind == VIDEO2D_BG || kind == VIDEO2D_OBJ) {
 		bgWrites[engine] += kind == VIDEO2D_BG;
@@ -2004,6 +2008,15 @@ void video2dDrawnA(struct NDS* nds, unsigned n) {
 	}
 }
 
+void video2dSyncBanks(struct NDS* nds) {
+	// The GPU renderer follows captured texels, wherever they are.
+	if (keepInfo3d) {
+		video2dSync(nds);
+		return;
+	}
+	video2dDrawnA(nds, banksUntil);
+}
+
 void video2dWrite(struct NDS* nds, int engine, int kind, uint32_t offset, uint32_t value, int size) {
 	struct WriteLog* const log = &writeLog[engine];
 	int const drawers = engine ? queue.drawers - queue.drawersA : queue.drawersA;
@@ -2085,6 +2098,7 @@ void video2dStop(void) {
 	// Threads started again begin at the first job.
 	atomic_store(&queue.queued, 0);
 	queue.room = 0;
+	banksUntil = 0;
 	for (int i = 0; i < queue.drawers; ++i) {
 		atomic_store(&queue.drawn[i].n, 0);
 	}
@@ -2254,6 +2268,9 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		queue.room = room;
 	}
 	queue.jobs[queued % QUEUE] = job;
+	if (job.capturing || ((job.a.dispcnt >> 16) & 3) == 2) {
+		banksUntil = queued + 1;
+	}
 	atomic_store(&queue.queued, queued + 1);
 	if (atomic_load(&queue.sleeping)) {
 		pthread_mutex_lock(&queue.mutex);

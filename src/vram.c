@@ -48,29 +48,80 @@ static void pagePointers(const struct NDS* nds, const uint16_t* pages, int count
 	}
 }
 
+// Whether a bank's VRAMCNT puts it where a 2D engine reads it: its BGs, OBJs or extended palettes.
+static bool mapped2d(int bank, uint8_t c) {
+	if (!(c & 0x80)) {
+		return false;
+	}
+	int const mst = c & 7;
+	switch (bank) {
+	case BANK_A:
+	case BANK_B:
+		return (mst & 3) == 1 || (mst & 3) == 2;
+	case BANK_C:
+	case BANK_D:
+		return mst == 1 || mst == 4;
+	case BANK_E:
+		return mst == 1 || mst == 2 || mst == 4;
+	case BANK_F:
+	case BANK_G:
+		return mst == 1 || mst == 2 || mst == 4 || mst == 5;
+	default:
+		return (mst & 3) != 0 && !(bank == BANK_H && (mst & 3) == 3);
+	}
+}
+
+static void remap(struct NDS*, bool with2d);
+
 void vramRemap(struct NDS* nds) {
+	video2dSync(nds);
+	remap(nds, true);
+}
+
+void vramSetControl(struct NDS* nds, int bank, uint8_t value) {
+	uint8_t const old = nds->vramControl[bank];
+	if (old == value) {
+		return;
+	}
+	// A bank that goes between the 3D engine, the LCDC area and the ARM7 leaves the 2D engines' areas
+	// as they are, so their lines needn't be waited for: only those that read or write the banks
+	// themselves. (The lines may wait for the 3D engine's frame, so that is a long wait.)
+	bool const with2d = mapped2d(bank, old) || mapped2d(bank, value);
+	if (with2d) {
+		video2dSync(nds);
+	} else {
+		video2dSyncBanks(nds);
+	}
+	nds->vramControl[bank] = value;
+	remap(nds, with2d);
+}
+
+// Works out the areas from VRAMCNT. Without with2d the drawing threads may be reading the 2D engines'
+// areas: those, and where their banks start, aren't touched.
+static void remap(struct NDS* nds, bool with2d) {
 	// The 3D renderer reads its own copy of the texture pages (gpu3d.c's texVramCopy), so a frame being
 	// drawn, or waiting to be, isn't waited for.
-	video2dSync(nds);
-	nds->video2dGen[0]++;
-	nds->video2dGen[1]++;
 	nds->vramMaps++;
-	memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
-	memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
-	memset(nds->vramObjA, 0, sizeof(nds->vramObjA));
-	memset(nds->vramObjB, 0, sizeof(nds->vramObjB));
+	if (with2d) {
+		nds->video2dGen[0]++;
+		nds->video2dGen[1]++;
+		memset(nds->vramBgA, 0, sizeof(nds->vramBgA));
+		memset(nds->vramBgB, 0, sizeof(nds->vramBgB));
+		memset(nds->vramObjA, 0, sizeof(nds->vramObjA));
+		memset(nds->vramObjB, 0, sizeof(nds->vramObjB));
+		memset(nds->vramBgExtA, 0, sizeof(nds->vramBgExtA));
+		memset(nds->vramBgExtB, 0, sizeof(nds->vramBgExtB));
+		nds->vramObjExtA = 0;
+		nds->vramObjExtB = 0;
+	}
 	memset(nds->vramLcdc, 0, sizeof(nds->vramLcdc));
 	memset(nds->vramArm7, 0, sizeof(nds->vramArm7));
-	memset(nds->vramBgExtA, 0, sizeof(nds->vramBgExtA));
-	memset(nds->vramBgExtB, 0, sizeof(nds->vramBgExtB));
-	nds->vramObjExtA = 0;
-	nds->vramObjExtB = 0;
 	memset(nds->vramTexture, 0, sizeof(nds->vramTexture));
 	memset(nds->vramTexPalette, 0, sizeof(nds->vramTexPalette));
 	static const int lcdcPage[BANKS] = { 0, 8, 16, 24, 32, 36, 37, 38, 40 };
 	for (int bank = 0; bank < BANKS; ++bank) {
 		uint8_t c = nds->vramControl[bank];
-		if (!(c & 0x80)) {
+		if (!(c & 0x80) || (!with2d && mapped2d(bank, c))) {
 			continue;
 		}
 		int mst = c & 7;
@@ -207,10 +258,12 @@ void vramRemap(struct NDS* nds) {
 			break;
 		}
 	}
-	pagePointers(nds, nds->vramBgA, 32, nds->vramPageBgA);
-	pagePointers(nds, nds->vramBgB, 8, nds->vramPageBgB);
-	pagePointers(nds, nds->vramObjA, 16, nds->vramPageObjA);
-	pagePointers(nds, nds->vramObjB, 8, nds->vramPageObjB);
+	if (with2d) {
+		pagePointers(nds, nds->vramBgA, 32, nds->vramPageBgA);
+		pagePointers(nds, nds->vramBgB, 8, nds->vramPageBgB);
+		pagePointers(nds, nds->vramObjA, 16, nds->vramPageObjA);
+		pagePointers(nds, nds->vramObjB, 8, nds->vramPageObjB);
+	}
 	pagePointers(nds, nds->vramTexture, 32, nds->vramPageTexture);
 	pagePointers(nds, nds->vramTexPalette, 8, nds->vramPageTexPalette);
 	if (nds->jit) {
@@ -254,7 +307,8 @@ void vramWrite(struct NDS* nds, const uint16_t* pages, uint32_t offset, uint32_t
 		video2dWrite(nds, pages == nds->vramBgB || pages == nds->vramObjB, bg ? VIDEO2D_BG : VIDEO2D_OBJ, offset, value, size);
 		return;
 	}
-	video2dSync(nds);
+	// The LCDC area or the ARM7's: no 2D engine's area has these banks.
+	video2dSyncBanks(nds);
 	vramStore(nds, pages, offset, value, size, -1);
 }
 
