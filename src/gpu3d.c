@@ -321,6 +321,9 @@ struct Gpu3D {
 	uint32_t (*out)[256];
 	int target;
 	unsigned queuedAtFlip;
+	// The first and last lines of order's polygons, and whether their colors and coordinates take products (sameSimpleW),
+	// apart from the polygons: each band of the frame goes through all of them.
+	struct { int16_t minY, maxY; bool byW; } orderLines[MAX_POLYGONS];
 };
 
 enum { F_FOG = 1, F_EDGE = 2, F_TRANS = 4 };
@@ -3258,15 +3261,20 @@ static bool fusedOk(void) {
 }
 #endif
 
-// Draws a polygon's lines from bandTop to bandBottom, with the products where every vertex has the
-// same W, a power of two (a 0 counting as 1, as edgeEnd takes it).
-static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom) {
+// Whether every vertex has the same W, a power of two (a 0 counting as 1, as edgeEnd takes it): the
+// quotients by 1/W are then products by W.
+static bool sameSimpleW(const struct Polygon* p) {
 	bool sameW = true;
 	for (int i = 1; i < p->count; ++i) {
 		sameW &= p->v[i].w == p->v[0].w;
 	}
 	int32_t const w = p->v[0].w ? p->v[0].w : 1;
-	if (sameW && w > 0 && !(w & (w - 1))) {
+	return sameW && w > 0 && !(w & (w - 1));
+}
+
+// Draws a polygon's lines from bandTop to bandBottom, with the products where byW (sameSimpleW).
+static void renderPolygon(struct NDS* nds, const struct Polygon* p, int bandTop, int bandBottom, bool byW) {
+	if (byW) {
 		renderPolygonByW(nds, p, bandTop, bandBottom);
 		return;
 	}
@@ -3343,10 +3351,10 @@ static void renderBand(struct NDS* nds, int top, int bottom, int phase) {
 			}
 		}
 		for (int i = 0; i < g->orderCount; ++i) {
-			const struct Polygon* poly = g->order[i];
-			if (poly->maxY >= top && poly->minY <= bottom) {
+			if (g->orderLines[i].maxY >= top && g->orderLines[i].minY <= bottom) {
+				const struct Polygon* poly = g->order[i];
 				debugPolygon = (int) (poly - g->lastPolys);
-				renderPolygon(nds, poly, top, bottom);
+				renderPolygon(nds, poly, top, bottom, g->orderLines[i].byW);
 			}
 		}
 		return;
@@ -3677,6 +3685,12 @@ static void orderFrame(struct NDS* nds) {
 	}
 	for (int i = 0; i < nt; ++i) {
 		g->order[g->orderCount++] = translucent[i];
+	}
+	for (int i = 0; i < g->orderCount; ++i) {
+		const struct Polygon* p = g->order[i];
+		g->orderLines[i].minY = (int16_t) p->minY;
+		g->orderLines[i].maxY = (int16_t) p->maxY;
+		g->orderLines[i].byW = sameSimpleW(p);
 	}
 	if (d3 & 0x80) {
 		fogTableFor(g, d3);
