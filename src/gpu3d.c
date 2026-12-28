@@ -2754,17 +2754,23 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			// The positions and the width are integers of 9 bits and a sign, where the corrected
 			// quotient is the division's (checked for every pair).
 			f64x2 const per = width > 0 ? recip2(w2) : zero;
+			bool const wBuffered = p->wBuffer;
+			next = pick2(next < zero, zero, next);
+			next = pick2(next > one, one, next);
+			f64x2 nextW = wBuffered ? one / (iwLeft + iwStep * next) : zero;
 			for (int x = x0; x <= x1; x += 2) {
-				f64x2 f = next;
+				f64x2 const f = next, w = nextW;
 				along += two;
 				if (width > 0) {
 					next = quotient2(along, w2, per);
+					next = pick2(next < zero, zero, next);
+					next = pick2(next > one, one, next);
 				}
-				f = pick2(f < zero, zero, f);
-				f = pick2(f > one, one, f);
-				f64x2 d = dLeft + dStep * f;
-				if (p->wBuffer) {
-					f64x2 const w = one / (iwLeft + iwStep * f);
+				f64x2 d;
+				if (!wBuffered) {
+					d = dLeft + dStep * f;
+				} else {
+					nextW = one / (iwLeft + iwStep * next);
 					d = pick2(w > top, top, w);
 					if (!byW) {
 						memcpy(&ws[x], &w, sizeof(w));
@@ -2790,9 +2796,10 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		// Four at a time where the test is the plain or the equal depth test alone.
 		if (!wire && mode != 3) {
 			i32x4 const lx = { left.x, left.x, left.x, left.x }, rx2 = { right.x, right.x, right.x, right.x };
+			i32x4 const ramp = { 0, 1, 2, 3 };
 			bool const rowEdge = y == p->minY || y == p->maxY;
 			for (; x + 3 <= x1; x += 4) {
-				i32x4 const xs = { x, x + 1, x + 2, x + 3 };
+				i32x4 const xs = x + ramp;
 				i32x4 const d = load4i(&depthInts[x]);
 				i32x4 const old = load4i((const int32_t*) &g->depthBuf[y][x]);
 				i32x4 const pass = depthEqual ? (i32x4) (d + 0x200 >= old) & (i32x4) (d <= old + 0x200) : (i32x4) (d < old);
@@ -2871,6 +2878,9 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		bool const run = at[drawn - 1] - at[0] == drawn - 1;
 		if (run) {
 			fs[at[drawn - 1] + 1] = fs[at[drawn - 1]];
+#if !defined(__arm__)
+			ws[at[drawn - 1] + 1] = ws[at[drawn - 1]];
+#endif
 		}
 		// Anti-aliasing (DISP3DCNT bit 4), for opaque polygons: how much of each pixel the polygon
 		// covers, from 1 to 31 (all of it) in 32nds. Beside an edge that moves a pixel or less a line,
@@ -3013,7 +3023,12 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 #if defined(__aarch64__)
 				f64x2 per;
 				if (p->wBuffer) {
-					f64x2 const w = { ws[at[k]], ws[at[k + 1]] };
+					f64x2 w;
+					if (run) {
+						memcpy(&w, &ws[at[0] + k], sizeof(w));
+					} else {
+						w = (f64x2) { ws[at[k]], ws[at[k + 1]] };
+					}
 					per = pick2(none, 1 / tiny, w);
 				} else {
 					per = recip2(iw);
@@ -3038,23 +3053,12 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		}
 #endif
 		int32_t trs[260], tgs[260], tbs[260], tas[260], srs[260], sgs[260], sbs[260];
+		uint32_t const param = p->texParam;
+		int const texWidth = 8 << ((param >> 20) & 7), texHeight = 8 << ((param >> 23) & 7);
 		if (decoded) {
-			// Texels four at a time; lanes past the last pixel read texel 0.
-			uint32_t const param = p->texParam;
-			int const texWidth = 8 << ((param >> 20) & 7), texHeight = 8 << ((param >> 23) & 7);
+			// Read as they are blended, four at a time; lanes past the last pixel read texel 0.
 			for (int k = drawn; k < ((drawn + 3) & ~3); ++k) {
 				tss[k] = tts[k] = 0;
-			}
-			for (int k = 0; k < drawn; k += 4) {
-				i32x4 const s4 = wrap4(load4i(&tss[k]), texWidth, param & (1u << 16), param & (1u << 18));
-				i32x4 const t4 = wrap4(load4i(&tts[k]), texHeight, param & (1u << 17), param & (1u << 19));
-				i32x4 const index = (t4 << texShift) + s4;
-				u32x4 const v = { decoded[index[0]], decoded[index[1]], decoded[index[2]], decoded[index[3]] };
-				i32x4 const tr = (i32x4) (v & 63), tg = (i32x4) ((v >> 6) & 63), tb = (i32x4) ((v >> 12) & 63), ta = (i32x4) (v >> 24);
-				store4i(&trs[k], tr);
-				store4i(&tgs[k], tg);
-				store4i(&tbs[k], tb);
-				store4i(&tas[k], ta);
 			}
 		} else {
 			for (int k = 0; k < drawn; ++k) {
@@ -3084,11 +3088,26 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			vrs[k] = vgs[k] = vbs[k] = trs[k] = tgs[k] = tbs[k] = tas[k] = srs[k] = sgs[k] = sbs[k] = 0;
 		}
 		// Texture blending ("DS 3D Texture Blending"); alpha is 5-bit, so its product is over 32.
-		int32_t rs[260], gs[260], bs4[260], as[260];
+		uint32_t colors[260];
 		int const va = wire ? 31 : polyAlpha;
 		for (int k = 0; k < drawn; k += 4) {
 			i32x4 const vr = load4i(&vrs[k]), vg = load4i(&vgs[k]), vb = load4i(&vbs[k]);
-			i32x4 const tr = load4i(&trs[k]), tg = load4i(&tgs[k]), tb = load4i(&tbs[k]), ta = load4i(&tas[k]);
+			i32x4 tr, tg, tb, ta;
+			if (decoded) {
+				i32x4 const s4 = wrap4(load4i(&tss[k]), texWidth, param & (1u << 16), param & (1u << 18));
+				i32x4 const t4 = wrap4(load4i(&tts[k]), texHeight, param & (1u << 17), param & (1u << 19));
+				i32x4 const index = (t4 << texShift) + s4;
+				u32x4 const v = { decoded[index[0]], decoded[index[1]], decoded[index[2]], decoded[index[3]] };
+				tr = (i32x4) (v & 63);
+				tg = (i32x4) ((v >> 6) & 63);
+				tb = (i32x4) ((v >> 12) & 63);
+				ta = (i32x4) (v >> 24);
+			} else {
+				tr = load4i(&trs[k]);
+				tg = load4i(&tgs[k]);
+				tb = load4i(&tbs[k]);
+				ta = load4i(&tas[k]);
+			}
 			i32x4 const vav = { va, va, va, va };
 			i32x4 r = vr, gr = vg, b = vb, a = vav;
 			switch (mode) {
@@ -3125,10 +3144,8 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				}
 				break;
 			}
-			store4i(&rs[k], r);
-			store4i(&gs[k], gr);
-			store4i(&bs4[k], b);
-			store4i(&as[k], a);
+			// As pack has it.
+			store4i((int32_t*) &colors[k], r | gr << 6 | b << 12 | a << 24);
 		}
 		uint32_t* const outRow = g->out[y];
 		uint32_t* const depthRow = g->depthBuf[y];
@@ -3138,10 +3155,9 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 		int one = 0;
 		for (int k = 0; k < drawn; ++k) {
 			if (four && k >= one) {
-				i32x4 const full = { 31, 31, 31, 31 };
-				while (k + 3 < drawn && at[k + 3] == at[k] + 3 && !(anyUnder && load4b(&unders[k])) && all4((i32x4) (load4i(&as[k]) == full))) {
+				while (k + 3 < drawn && at[k + 3] == at[k] + 3 && !(anyUnder && load4b(&unders[k])) && all4((i32x4) ((load4i((const int32_t*) &colors[k]) >> 24) == 31))) {
 					int const x = at[k];
-					i32x4 const color = load4i(&rs[k]) | load4i(&gs[k]) << 6 | load4i(&bs4[k]) << 12 | full << 24;
+					i32x4 const color = load4i((const int32_t*) &colors[k]);
 					if (aa) {
 						store4i((int32_t*) &g->below[y][x], load4i((const int32_t*) &outRow[x]));
 						store4i((int32_t*) &g->belowDepth[y][x], load4i((const int32_t*) &depthRow[x]));
@@ -3162,7 +3178,8 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				one = k + 4;
 			}
 			int const x = at[k];
-			int r = rs[k], gr = gs[k], b = bs4[k], a = as[k];
+			uint32_t const color = colors[k];
+			int r = (int) (color & 63), gr = (int) ((color >> 6) & 63), b = (int) ((color >> 12) & 63), a = (int) (color >> 24);
 			uint32_t const depth = (uint32_t) depthInts[x];
 			// Alpha test; fully transparent pixels draw nothing.
 			if (a == 0 || ((d3 & 4) && a <= g->r.alphaRef)) {
