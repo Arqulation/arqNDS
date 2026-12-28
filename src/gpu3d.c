@@ -2924,7 +2924,9 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 						double const r = (double) (right.runMax - px + 1) / (right.runMax - right.runMin + 2);
 						c = r < c ? r : c;
 					}
-				} else {
+				} else if (!line) {
+					// A line segment's two sides are one edge, covered as its left side only: from the
+					// right too, a vertical one covers nothing and doesn't show.
 					double const r = right.ex - px;
 					c = r < c ? r : c;
 				}

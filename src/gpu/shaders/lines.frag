@@ -206,7 +206,9 @@ void main() {
 	poly |= ((attr & (1u << 14)) != 0u ? P_EQUAL : 0u) | ((attr & (1u << 15)) != 0u ? P_FOG : 0u) | ((attr & (1u << 11)) != 0u ? P_DEPTH : 0u);
 	poly |= (y < minY * N + N || y >= maxY * N ? P_ENDS : 0u) | ((info & 16u) != 0u ? P_TEXTURED : 0u) | ((info & 128u) != 0u ? P_WBUFFER : 0u) | (more.w != 0u ? P_TRANSLUCENT : 0u);
 	poly |= (leftRun ? P_LEFT_RUN : 0u) | (rightRun ? P_RIGHT_RUN : 0u);
-	uvec2 edges = uvec2(leftRun ? pack16(left.runMin, left.runMax) : floatBitsToUint(left.ex), rightRun ? pack16(right.runMin, right.runMax) : floatBitsToUint(right.ex));
+	// gpu3d.c's: a line segment is covered as its left side only, so its right side is put past its pixels.
+	float rightEx = isLine ? right.ex + float(N) : right.ex;
+	uvec2 edges = uvec2(leftRun ? pack16(left.runMin, left.runMax) : floatBitsToUint(left.ex), rightRun ? pack16(right.runMin, right.runMax) : floatBitsToUint(rightEx));
 	if ((pixel.x & 1) == 0) {
 		o0 = uvec4(pack16(x0, x1), uint(y), pack16(left.x, right.x), poly);
 		o1 = floatBitsToUint(vec4(left.depth, left.iw, left.r, left.g));
