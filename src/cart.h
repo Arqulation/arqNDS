@@ -115,6 +115,8 @@ void cartBootInfo(struct NDS*, uint32_t base);
 // A DSi title installed on the eMMC rather than on a game card: its saves are public.sav and
 // private.sav, not a backup chip.
 bool cartDsiWare(const struct Cart*);
+// Whether the 2K at ROM 4000h of an image (at least 4800h long) is plain, as homebrew's is.
+bool cartPlainSecureArea(const uint8_t* rom);
 // Decrypts a secure area (the 2K at ROM 4000h) with KEY1; false when "encryObj" doesn't come out.
 bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area);
 // The backup chip's contents, or a NAND card's read/write region. A save file's size picks the

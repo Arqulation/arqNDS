@@ -148,14 +148,16 @@ bool ndsLoadGame(struct NDS* nds, const uint8_t* rom, size_t size) {
 }
 
 // A DS card's secure area (its first 2K at 4000h, where the ARM9 binary starts there) as dumped from
-// the card, KEY1-encrypted: not yet "encryObj", nor E7FFDEFFh twice as a decrypted dump has it.
+// the card, KEY1-encrypted: not yet "encryObj", nor E7FFDEFFh twice as a decrypted dump has it, nor
+// homebrew's, which never was encrypted (cartPlainSecureArea).
 bool ndsNeedsBios7(const uint8_t* rom, size_t size) {
 	if (size < 0x4800 || rom[0x12] == 3) {
 		return false;
 	}
 	uint32_t const rom9 = rom[0x20] | rom[0x21] << 8 | rom[0x22] << 16 | (uint32_t) rom[0x23] << 24;
 	static const uint8_t decrypted[8] = { 0xFF, 0xDE, 0xFF, 0xE7, 0xFF, 0xDE, 0xFF, 0xE7 };
-	return rom9 == 0x4000 && memcmp(rom + 0x4000, "encryObj", 8) && memcmp(rom + 0x4000, decrypted, 8);
+	return rom9 == 0x4000 && memcmp(rom + 0x4000, "encryObj", 8) && memcmp(rom + 0x4000, decrypted, 8)
+	       && !cartPlainSecureArea(rom);
 }
 
 static bool dsiTitle(const struct NDS* nds) {
