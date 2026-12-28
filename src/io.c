@@ -370,7 +370,13 @@ static void write9(struct NDS* nds, uint32_t a, uint16_t v, uint16_t mask) {
 		return;
 	}
 	if (a >= 0x320 && a < 0x700) {
-		gpu3dWrite(nds, 0x04000000 | a, v, 2);
+		// A byte write to a register reaches its own byte only.
+		if (mask == 0xFFFF) {
+			gpu3dWrite(nds, 0x04000000 | a, v, 2);
+		} else {
+			int const high = mask >> 15;
+			gpu3dWrite(nds, 0x04000000 | (a + (uint32_t) high), (uint32_t) v >> (8 * high), 1);
+		}
 		return;
 	}
 }
