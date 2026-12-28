@@ -99,7 +99,7 @@ The system folder holds:
 
 | File | What it is |
 |---|---|
-| `bios9.bin`, `bios7.bin` | The DS's BIOSes (4 KB and 16 KB). Optional |
+| `bios9.bin`, `bios7.bin` | The DS's BIOSes (4 KB and 16 KB). Optional, but encrypted game dumps need `bios7.bin` |
 | `firmware.bin` | The DS's firmware (256 KB). Optional |
 | `dsi_bios9.bin`, `dsi_bios7.bin` | The DSi's BIOSes (64 KB each). Needed for DSi titles, and DSi-enhanced games on the DSi console |
 | `dsi_firmware.bin` | The DSi's SPI FLASH (128 KB). Needed for DSi titles, and DSi-enhanced games on the DSi console |
@@ -108,9 +108,17 @@ The system folder holds:
 Without the DS's files, DS games run on a BIOS of arqNDS's own (`bios/`) and a firmware made for
 them: a new owner, "Player", in English unless the options say otherwise. The built-in BIOS does
 what GBATEK documents each function to do, and its results match the console's on `bios/test`.
-Registers that GBATEK leaves undefined may hold other values. The one thing it can't do is decrypt a
-dump whose secure area is still encrypted, as a few dumps have it; those need `bios7.bin`, and the
-core says so.
+Registers that GBATEK leaves undefined may hold other values.
+
+A DS game dump can have its secure area (the first 2 KB of its main program) decrypted or still
+encrypted, and arqNDS runs both:
+
+- Decrypted dumps need none of these files.
+- Encrypted dumps need `bios7.bin`. The key table that decrypts them is part of Nintendo's BIOS, so
+  arqNDS doesn't include it. Without the file the game doesn't start, and a message says what's
+  missing.
+
+arqNDS never changes the game's file in either case.
 
 Homebrew made for flashcards, which finds its SD card through a DLDI driver, gets arqNDS's own
 driver in its place as it loads (the program needs no patching beforehand); game cards are left as
@@ -300,6 +308,14 @@ needed only to change it: `CROSS=arm-none-eabi- bios/build.sh`. `bios/test/build
 that runs each function and dumps what it gave; `bios/test/compare.py` compares that dump between
 the console's BIOS and the built-in one.
 
+## Console files and games
+
+arqNDS doesn't include or download any Nintendo BIOS, firmware, NAND image or game, and the project
+doesn't provide them or links to them. They are copyrighted by Nintendo and the games' publishers.
+Use files dumped from a console and game cards you own, where your local law allows it; please don't
+ask for copies in this project's issues. The built-in BIOS in `bios/` is arqNDS's own code, under the
+same licence as the rest.
+
 ## Sources
 
 The machine is written from GBATEK (Martin Korth's documentation of the DS and DSi hardware) and from
@@ -308,4 +324,8 @@ emulators are not taken as evidence of what the hardware does.
 
 ## License
 
-GPL-2.0-or-later (`LICENSE`).
+GPL-2.0-or-later (`LICENSE`). It covers arqNDS's own code, not console files or
+games; code from other projects keeps its own licence.
+
+arqNDS is an independent project. It isn't affiliated with, endorsed by or sponsored by Nintendo.
+Nintendo DS and Nintendo DSi are trademarks of Nintendo.
