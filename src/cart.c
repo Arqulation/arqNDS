@@ -159,6 +159,21 @@ bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* are
 	return good;
 }
 
+// Whether the 2K at 4000h is as built, as homebrew has it, rather than a game card's KEY1
+// ciphertext: the game code "####" of homebrew tools, or a quarter of its words zero or unconditional
+// ARM code (top digit Eh). Of ciphertext, one word in 16 has that digit and next to none is zero.
+bool cartPlainSecureArea(const uint8_t* rom) {
+	if (!memcmp(rom + 0xC, "####", 4)) {
+		return true;
+	}
+	int plain = 0;
+	for (int i = 0x4000; i < 0x4800; i += 4) {
+		uint32_t const word = read32(rom + i);
+		plain += !word || word >> 28 == 0xE;
+	}
+	return plain >= 0x800 / 4 / 4;
+}
+
 // The secure area as the card holds it, for a dump that has it decrypted: "encryObj" back in its first
 // 8 bytes, and the KEY1 encryption cartDecryptSecureArea undoes, applied in reverse.
 static void encryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area) {
@@ -401,9 +416,11 @@ void cartDirectBoot(struct NDS* nds) {
 			for (int i = 0; i < 0x800; i += 4) {
 				write32(area + i, ndsRead9(nds, start + i, 4));
 			}
-			cartDecryptSecureArea(nds->bios7, read32(h + 0xC), area);
-			for (int i = 0; i < 0x800; i += 4) {
-				ndsWrite9(nds, start + i, read32(area + i), 4);
+			// Homebrew's stays as it was built, unless it does decrypt.
+			if (cartDecryptSecureArea(nds->bios7, read32(h + 0xC), area) || !cartPlainSecureArea(h)) {
+				for (int i = 0; i < 0x800; i += 4) {
+					ndsWrite9(nds, start + i, read32(area + i), 4);
+				}
 			}
 		}
 	}
