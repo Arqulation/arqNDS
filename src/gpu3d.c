@@ -3519,34 +3519,57 @@ static void chunksReset(struct RenderThread* t) {
 	}
 }
 
-// Takes tasks until there are none left. A chunk's edges and fog wait for the polygons of the
-// chunks beside it, which other threads have taken already.
+static void chunkRun(struct NDS* nds, struct RenderThread* t, int phase, int c) {
+	renderBand(nds, c * CHUNK, c * CHUNK + CHUNK - 1, phase);
+	atomic_store(&t->done[phase][c], true);
+	if (phase && atomic_load(&t->lineWaiters)) {
+		pthread_mutex_lock(&t->mutex);
+		pthread_cond_broadcast(&t->lineCond);
+		pthread_mutex_unlock(&t->mutex);
+	}
+}
+
+// Whether the polygons that a chunk's edges and fog need, its own and those of the chunks beside
+// it, are drawn.
+static bool chunkReady(struct RenderThread* t, int c) {
+	for (int n = c > 0 ? c - 1 : 0; n <= c + 1 && n < CHUNKS; ++n) {
+		if (!atomic_load_explicit(&t->done[0][n], memory_order_acquire)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Takes tasks until there are none left. A chunk's edges and fog that must wait for polygons other
+// threads are drawing are put off, in order, while there are other tasks to do.
 static void chunksWork(struct NDS* nds, struct RenderThread* t) {
-	for (;;) {
-		int const i = atomic_fetch_add(&t->nextTask, 1);
-		if (i >= TASKS) {
-			return;
+	int later[CHUNKS], first = 0, last = 0;
+	bool more = true;
+	for (int spins = 0; more || first < last;) {
+		if (first < last && chunkReady(t, later[first])) {
+			chunkRun(nds, t, 1, later[first++]);
+			spins = 0;
+			continue;
 		}
-		int phase, c;
-		taskOf(i, &phase, &c);
-		if (phase) {
-			// Spinning, then yielding: the thread with the chunk may be waiting for a core.
-			for (int n = c > 0 ? c - 1 : 0; n <= c + 1 && n < CHUNKS; ++n) {
-				for (int spins = 0; !atomic_load_explicit(&t->done[0][n], memory_order_acquire); ++spins) {
-					if (spins < SPINS) {
-						relax();
-					} else {
-						sched_yield();
-					}
-				}
+		int const i = more ? atomic_fetch_add(&t->nextTask, 1) : TASKS;
+		if (i < TASKS) {
+			int phase, c;
+			taskOf(i, &phase, &c);
+			if (phase) {
+				later[last++] = c;
+			} else {
+				chunkRun(nds, t, 0, c);
 			}
+			continue;
 		}
-		renderBand(nds, c * CHUNK, c * CHUNK + CHUNK - 1, phase);
-		atomic_store(&t->done[phase][c], true);
-		if (phase && atomic_load(&t->lineWaiters)) {
-			pthread_mutex_lock(&t->mutex);
-			pthread_cond_broadcast(&t->lineCond);
-			pthread_mutex_unlock(&t->mutex);
+		more = false;
+		// Spinning, then yielding: the thread with the chunk may be waiting for a core.
+		if (first < last) {
+			if (++spins < SPINS) {
+				relax();
+			} else {
+				sched_yield();
+			}
 		}
 	}
 }
