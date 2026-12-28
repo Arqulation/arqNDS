@@ -1723,10 +1723,11 @@ void gpu3dWrite(struct NDS* nds, uint32_t address, uint32_t value, int size) {
 		gpu3dCheckIrq(nds);
 		return;
 	}
-	if (a == 0x600 || a == 0x602) {
+	if (a >= 0x600 && a < 0x604) {
 		// Bits 30-31 are writable; writing bit 15 clears the error and the projection stack.
-		uint32_t word = size == 4 ? value : (a == 0x602 ? value << 16 : value);
-		uint32_t mask = size == 4 ? 0xFFFFFFFF : (a == 0x602 ? 0xFFFF0000 : 0xFFFF);
+		int const shift = (int) (a & 3) * 8;
+		uint32_t const word = value << shift;
+		uint32_t const mask = (size == 4 ? 0xFFFFFFFF : size == 2 ? 0xFFFFu : 0xFFu) << shift;
 		if (mask & 0xC0000000u) {
 			g->gxstat = (g->gxstat & 0x3FFFFFFF) | (word & 0xC0000000u);
 		}
