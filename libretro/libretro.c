@@ -12,6 +12,7 @@
 #include "link.h"
 #include "script.h"
 #include "online.h"
+#include "cart.h"
 #include "nds.h"
 #include "png.h"
 #include "dsi.h"
@@ -2573,6 +2574,13 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	// A DSi title, or a DSi-enhanced game the Console option puts on a DSi.
 	dsiTitle = rom[0x12] == 3 || (rom[0x12] == 2 && optionIs(environ_cb, "arq_nds_console", "dsi"));
+	if (dsiTitle && rom[0x12] == 2 && cartDsiPartMissing(rom, (uint32_t) nr)) {
+		dsiTitle = false;
+		say("This copy of the game lacks its DSi part, so it runs on the DS");
+		if (log_cb) {
+			log_cb(RETRO_LOG_WARN, "arqNDS: the game's DSi binaries are missing from this image; it runs on the DS\n");
+		}
+	}
 	nds = ndsCreate();
 	if (nds) {
 		ndsSetFast(nds, fastMode());

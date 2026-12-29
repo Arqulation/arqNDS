@@ -87,6 +87,8 @@ struct ArmCpu {
 };
 
 // The ARM946E-S's system control coprocessor, and what it decides for each access.
+enum { CP15_CACHABLE_SIZE = (1 << 20) + 64 };
+
 struct Cp15 {
 	uint32_t control;
 	uint32_t dtcmSetting;
@@ -111,7 +113,8 @@ struct Cp15 {
 	uint32_t dcacheTag[32][4];
 	uint8_t icacheNext[64];
 	uint8_t dcacheNext[32];
-	// Per 4K page, whether code (bit 0) and data (bit 1) are cachable there, from the protection unit.
+	// Per 4K page, whether code (bit 0) and data (bit 1) are cachable there, from the protection unit;
+	// then what the table was made for (arm9.c, cachableAt).
 	uint8_t* cachable;
 };
 

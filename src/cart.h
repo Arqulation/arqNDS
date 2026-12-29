@@ -117,6 +117,8 @@ void cartBootInfo(struct NDS*, uint32_t base);
 bool cartDsiWare(const struct Cart*);
 // Whether the 2K at ROM 4000h of an image (at least 4800h long) is plain, as homebrew's is.
 bool cartPlainSecureArea(const uint8_t* rom);
+// Whether a DSi-enhanced game's image lacks what the DSi runs of it (its ARM9i binary).
+bool cartDsiPartMissing(const uint8_t* rom, uint32_t size);
 // Decrypts a secure area (the 2K at ROM 4000h) with KEY1; false when "encryObj" doesn't come out.
 bool cartDecryptSecureArea(const uint8_t* bios7, uint32_t gameCode, uint8_t* area);
 // The backup chip's contents, or a NAND card's read/write region. A save file's size picks the

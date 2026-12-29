@@ -287,12 +287,29 @@ static void currentMap(const struct NDS* nds, uint32_t* map) {
 	map[7] = h;
 }
 
+// Games move the TCMs and the protection unit's regions a few times as they start. Code gone wrong can
+// do it on every pass of a short loop, and a flush each time makes a frame take minutes.
+enum { MAP_CHANGES = 64 };
+
 void jitMemoryChanged(struct NDS* nds) {
 	uint32_t map[9];
 	currentMap(nds, map);
-	if (memcmp(map, nds->jit->map, sizeof(map))) {
-		jitFlush(nds);
+	struct Jit* j = nds->jit;
+	if (!j->uncached && memcmp(map, j->map, sizeof(map))) {
+		if (++j->mapChanges > MAP_CHANGES) {
+			j->uncached = true;
+		} else {
+			jitFlush(nds);
+		}
 		nds->jitExit = true;
+	}
+}
+
+void jitFrame(struct NDS* nds) {
+	struct Jit* j = nds->jit;
+	j->mapChanges = 0;
+	if (j->uncached) {
+		jitFlush(nds);
 	}
 }
 
@@ -316,6 +333,7 @@ void jitFlush(struct NDS* nds) {
 	memset(nds->codePages, 0, sizeof(nds->codePages));
 	j->codeNext = j->codeStart;
 	currentMap(nds, j->map);
+	j->uncached = false;
 	mapAll(nds);
 }
 
@@ -526,24 +544,30 @@ static void idleKeep(const struct ArmCpu* cpu, struct JitIdle* idle) {
 	idle->valid = true;
 }
 
+// The instruction at an address as a block that isn't kept.
+static struct Block* once(struct NDS* nds, struct JitCore* c, uint32_t address, bool thumb) {
+	struct Jit* j = nds->jit;
+	struct JitInst* ji = &j->onceInst;
+	uint32_t const opcode = c->ops.code(nds, address, thumb);
+	if (thumb) {
+		c->ops.decodeThumb(&ji->in, address, (uint16_t) opcode);
+	} else {
+		c->ops.decodeArm(&ji->in, address, opcode);
+	}
+	ji->cost = c->ops.codeCost(nds, address, thumb);
+	j->once.count = 1;
+	j->once.first = 0;
+	j->once.entry = NULL;
+	return &j->once;
+}
+
 static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool thumb) {
 	struct Jit* j = nds->jit;
 	struct JitCore* c = &j->core[core];
 	int const page = c->ops.codePage(nds, address);
 	uint32_t const width = thumb ? 2 : 4;
 	if (page == CODE_NONE) {
-		struct JitInst* ji = &j->onceInst;
-		uint32_t const opcode = c->ops.code(nds, address, thumb);
-		if (thumb) {
-			c->ops.decodeThumb(&ji->in, address, (uint16_t) opcode);
-		} else {
-			c->ops.decodeArm(&ji->in, address, opcode);
-		}
-		ji->cost = c->ops.codeCost(nds, address, thumb);
-		j->once.count = 1;
-		j->once.first = 0;
-		j->once.entry = NULL;
-		return &j->once;
+		return once(nds, c, address, thumb);
 	}
 	// Out of blocks, code memory or link table: start again with nothing compiled.
 	if (c->blockCount == MAX_BLOCKS || c->poolUsed + MAX_INSTS > MAX_POOL || (j->compiles && (j->codeNext + BLOCK_ROOM > j->codeEnd || c->linksUsed > (1u << TABLE_BITS) / 2))) {
@@ -668,6 +692,11 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 		}
 		bool const thumb = cpu->cpsr & PSR_T;
 		uint32_t const address = (cpu->r[15] - (thumb ? 2 : 4)) & ~(thumb ? 1u : 3u);
+		if (j->uncached) {
+			runBlock(nds, c, cpu, once(nds, c, address, thumb), &j->onceInst);
+			looping = NULL;
+			continue;
+		}
 		// A compiled block's entry where the indirect jumps find it (kept to valid blocks alone)
 		// saves walking the table.
 		const struct JitEntry* const fast = &c->entries[slot(address | thumb)];

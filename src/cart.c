@@ -307,6 +307,17 @@ static bool headerFits(const uint8_t* rom, uint32_t size) {
 	    && read32(rom + 0x23C) <= DSI_SAVE_MOST;
 }
 
+// A DS can't read a card's DSi area: an image dumped on one has the same 1000h bytes over and over
+// there, and a trimmed one ends before it.
+bool cartDsiPartMissing(const uint8_t* rom, uint32_t size) {
+	enum { BLOCK = 0x1000 };
+	if (size < BLOCK || !inside(rom, size, 0x1C0, 0x1CC) || !inside(rom, size, 0x1D0, 0x1DC)) {
+		return true;
+	}
+	uint32_t const at = read32(rom + 0x1C0), length = read32(rom + 0x1CC);
+	return length > BLOCK && !memcmp(rom + at, rom + at + BLOCK, length - BLOCK);
+}
+
 bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	if (!headerFits(rom, size)) {
 		return false;

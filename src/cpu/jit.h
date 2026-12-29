@@ -62,6 +62,8 @@ void jitDestroy(struct NDS*);
 void jitFlush(struct NDS*);
 // After a write to CP15 or WRAMCNT: flushes when the TCMs or shared WRAM moved.
 void jitMemoryChanged(struct NDS*);
+// At the start of a frame: what jitMemoryChanged put off.
+void jitFrame(struct NDS*);
 void jitRun(struct NDS*, int cpu, int64_t until);
 // Whether the CPU running in Fast mode has to leave compiled code for the run loop: it halted, or an
 // interrupt it takes is pending. Checked after the instructions compiled code hands to the

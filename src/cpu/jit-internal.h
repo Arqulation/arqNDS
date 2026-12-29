@@ -162,6 +162,10 @@ struct Jit {
 	uint32_t dtcmFirst, dtcmCount;
 	// The memory map the blocks and tables were made for.
 	uint32_t map[9];
+	// The flushes for a changed map this frame. Past MAP_CHANGES the map isn't followed until the next
+	// frame: both cores run an instruction at a time, keeping nothing.
+	int mapChanges;
+	bool uncached;
 	struct JitCore core[2];
 	struct PageBlocks pages[CODE_ALL_PAGES];
 	// A block of one instruction, for code that isn't kept (VRAM, I/O).

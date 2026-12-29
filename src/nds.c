@@ -73,7 +73,7 @@ struct NDS* ndsCreate(void) {
 	nds->vram = calloc(1, SIZE_VRAM);
 	nds->screenTop = calloc(2 * NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
 	nds->screenBottom = calloc(2 * NDS_WIDTH * NDS_HEIGHT, sizeof(uint32_t));
-	nds->cp15.cachable = calloc(1, 1 << 20);
+	nds->cp15.cachable = calloc(1, CP15_CACHABLE_SIZE);
 	nds->gpu3d = gpu3dCreate();
 	nds->spu = spuCreate();
 	nds->decoded9 = ndsDecodeSlots();
@@ -751,6 +751,9 @@ void ndsRunFrame(struct NDS* nds) {
 	nds->frameDone = false;
 	nds->audioCount = 0;
 	nds->micStart = nds->now;
+	if (nds->jit) {
+		jitFrame(nds);
+	}
 	while (!nds->frameDone) {
 		int64_t target = nds->now + (nds->jit ? nds->fastSlice : SLICE);
 		if (nds->nextEvent < target) {

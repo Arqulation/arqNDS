@@ -53,6 +53,69 @@ static void storeSized(uint8_t* p, uint32_t value, int size) {
 
 // CP15.
 
+// What Cp15.cachable is for: its table, then this. The table is filled once it has been asked for
+// CACHABLE_ASKED times since the protection unit changed, and until then each answer comes from the
+// regions: filling a megabyte at every change would take most of the time of code that makes many.
+enum { CACHABLE_KEY = 11, CACHABLE_ASKED = 256 };
+struct CachableMade {
+	uint32_t key[CACHABLE_KEY];
+	int asked;
+	bool built;
+};
+_Static_assert(sizeof(struct CachableMade) <= CP15_CACHABLE_SIZE - (1 << 20), "room after the table");
+
+static inline struct CachableMade* cachableMade(const struct Cp15* c) {
+	return (struct CachableMade*) (void*) (c->cachable + (1 << 20));
+}
+
+// A region's 4K pages, from first up to end, and what is cachable there; false when it's off.
+static bool cachableRegion(const struct Cp15* c, int r, uint32_t* first, uint32_t* end, uint8_t* flags) {
+	uint32_t const v = c->region[r];
+	if (!(v & 1)) {
+		return false;
+	}
+	uint64_t size = 2ull << ((v >> 1) & 0x1F);
+	if (size < 0x1000) {
+		size = 0x1000;
+	}
+	uint64_t const base = (v & 0xFFFFF000) & ~(size - 1);
+	*first = (uint32_t) (base >> 12);
+	*end = (uint32_t) ((base + size) >> 12);
+	*flags = (uint8_t) (((c->codeCachable >> r) & 1) | (((c->dataCachable >> r) & 1) << 1));
+	return true;
+}
+
+static __attribute__((noinline)) uint8_t cachableAsk(const struct Cp15* c, uint32_t page) {
+	struct CachableMade* const m = cachableMade(c);
+	uint32_t first, end;
+	uint8_t flags;
+	if (++m->asked > CACHABLE_ASKED) {
+		memset(c->cachable, 0, 1 << 20);
+		for (int r = 0; (c->control & 1) && r < 8; ++r) {
+			if (cachableRegion(c, r, &first, &end, &flags)) {
+				end = end < (1u << 20) ? end : 1u << 20;
+				if (first < end) {
+					memset(c->cachable + first, flags, end - first);
+				}
+			}
+		}
+		m->built = true;
+		return c->cachable[page];
+	}
+	for (int r = 7; (c->control & 1) && r >= 0; --r) {
+		if (cachableRegion(c, r, &first, &end, &flags) && page >= first && page < end) {
+			return flags;
+		}
+	}
+	return 0;
+}
+
+// Whether code (bit 0) and data (bit 1) are cachable at an address: by the highest numbered region
+// that holds it, when the protection unit is on.
+static inline uint8_t cachableAt(const struct Cp15* c, uint32_t address) {
+	return cachableMade(c)->built ? c->cachable[address >> 12] : cachableAsk(c, address >> 12);
+}
+
 static void cp15Update(struct NDS* nds) {
 	struct Cp15* c = &nds->cp15;
 	uint32_t const dsize = 512u << ((c->dtcmSetting >> 1) & 0x1F);
@@ -67,27 +130,13 @@ static void cp15Update(struct NDS* nds) {
 	if (nds->jit) {
 		jitMemoryChanged(nds);
 	}
-	// Per 4K page: bit 0 code cachable, bit 1 data cachable, by the highest numbered region that
-	// holds it (when the protection unit is on).
-	memset(c->cachable, 0, 1 << 20);
-	if (!(c->control & 1)) {
-		return;
-	}
-	for (int r = 0; r < 8; ++r) {
-		uint32_t v = c->region[r];
-		if (!(v & 1)) {
-			continue;
-		}
-		int shift = (int) ((v >> 1) & 0x1F);
-		uint64_t size = 2ull << shift;
-		if (size < 0x1000) {
-			size = 0x1000;
-		}
-		uint64_t base = (v & 0xFFFFF000) & ~(size - 1);
-		uint8_t flags = (uint8_t) (((c->codeCachable >> r) & 1) | (((c->dataCachable >> r) & 1) << 1));
-		for (uint64_t page = base >> 12; page < ((base + size) >> 12) && page < (1u << 20); ++page) {
-			c->cachable[page] = flags;
-		}
+	struct CachableMade* const m = cachableMade(c);
+	uint32_t key[CACHABLE_KEY] = { c->control & 1, c->dataCachable, c->codeCachable };
+	memcpy(key + 3, c->region, sizeof(c->region));
+	if (memcmp(key, m->key, sizeof(key))) {
+		memcpy(m->key, key, sizeof(key));
+		m->built = false;
+		m->asked = 0;
 	}
 }
 
@@ -577,7 +626,7 @@ static uint32_t fetch(struct NDS* nds, uint32_t address, bool thumb) {
 	int cost;
 	if (c->itcmOn && address < c->itcmEnd) {
 		cost = core(nds, 1);
-	} else if ((c->control & (1u << 12)) && (c->cachable[address >> 12] & 1)) {
+	} else if ((c->control & (1u << 12)) && (cachableAt(c, address) & 1)) {
 		cost = icacheHit(c, address) ? core(nds, 1) : ((address >> 24) == 0x02 ? 46 : 22);
 	} else {
 		cost = codeCycles[region(address)];
@@ -610,7 +659,7 @@ static int dataCost(struct NDS* nds, uint32_t address, int size, bool seq, bool 
 	if (c->itcmOn && address < c->itcmEnd) {
 		return core(nds, 1);
 	}
-	if ((c->control & (1u << 2)) && (c->cachable[address >> 12] & 2)) {
+	if ((c->control & (1u << 2)) && (cachableAt(c, address) & 2)) {
 		if (dcacheHit(c, address, !write)) {
 			return 0;
 		}
@@ -869,7 +918,7 @@ static uint32_t jitCode(struct NDS* nds, uint32_t address, bool thumb) {
 static int jitCodeCost(struct NDS* nds, uint32_t address, bool thumb) {
 	(void) thumb;
 	struct Cp15* c = &nds->cp15;
-	if ((c->itcmOn && address < c->itcmEnd) || ((c->control & (1u << 12)) && (c->cachable[address >> 12] & 1))) {
+	if ((c->itcmOn && address < c->itcmEnd) || ((c->control & (1u << 12)) && (cachableAt(c, address) & 1))) {
 		return 1;
 	}
 	return codeCycles[region(address)];
