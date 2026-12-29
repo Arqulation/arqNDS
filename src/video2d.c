@@ -743,10 +743,16 @@ static void affineDraw(struct NDS* nds, bool b, struct Engine2D* e, int bg, int 
 		const uint8_t* const map = bgVramRun(nds, b, screenBase, tiles * tiles * (ext ? 2 : 1));
 		const uint8_t* const chars = bgVramRun(nds, b, charBase, ext ? 0x10000 : 0x4000);
 		if (map && chars) {
-			for (int px = 0; px < 256; ++px) {
-				int sx = mh == 1 ? px : px - px % mh;
-				int32_t cx = e->bgxNow[i] + pa * sx;
-				int32_t cy = e->bgyNow[i] + pc * sx;
+			// The tile of the pixel before is kept: its texels, its flips and its palette.
+			unsigned last = ~0u, flip = 0;
+			const uint8_t* texels = NULL;
+			uint32_t palette = 0;
+			int32_t cx = e->bgxNow[i], cy = e->bgyNow[i];
+			for (int px = 0; px < 256; ++px, cx += pa, cy += pc) {
+				if (mh != 1 && px % mh) {
+					out[px] = out[px - 1];
+					continue;
+				}
 				int32_t ix = cx >> 8, iy = cy >> 8;
 				if (wrap) {
 					ix &= (int32_t) width - 1;
@@ -757,15 +763,19 @@ static void affineDraw(struct NDS* nds, bool b, struct Engine2D* e, int bg, int 
 				}
 				unsigned const ux = (unsigned) ix, uy = (unsigned) iy;
 				unsigned const at = (uy >> 3) * tiles + (ux >> 3);
-				if (!ext) {
-					uint8_t const index = chars[map[at] * 64u + (uy & 7) * 8 + (ux & 7)];
-					out[px] = index ? PX_OPAQUE | paletteRgb(nds, b, false, index) : 0;
-					continue;
+				if (at != last) {
+					last = at;
+					if (ext) {
+						uint16_t const entry = read16(map + at * 2);
+						texels = chars + (entry & 0x3FFu) * 64;
+						flip = (entry & 0x400 ? 7u : 0) | (entry & 0x800 ? 0x38u : 0);
+						palette = entry >> 12;
+					} else {
+						texels = chars + map[at] * 64u;
+					}
 				}
-				uint16_t const entry = read16(map + at * 2);
-				unsigned const tx = (ux & 7) ^ (entry & 0x400 ? 7 : 0), ty = (uy & 7) ^ (entry & 0x800 ? 7 : 0);
-				uint8_t const index = chars[(entry & 0x3FFu) * 64 + ty * 8 + tx];
-				out[px] = index ? paletteColor(nds, b, index, entry >> 12, extended, slot) : 0;
+				uint8_t const index = texels[((uy & 7) * 8 + (ux & 7)) ^ flip];
+				out[px] = !index ? 0 : ext ? paletteColor(nds, b, index, palette, extended, slot) : PX_OPAQUE | paletteRgb(nds, b, false, index);
 			}
 			return;
 		}
@@ -921,6 +931,20 @@ static void bitmapObjRow(struct Line* l, const uint8_t* row, int first, bool fli
 	}
 }
 
+// Whether any of four OBJs may reach the line: shown, and no further above it than the tallest OBJ
+// of its kind, 64 lines or 128 doubled.
+static bool objectsNear(const uint8_t* oam, int line) {
+	uint32_t words[4];
+	for (int i = 0; i < 4; ++i) {
+		memcpy(&words[i], oam + i * 8, 4);
+	}
+	u32x4 const a = load4(words);
+	u32x4 const kind = a & 0x300;
+	u32x4 const below = ((uint32_t) line - a) & 0xFF;
+	u32x4 const near = (u32x4) (below < 64) | ((u32x4) (kind == 0x300) & (u32x4) (below < 128));
+	return any4(near & (u32x4) (kind != 0x200));
+}
+
 static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struct Line* l) {
 	memset(l->obj, 0, sizeof(l->obj));
 	memset(l->objPriority, 4, sizeof(l->objPriority));
@@ -943,6 +967,10 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 	int const omh = (e->mosaic >> 8) & 0xF;
 	int const omv = (e->mosaic >> 12) & 0xF;
 	for (int n = 0; n < 128; ++n) {
+		if (!(n & 3) && !objectsNear(oam + n * 8, line)) {
+			n += 3;
+			continue;
+		}
 		const uint8_t* o = oam + n * 8;
 		uint16_t a0 = read16(o);
 		bool affine = a0 & 0x100;
@@ -1005,13 +1033,20 @@ static void objects(struct NDS* nds, bool b, struct Engine2D* e, int line, struc
 					offset = (t & 0x3FF) * 32;
 				}
 				const uint8_t* row = objVram(nds, b, offset + (uint32_t) (ty & 7) * (color256 ? 8 : 4));
+				uint32_t texels[2] = { 0, 0 };
+				if (row) {
+					memcpy(texels, row, color256 ? 8 : 4);
+				}
+				if (!(texels[0] | texels[1])) {
+					continue;
+				}
 				for (int k = 0; k < 8; ++k) {
 					int const tx = col * 8 + k;
 					int const sx = x + (hflip ? w - 1 - tx : tx);
 					if (sx < 0 || sx >= 256) {
 						continue;
 					}
-					unsigned const index = !row ? 0 : color256 ? row[k] : (unsigned) (row[k / 2] >> ((k & 1) * 4)) & 0xF;
+					unsigned const index = color256 ? row[k] : (unsigned) (row[k / 2] >> ((k & 1) * 4)) & 0xF;
 					if (!index) {
 						continue;
 					}
@@ -1364,6 +1399,128 @@ static void affineEdge(bool b, int line, const struct Line* l, int x, uint8_t wi
 	*source = 1u << 31 | 1u << 16 | (layer == 4 ? 1u << 17 | ((edge & 0xFF) - 1) : (uint32_t) (layer - 2) << 30) | fa << 19 | fb << 24;
 }
 
+// What compose has worked out for a line.
+struct Mix {
+	bool b;
+	int line;
+	const struct Line* l;
+	const uint8_t* win;
+	uint32_t backdrop;
+	const int8_t* layerOf;
+	const uint8_t* priorityOf;
+	int candidates;
+	const uint32_t* target1;
+	const uint32_t* target2;
+	int (*order)[4];
+	const int* count;
+	bool objOn;
+	int effect;
+	uint32_t eva, evb, evy;
+};
+
+// The line's layers over each other, with their effects. Built once for each kind of line, so that
+// one without windows or OBJs spends nothing on them.
+static inline __attribute__((always_inline)) void mix(const struct Mix* m, uint32_t* out, uint32_t* info, uint32_t* source, bool windows, bool objs) {
+	bool const b = m->b, objOn = m->objOn;
+	int const line = m->line, candidates = m->candidates, effect = m->effect;
+	const struct Line* const l = m->l;
+	const uint8_t* const win = m->win;
+	const int8_t* const layerOf = m->layerOf;
+	const uint8_t* const priorityOf = m->priorityOf;
+	const uint32_t* const target1 = m->target1;
+	const uint32_t* const target2 = m->target2;
+	int (*const order)[4] = m->order;
+	const int* const count = m->count;
+	uint32_t const backdrop = m->backdrop, eva = m->eva, evb = m->evb, evy = m->evy;
+	u32x4 const zero = { 0, 0, 0, 0 };
+	for (int x = 0; x < 256; x += 4) {
+		u32x4 const w = windows ? widen4(win + x) : zero + 0x3F;
+		// The top two layers: by priority, OBJ before BGs and lower BGs first at equal priority.
+		u32x4 top = zero + backdrop, second = top;
+		u32x4 topLayer = zero + 5;
+		// Whether the top layer is a 1st target and the second a 2nd target (BLDCNT), starting with
+		// the backdrop.
+		u32x4 topTarget = zero + target1[5], secondTarget = zero + target2[5];
+		u32x4 found0 = zero, found1 = zero;
+		u32x4 const obj = objs ? load4(l->obj + x) : zero;
+		u32x4 const objPriority = objs ? widen4(l->objPriority + x) : zero;
+		u32x4 const objShown = objs && objOn ? anySet(w, 0x10) & anySet(obj, (uint32_t) PX_OPAQUE) : zero;
+		// The layers below the second don't show: once all four pixels have both, the rest are
+		// left out.
+		for (int k = 0; k < candidates; ++k) {
+			uint32_t const layer = (uint32_t) layerOf[k];
+			u32x4 candidate, there;
+			if (objs && layer == 4) {
+				candidate = obj;
+				there = objShown & equal(objPriority, priorityOf[k]);
+			} else {
+				candidate = load4(l->bg[layer] + x);
+				there = (windows ? anySet(w, 1u << layer) : ~zero) & anySet(candidate, (uint32_t) PX_OPAQUE);
+			}
+			u32x4 const asTop = there & ~found0;
+			u32x4 const asSecond = there & found0 & ~found1;
+			second = pick(asSecond, candidate, second);
+			secondTarget = pick(asSecond, zero + target2[layer], secondTarget);
+			top = pick(asTop, candidate, top);
+			topLayer = pick(asTop, zero + layer, topLayer);
+			topTarget = pick(asTop, zero + target1[layer], topTarget);
+			found1 |= asSecond;
+			found0 |= asTop;
+			if (k && all4(found1)) {
+				break;
+			}
+		}
+		u32x4 const effects = windows ? anySet(w, 0x20) : ~zero;
+		// Semi-transparent and bitmap OBJs blend whatever the effect selected.
+		u32x4 const objBlend = !objs ? zero : effects & equal(topLayer, 4) & anySet(top, (uint32_t) (PX_SEMI | PX_BITMAP)) & secondTarget;
+		// 3D over a 2nd target blends by its own alpha, EVA=A/2 and EVB=16-A/2 (GBATEK "DS 3D Final
+		// 2D Output", which gives this as probable).
+		u32x4 const blend3d = effects & ~objBlend & anySet(top, (uint32_t) PX_3D) & secondTarget;
+		u32x4 const special = effects & ~objBlend & ~blend3d & topTarget;
+		u32x4 const bitmap = objBlend & anySet(top, (uint32_t) PX_BITMAP);
+		u32x4 fa = zero + eva, fb = zero + evb;
+		fa = pick(bitmap, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0xF) + 1, fa);
+		fa = pick(blend3d, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0x1F) >> 1, fa);
+		fb = pick(bitmap | blend3d, 16 - fa, fb);
+		u32x4 color = top & (uint32_t) PX_RGB;
+		u32x4 const blended = objBlend | blend3d | (effect == 1 ? special & secondTarget : zero);
+		if (any4(blended)) {
+			color = pick(blended, blend4(top, second, fa, fb), color);
+		}
+		if (effect >= 2) {
+			color = pick(special, brighten4(top, evy, effect == 2), color);
+		}
+		store4(out + x, color);
+		if (info) {
+			// The 3D on top, or a captured texel: how it goes, and what is below it.
+			u32x4 const on3d = anySet(top, (uint32_t) PX_3D);
+			u32x4 const onCaptured = anySet(top, (uint32_t) PX_CAPTURED) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4));
+			u32x4 const onAffine = anySet(top, (uint32_t) PX_AFFINE) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4)) & ~onCaptured;
+			u32x4 op = zero + 1;
+			if (effect >= 2) {
+				op = pick(special, zero + (effect == 2 ? 3u : 4u), op);
+			}
+			op = pick(blend3d, zero + 2, op);
+			// A captured texel blended over the layer below (a bitmap OBJ by its alpha) by fa and fb.
+			op = pick((onCaptured | onAffine) & blended, zero + 5, op);
+			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & (on3d | onCaptured | onAffine);
+			store4(info + x, word);
+			for (int i = 0; i < 4; ++i) {
+				uint32_t const from = !onCaptured[i] ? 0 : topLayer[i] == 4 ? l->objSource[x + i] : l->bgSource[topLayer[i] - 2][x + i];
+				source[x + i] = onCaptured[i] ? from | fa[i] << 19 | fb[i] << 24
+				              : onAffine[i]  ? 1u << 31 | (topLayer[i] == 4 ? l->objSource[x + i] : (topLayer[i] - 2) << 30) | fa[i] << 19 | fb[i] << 24
+				                             : 0;
+				// Next to a turned or scaled layer, over anything but the 3D, a capture or an OBJ.
+				bool const overAffine = onAffine[i] && topLayer[i] != 4;
+				if ((!word[i] || overAffine) && topLayer[i] != 4) {
+					affineEdge(b, line, l, x + i, win[x + i], order, count, objOn, topLayer[i], top[i], effect, eva, evb, target1, target2,
+					           overAffine && op[i] == 1, info + x + i, source + x + i);
+				}
+			}
+		}
+	}
+}
+
 static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint32_t* out, struct Line* l, uint32_t* info, uint32_t* source) {
 	layers(nds, b, e, line, l);
 	uint32_t const dispcnt = e->dispcnt;
@@ -1430,91 +1587,14 @@ static void compose(struct NDS* nds, bool b, struct Engine2D* e, int line, uint3
 		}
 		return;
 	}
-	for (int x = 0; x < 256; x += 4) {
-		u32x4 const w = widen4(win + x);
-		// The top two layers: by priority, OBJ before BGs and lower BGs first at equal priority.
-		u32x4 top = zero + backdrop, second = top;
-		u32x4 topLayer = zero + 5;
-		// Whether the top layer is a 1st target and the second a 2nd target (BLDCNT), starting with
-		// the backdrop.
-		u32x4 topTarget = zero + target1[5], secondTarget = zero + target2[5];
-		u32x4 found0 = zero, found1 = zero;
-		u32x4 const obj = load4(l->obj + x);
-		u32x4 const objPriority = widen4(l->objPriority + x);
-		u32x4 const objShown = objOn ? anySet(w, 0x10) & anySet(obj, (uint32_t) PX_OPAQUE) : zero;
-		// The layers below the second don't show: once all four pixels have both, the rest are
-		// left out.
-		for (int k = 0; k < candidates; ++k) {
-			uint32_t const layer = (uint32_t) layerOf[k];
-			u32x4 candidate, there;
-			if (layer == 4) {
-				candidate = obj;
-				there = objShown & equal(objPriority, priorityOf[k]);
-			} else {
-				candidate = load4(l->bg[layer] + x);
-				there = anySet(w, 1u << layer) & anySet(candidate, (uint32_t) PX_OPAQUE);
-			}
-			u32x4 const asTop = there & ~found0;
-			u32x4 const asSecond = there & found0 & ~found1;
-			second = pick(asSecond, candidate, second);
-			secondTarget = pick(asSecond, zero + target2[layer], secondTarget);
-			top = pick(asTop, candidate, top);
-			topLayer = pick(asTop, zero + layer, topLayer);
-			topTarget = pick(asTop, zero + target1[layer], topTarget);
-			found1 |= asSecond;
-			found0 |= asTop;
-			if (k && all4(found1)) {
-				break;
-			}
-		}
-		u32x4 const effects = anySet(w, 0x20);
-		// Semi-transparent and bitmap OBJs blend whatever the effect selected.
-		u32x4 const objBlend = effects & equal(topLayer, 4) & anySet(top, (uint32_t) (PX_SEMI | PX_BITMAP)) & secondTarget;
-		// 3D over a 2nd target blends by its own alpha, EVA=A/2 and EVB=16-A/2 (GBATEK "DS 3D Final
-		// 2D Output", which gives this as probable).
-		u32x4 const blend3d = effects & ~objBlend & anySet(top, (uint32_t) PX_3D) & secondTarget;
-		u32x4 const special = effects & ~objBlend & ~blend3d & topTarget;
-		u32x4 const bitmap = objBlend & anySet(top, (uint32_t) PX_BITMAP);
-		u32x4 fa = zero + eva, fb = zero + evb;
-		fa = pick(bitmap, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0xF) + 1, fa);
-		fa = pick(blend3d, ((top >> (uint32_t) PX_ALPHA_SHIFT) & 0x1F) >> 1, fa);
-		fb = pick(bitmap | blend3d, 16 - fa, fb);
-		u32x4 color = top & (uint32_t) PX_RGB;
-		u32x4 const blended = objBlend | blend3d | (effect == 1 ? special & secondTarget : zero);
-		if (any4(blended)) {
-			color = pick(blended, blend4(top, second, fa, fb), color);
-		}
-		if (effect >= 2) {
-			color = pick(special, brighten4(top, evy, effect == 2), color);
-		}
-		store4(out + x, color);
-		if (info) {
-			// The 3D on top, or a captured texel: how it goes, and what is below it.
-			u32x4 const on3d = anySet(top, (uint32_t) PX_3D);
-			u32x4 const onCaptured = anySet(top, (uint32_t) PX_CAPTURED) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4));
-			u32x4 const onAffine = anySet(top, (uint32_t) PX_AFFINE) & (equal(topLayer, 2) | equal(topLayer, 3) | equal(topLayer, 4)) & ~onCaptured;
-			u32x4 op = zero + 1;
-			if (effect >= 2) {
-				op = pick(special, zero + (effect == 2 ? 3u : 4u), op);
-			}
-			op = pick(blend3d, zero + 2, op);
-			// A captured texel blended over the layer below (a bitmap OBJ by its alpha) by fa and fb.
-			op = pick((onCaptured | onAffine) & blended, zero + 5, op);
-			u32x4 const word = (op << 18 | (second & (uint32_t) PX_RGB)) & (on3d | onCaptured | onAffine);
-			store4(info + x, word);
-			for (int i = 0; i < 4; ++i) {
-				uint32_t const from = !onCaptured[i] ? 0 : topLayer[i] == 4 ? l->objSource[x + i] : l->bgSource[topLayer[i] - 2][x + i];
-				source[x + i] = onCaptured[i] ? from | fa[i] << 19 | fb[i] << 24
-				              : onAffine[i]  ? 1u << 31 | (topLayer[i] == 4 ? l->objSource[x + i] : (topLayer[i] - 2) << 30) | fa[i] << 19 | fb[i] << 24
-				                             : 0;
-				// Next to a turned or scaled layer, over anything but the 3D, a capture or an OBJ.
-				bool const overAffine = onAffine[i] && topLayer[i] != 4;
-				if ((!word[i] || overAffine) && topLayer[i] != 4) {
-					affineEdge(b, line, l, x + i, win[x + i], order, count, objOn, topLayer[i], top[i], effect, eva, evb, target1, target2,
-					           overAffine && op[i] == 1, info + x + i, source + x + i);
-				}
-			}
-		}
+	struct Mix const m = { b, line, l, win, backdrop, layerOf, priorityOf, candidates, target1, target2, order, count, objOn, effect, eva, evb, evy };
+	bool const windows = dispcnt & 0xE000, objs = objOn && l->objPriorities;
+	if (info) {
+		mix(&m, out, info, source, true, true);
+	} else if (windows) {
+		objs ? mix(&m, out, NULL, NULL, true, true) : mix(&m, out, NULL, NULL, true, false);
+	} else {
+		objs ? mix(&m, out, NULL, NULL, false, true) : mix(&m, out, NULL, NULL, false, false);
 	}
 }
 
