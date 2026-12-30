@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -472,6 +473,47 @@ static void kind(const struct Polygon* p, uint16_t d3, bool* line, bool* small) 
 	*small = !*line && ((!p->translucent && !wire && !(d3 & 0x30)) || (p->translucent && !(d3 & 8)));
 }
 
+// The Fast mode's part of "small": a polygon that keeps its lower edge draws its last line too, but the GPU's
+// rasterizer leaves it out. Between polygons the next one covers it; on the screen's last line nothing does,
+// and the rear plane showed there. So the corners on that line go one further down their sides, with all
+// that's taken across the polygon (each is linear on the screen) carried on as it was.
+static void lowerEdge(const struct Polygon* p, struct Point* points) {
+	int const n = p->count;
+	struct Point moved[10];
+	for (int k = 0; k < n; ++k) {
+		const struct Vertex* v = &p->v[k];
+		moved[k] = points[k];
+		if (v->sy != HEIGHT - 1) {
+			continue;
+		}
+		int const before = k ? k - 1 : n - 1, after = k + 1 < n ? k + 1 : 0;
+		bool const beforeAbove = p->v[before].sy < v->sy, afterAbove = p->v[after].sy < v->sy;
+		if (beforeAbove && afterAbove) {
+			continue;  // a point, with no edge along the line
+		}
+		int32_t x = v->sx;
+		if (beforeAbove || afterAbove) {
+			int const from = beforeAbove ? before : after;
+			float const step = 1.0f / (float) (v->sy - p->v[from].sy);
+			const struct Point* a = &points[from];
+			struct Point* to = &moved[k];
+			float const iw = to->iw + (to->iw - a->iw) * step;
+			if (iw > 0) {
+				to->depth += (to->depth - a->depth) * step;
+				to->iw = iw;
+				to->r += (to->r - a->r) * step;
+				to->g += (to->g - a->g) * step;
+				to->b += (to->b - a->b) * step;
+				to->s += (to->s - a->s) * step;
+				to->t += (to->t - a->t) * step;
+				x += (int32_t) lrintf((float) (v->sx - p->v[from].sx) * step);
+			}
+		}
+		moved[k].position = ((uint32_t) x & 0xFFFF) | (uint32_t) HEIGHT << 16;
+	}
+	memcpy(points, moved, (size_t) n * sizeof(*points));
+}
+
 // The scene's polygons for lines.frag (fast.vert in the Fast mode), with their textures in the atlas, and the list
 // of lines they cover. Returns the number of lines, -1 when the atlas has no room for the frame's
 // textures, or -2 when the data texture has none; *bytes is the size of it all in whole rows of the
@@ -551,6 +593,9 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 			bool const wire = ((p->attr >> 16) & 31) == 0;
 			if (n < 3 || line || wire || ((p->attr >> 4) & 3) == 3 || maxX < 0 || minX >= WIDTH) {
 				continue;
+			}
+			if (!small && p->maxY == HEIGHT - 1) {
+				lowerEdge(p, point - n);
 			}
 			bool const blended = p->translucent && (d3 & 8);
 			int const fk = (blended ? FAST_TRANSLUCENT : 0) | (!p->translucent || (p->attr & (1u << 11)) ? FAST_DEPTH_WRITE : 0) |
