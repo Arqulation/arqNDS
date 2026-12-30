@@ -2410,6 +2410,20 @@ static inline i32x2 toInt2(f64x2 v) {
 #endif
 }
 
+// A color or texture coordinate about to be truncated, moved a little away from 0 first: a whole
+// number that the division leaves just short of itself is that number (polygon.glsl's truncated).
+static inline f64x2 nudged2(f64x2 v) {
+	i64x2 const sign = { INT64_MIN, INT64_MIN };
+	f64x2 const by = { 1.0 / 512, 1.0 / 512 };
+	return v + (f64x2) (((i64x2) v & sign) | (i64x2) by);
+}
+
+#if defined(__arm__)
+static inline double nudged(double v) {
+	return v + (v < 0 ? -1.0 / 512 : 1.0 / 512);
+}
+#endif
+
 static inline i32x4 pick4(i32x4 mask, i32x4 a, i32x4 b) {
 	return (a & mask) | (b & ~mask);
 }
@@ -2953,13 +2967,13 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			int const pairs = (drawn + 1) & ~1;
 			for (int k = 0; byW && k < pairs; ++k) {
 				double const f = fs[at[k]];
-				int32_t const r = (int32_t) ((lr + sr * f) * w);
+				int32_t const r = (int32_t) nudged((lr + sr * f) * w);
 				vrs[k] = r;
-				vgs[k] = sameG ? r : (int32_t) ((lg + sg * f) * w);
-				vbs[k] = sameB ? r : (int32_t) ((lb + sb * f) * w);
+				vgs[k] = sameG ? r : (int32_t) nudged((lg + sg * f) * w);
+				vbs[k] = sameB ? r : (int32_t) nudged((lb + sb * f) * w);
 				if (textured) {
-					tss[k] = (int32_t) ((ls + ss * f) * w) >> 4;
-					tts[k] = (int32_t) ((lt + st * f) * w) >> 4;
+					tss[k] = (int32_t) nudged((ls + ss * f) * w) >> 4;
+					tts[k] = (int32_t) nudged((lt + st * f) * w) >> 4;
 				}
 			}
 			// The next pixel's 1/W (and its reciprocal where fused) starts a pixel ahead, so an
@@ -2980,13 +2994,13 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 					yNext = fused ? 1 / iwNext : 0;
 				}
 				// Colors are in 0-63.
-				int32_t const r = (int32_t) quotient1(lr + sr * f, iw, y, fused);
+				int32_t const r = (int32_t) nudged(quotient1(lr + sr * f, iw, y, fused));
 				vrs[k] = r;
-				vgs[k] = sameG ? r : (int32_t) quotient1(lg + sg * f, iw, y, fused);
-				vbs[k] = sameB ? r : (int32_t) quotient1(lb + sb * f, iw, y, fused);
+				vgs[k] = sameG ? r : (int32_t) nudged(quotient1(lg + sg * f, iw, y, fused));
+				vbs[k] = sameB ? r : (int32_t) nudged(quotient1(lb + sb * f, iw, y, fused));
 				if (textured) {
-					tss[k] = (int32_t) quotient1(ls + ss * f, iw, y, fused) >> 4;
-					tts[k] = (int32_t) quotient1(lt + st * f, iw, y, fused) >> 4;
+					tss[k] = (int32_t) nudged(quotient1(ls + ss * f, iw, y, fused)) >> 4;
+					tts[k] = (int32_t) nudged(quotient1(lt + st * f, iw, y, fused)) >> 4;
 				}
 			}
 		}
@@ -3008,15 +3022,15 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				} else {
 					f = (f64x2) { fs[at[k]], fs[at[k + 1]] };
 				}
-				i32x2 const r = toInt2((lr + sr2 * f) * wv);
-				i32x2 const gg = sameG ? r : toInt2((lg + sg2 * f) * wv);
-				i32x2 const bb = sameB ? r : toInt2((lb + sb2 * f) * wv);
+				i32x2 const r = toInt2(nudged2((lr + sr2 * f) * wv));
+				i32x2 const gg = sameG ? r : toInt2(nudged2((lg + sg2 * f) * wv));
+				i32x2 const bb = sameB ? r : toInt2(nudged2((lb + sb2 * f) * wv));
 				memcpy(&vrs[k], &r, sizeof(r));
 				memcpy(&vgs[k], &gg, sizeof(gg));
 				memcpy(&vbs[k], &bb, sizeof(bb));
 				if (textured) {
-					i32x2 const ts = __builtin_convertvector((ls + ss2 * f) * wv, i32x2) >> 4;
-					i32x2 const tt = __builtin_convertvector((lt + st2 * f) * wv, i32x2) >> 4;
+					i32x2 const ts = toInt2(nudged2((ls + ss2 * f) * wv)) >> 4;
+					i32x2 const tt = toInt2(nudged2((lt + st2 * f) * wv)) >> 4;
 					memcpy(&tss[k], &ts, sizeof(ts));
 					memcpy(&tts[k], &tt, sizeof(tt));
 				}
@@ -3048,15 +3062,15 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				f64x2 const per = recip2(iw);
 #endif
 				// Colors are in 0-63.
-				i32x2 const r = toInt2(quotient2(lr + sr2 * f, iw, per));
-				i32x2 const gg = sameG ? r : toInt2(quotient2(lg + sg2 * f, iw, per));
-				i32x2 const bb = sameB ? r : toInt2(quotient2(lb + sb2 * f, iw, per));
+				i32x2 const r = toInt2(nudged2(quotient2(lr + sr2 * f, iw, per)));
+				i32x2 const gg = sameG ? r : toInt2(nudged2(quotient2(lg + sg2 * f, iw, per)));
+				i32x2 const bb = sameB ? r : toInt2(nudged2(quotient2(lb + sb2 * f, iw, per)));
 				memcpy(&vrs[k], &r, sizeof(r));
 				memcpy(&vgs[k], &gg, sizeof(gg));
 				memcpy(&vbs[k], &bb, sizeof(bb));
 				if (textured) {
-					i32x2 const ts = __builtin_convertvector(quotient2(ls + ss2 * f, iw, per), i32x2) >> 4;
-					i32x2 const tt = __builtin_convertvector(quotient2(lt + st2 * f, iw, per), i32x2) >> 4;
+					i32x2 const ts = toInt2(nudged2(quotient2(ls + ss2 * f, iw, per))) >> 4;
+					i32x2 const tt = toInt2(nudged2(quotient2(lt + st2 * f, iw, per))) >> 4;
 					memcpy(&tss[k], &ts, sizeof(ts));
 					memcpy(&tts[k], &tt, sizeof(tt));
 				}
