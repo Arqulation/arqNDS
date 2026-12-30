@@ -18,6 +18,9 @@ enum {
 	MAX_INSTS = 64,
 	MAX_BLOCKS = 1 << 16,
 	MAX_POOL = 1 << 20,
+	// The block interpreter's operations, and how many an instruction can take.
+	MAX_PLAIN = 2 * MAX_POOL,
+	PLAIN_EACH = 5,
 	// The code memory, the backend's shared routines first and blocks after them. A block takes at
 	// most BLOCK_ROOM; with less left, the code memory is emptied. 32 MiB on a 32-bit host, as far
 	// as a 32-bit ARM branch reaches.
@@ -30,6 +33,17 @@ struct JitInst {
 	struct Inst in;
 	// The fetch's cycles.
 	int cost;
+};
+
+// An instruction as the block interpreter's loop runs it (plain.inc): what it does, its registers and
+// its constant, which of the block's instructions it is, and the fetches' cycles from the block's
+// start up to its own.
+struct PlainOp {
+	uint16_t kind;
+	uint8_t rd, rn, rm, shift;
+	uint8_t at;
+	uint16_t before;
+	uint32_t imm;
 };
 
 // Fast memory for compiled code: per CPU, a table of 2^20 entries for reads and another for writes
@@ -81,6 +95,10 @@ struct Block {
 	uint16_t count;
 	bool valid;
 	uint32_t first;
+	// For the block interpreter: its operations, and the blocks it last went on to, past its end, by a
+	// branch and by a jump to an address in a register.
+	const struct PlainOp* plain;
+	struct Block* to[3];
 	// Its code, and the jump near its start that a change to the code it came from points at
 	// leave, which sets r15 to the block's address and goes back to the run loop.
 	uint8_t* entry;
@@ -108,6 +126,9 @@ struct JitCore {
 	uint32_t blockCount;
 	struct JitInst* pool;
 	uint32_t poolUsed;
+	// Without a backend, the blocks' operations.
+	struct PlainOp* plain;
+	uint32_t plainUsed;
 	// Block index + 1 by jitSlot of the key, 0 for none; blocks in the same slot are chained.
 	uint32_t table[1 << JIT_TABLE_BITS];
 	struct LinkSites* links;
@@ -177,6 +198,9 @@ struct Jit {
 static inline size_t jitCpuOffset(int core) {
 	return core ? offsetof(struct NDS, arm7) : offsetof(struct NDS, arm9);
 }
+
+// The valid block for a key, or NULL.
+struct Block* jitFind(struct JitCore*, uint32_t key);
 
 // With NDS_PERFMAP set, names generated code for perf in /tmp/perf-<pid>.map.
 void jitNameCode(const void* start, const void* end, const char* name);
