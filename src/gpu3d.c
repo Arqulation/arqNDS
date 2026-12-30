@@ -113,6 +113,9 @@ struct RenderThread {
 	// drawing that it hasn't finished (written out). Only the CPUs' thread uses these.
 	struct Gpu3dRenderer renderer;
 	bool rendererDrawing;
+	// Whether the renderer's own picture of each buffer, at its resolution, is of the frame the buffer
+	// holds (gpu3dRendered).
+	atomic_bool rendered[2];
 	// Set while a frame renders, for the 2D engines' thread, which waits for it (gpu3dFrameLine).
 	atomic_bool busy;
 	// The buffer it draws into.
@@ -3973,6 +3976,7 @@ void gpu3dRender(struct NDS* nds) {
 	g->queuedAtFlip = video2dQueued();
 	g->target ^= 1;
 	g->out = g->target ? g->frame2 : g->frame;
+	atomic_store_explicit(&t->rendered[g->target], false, memory_order_relaxed);
 	g->r.buffer = buffer;
 	g->r.frame = nds->frame;
 	if (deferring(nds)) {
@@ -3992,6 +3996,7 @@ static void startRender(struct NDS* nds) {
 		struct Gpu3dScene const scene = { g->order, g->orderCount, &g->r, g->fogDensity };
 		if (t->renderer.draw(t->renderer.user, nds, &scene)) {
 			t->rendererDrawing = true;
+			atomic_store_explicit(&t->rendered[g->target], true, memory_order_relaxed);
 			return;
 		}
 	}
@@ -4038,6 +4043,8 @@ void gpu3dNeed(struct NDS* nds) {
 void gpu3dSetRenderer(struct NDS* nds, const struct Gpu3dRenderer* renderer) {
 	gpu3dSync(nds);
 	struct RenderThread* t = nds->gpu3d->thread;
+	atomic_store(&t->rendered[0], false);
+	atomic_store(&t->rendered[1], false);
 	t->renderer = renderer ? *renderer : (struct Gpu3dRenderer) { 0 };
 }
 
@@ -4106,6 +4113,10 @@ const uint32_t* gpu3dFrameLine(struct NDS* nds, int line, int buffer) {
 
 int gpu3dBuffer(const struct NDS* nds) {
 	return nds->gpu3d->target;
+}
+
+bool gpu3dRendered(const struct NDS* nds, int buffer) {
+	return atomic_load_explicit(&nds->gpu3d->thread->rendered[buffer & 1], memory_order_relaxed);
 }
 
 const uint32_t* gpu3dLine(struct NDS* nds, int line) {
@@ -4216,6 +4227,14 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	struct GeometryThread* geo = g->geo;
 	struct Polygon* last = g->lastPolys;
 	struct TexCache* texCache = g->texCache;
+	// Run-ahead goes back to a state each frame: where a renderer's picture is of the frame the state
+	// shows, that buffer stays the one shown.
+	int kept = -1;
+	for (int b = 0; b < 2; ++b) {
+		if (gpu3dRendered(nds, b) && !memcmp(in + offsetof(struct Gpu3D, frame), b ? g->frame2 : g->frame, sizeof(g->frame))) {
+			kept = b;
+		}
+	}
 	memcpy(g, in, stateHead());
 	in += stateHead();
 	g->polys[0] = polys[0];
@@ -4225,6 +4244,13 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	g->lastPolys = last;
 	g->texCache = texCache;
 	g->target = 0;
+	if (kept == 1) {
+		memcpy(g->frame2, g->frame, sizeof(g->frame));
+		g->target = 1;
+	}
+	for (int b = 0; b < 2; ++b) {
+		atomic_store_explicit(&thread->rendered[b], b == kept, memory_order_relaxed);
+	}
 	g->inFlight = false;
 	g->cpuMatrices = false;
 	g->cpuMatricesRead = false;

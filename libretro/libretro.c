@@ -3192,6 +3192,13 @@ void retro_run(void) {
 	ndsRunFrame(nds);
 	pairFrameEnd();
 	updateRumble();
+#ifdef ARQ_NDS_GPU
+	if (gpu && !ndsPictureFresh()) {
+		// An unseen frame's capture is made too, as a frame after it may show it.
+		video2dSync(nds);
+		gpuCapture(gpu, video2dCapture());
+	}
+#endif
 	if (!ndsPictureFresh() && canDupe && shownW() == oldW && shownH() == oldH) {
 		video_cb(NULL, shownW() * (unsigned) pictureScale(), shownH() * (unsigned) pictureScale(), 0);
 	} else {
