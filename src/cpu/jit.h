@@ -10,6 +10,10 @@
 
 struct NDS;
 struct Inst;
+struct JitInst;
+struct JitCore;
+struct Block;
+struct PlainOp;
 
 // Fast mode: both CPUs run blocks of instructions, compiled once and run again until the memory they
 // came from is written. Time and interrupts are looked at between blocks, and each instruction costs
@@ -51,6 +55,10 @@ struct JitCpu {
 	// A load or store as ARM(stepExecute) makes it (with its cost); a store to I/O sets jitExit.
 	uint32_t (*load)(struct NDS*, uint32_t address, int size, bool signExtend);
 	void (*store)(struct NDS*, uint32_t address, uint32_t value, int size);
+	// Without a backend (plain.inc): a block's operations worked out from its instructions (how
+	// many is returned), and run, going on to the blocks after it until the slice's end.
+	uint32_t (*plainOps)(const struct JitInst*, int count, struct PlainOp*);
+	void (*plainRun)(struct NDS*, struct JitCore*, struct Block*, int64_t until);
 };
 
 void arm9JitCpu(struct JitCpu*);

@@ -4,6 +4,7 @@
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #include "nds.h"
 
+#include "cpu/jit-compile.h"
 #include "dsi.h"
 
 #include <stdio.h>
@@ -448,6 +449,10 @@ static void jitStore(struct NDS* nds, uint32_t address, uint32_t value, int size
 	fastWrite(nds, address, value, size, false);
 }
 
+#define PLAIN_CORE 1
+#define PLAIN_COST FAST_COST7
+#include "cpu/plain.inc"
+
 static struct ArmCpu* jitCpu(struct NDS* nds) {
 	return &nds->arm7;
 }
@@ -494,4 +499,6 @@ void arm7JitCpu(struct JitCpu* j) {
 	j->codePage = jitCodePage;
 	j->load = jitLoad;
 	j->store = jitStore;
+	j->plainOps = arm7f_plainOps;
+	j->plainRun = arm7f_plainRun;
 }
