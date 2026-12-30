@@ -4046,6 +4046,8 @@ void gpu3dSetRenderer(struct NDS* nds, const struct Gpu3dRenderer* renderer) {
 	atomic_store(&t->rendered[0], false);
 	atomic_store(&t->rendered[1], false);
 	t->renderer = renderer ? *renderer : (struct Gpu3dRenderer) { 0 };
+	// The next frame is drawn even if it's like the last one: the new renderer has no picture of it.
+	nds->gpu3d->lastValid = false;
 }
 
 void gpu3dTexels(struct NDS* nds, uint32_t param, uint32_t palette, uint8_t* texels) {
