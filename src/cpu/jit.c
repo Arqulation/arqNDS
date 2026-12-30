@@ -114,6 +114,7 @@ bool jitCreate(struct NDS* nds) {
 	const char* plain = getenv("NDS_PLAIN");
 	for (int i = 0; i < 2 && !j->compiles && (!plain || atoi(plain) != 0); ++i) {
 		j->core[i].plain = calloc(MAX_PLAIN, sizeof(struct PlainOp));
+		j->core[i].ops.plainRun(nds, &j->core[i], NULL, 0);
 	}
 	jitFlush(nds);
 	return true;
@@ -618,7 +619,12 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	b->to[0] = b->to[1] = b->to[2] = NULL;
 	if (c->plain) {
 		b->plain = &c->plain[c->plainUsed];
-		c->plainUsed += c->ops.plainOps(&c->pool[first], count, &c->plain[c->plainUsed]);
+		uint32_t const from = c->plainUsed;
+		c->plainUsed += c->ops.plainOps(&c->pool[first], count, &c->plain[from]);
+		for (uint32_t i = from; i < c->plainUsed; ++i) {
+			c->plain[i].kind = (uint8_t) (c->plain[i].run < 255 ? c->plain[i].run : 255);
+			c->plain[i].run = c->plainAt[c->plain[i].run];
+		}
 	}
 	if (j->compiles) {
 		struct JitLink links[MAX_LINKS];

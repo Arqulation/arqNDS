@@ -218,10 +218,10 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 		// Thumb's BL is two instructions, and the first says where it goes but for the last bits.
 		if (i && insts[i - 1].in.kind == I_BL1 && (in->kind == I_BL2 || in->kind == I_BLX2)) {
 			made.imm = insts[i - 1].in.target + in->target;
-			made.kind = P_BL;
+			made.run = P_BL;
 			if (in->kind == I_BLX2) {
 				made.imm &= ~3u;
-				made.kind = P_BLX;
+				made.run = P_BLX;
 			}
 			op[-1] = made;
 			continue;
@@ -232,33 +232,33 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 		}
 		if (kind >= P_MEM && (in->rn == 15 || (!in->op2.isImm && in->op2.rm == 15))) {
 			*op = here;
-			op->kind = P_PC;
+			op->run = P_PC;
 			op++->imm = pcRead(in);
 		}
 		if (kind >= P_ALU && (kind - P_ALU) / 2 % 6 == BY_SHIFTED) {
 			*op = here;
-			op->kind = (uint16_t) (in->op2.byReg ? P_SHIFT + in->op2.type : P_ROR);
+			op->run = (in->op2.byReg ? P_SHIFT + in->op2.type : P_ROR);
 			op->rm = in->op2.rm;
 			op++->shift = in->op2.byReg ? in->op2.rs : in->op2.amount;
 		}
 		if (kind >= P_MEM && kind < P_ALU && (kind - P_MEM) % 3 == AT_OFFSET) {
 			*op = here;
-			op->kind = P_OFFSET;
+			op->run = P_OFFSET;
 			op++->rd = !in->up;
 		}
-		made.kind = (uint16_t) kind;
+		made.run = kind;
 		*op++ = made;
 		if (kind >= P_MEM && in->rd == 15 && !(in->kind == I_ALU && isTest(in->op))) {
 			*op = here;
-			op++->kind = in->kind == I_ALU ? P_JUMP : P_JUMP_LOADED;
+			op++->run = in->kind == I_ALU ? P_JUMP : P_JUMP_LOADED;
 		}
 		if (skip) {
 			*skip = here;
-			skip->kind = (uint16_t) (P_SKIP + in->cond);
+			skip->run = (P_SKIP + in->cond);
 			skip->imm = (uint32_t) (op - skip - 1);
 		}
 	}
-	*op++ = (struct PlainOp) { .kind = P_END, .at = (uint8_t) (count - 1), .before = (uint16_t) cost };
+	*op++ = (struct PlainOp) { .run = P_END, .at = (uint8_t) (count - 1), .before = (uint16_t) cost };
 	return (uint32_t) (op - ops);
 }
 
@@ -268,7 +268,7 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 	struct ArmCpu* const cpu = ARM_CPU(nds);
 	uint32_t* const r = cpu->r;
 	const uintptr_t* const pages = c->pages;
-	const struct PlainOp* op = b->plain;
+	const struct PlainOp* op;
 	int64_t time = cpu->time;
 	// N and V in bit 31, Z when z is 0, and C as 0 or 1.
 	uint32_t n = cpu->cpsr, z = ~cpu->cpsr & PSR_Z, cf = cpu->cpsr >> 29 & 1, v = cpu->cpsr << 3;
@@ -288,32 +288,32 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 #define AFTER() { time = cpu->time - op->before; if (nds->jitExit || jitMustStop(nds, PLAIN_CORE)) { goto stop; } }
 	// Where each kind of operation is run. Each goes straight on to the next, which a processor guesses
 	// better than one jump for them all.
-#define ONE(kind) [kind] = &&on_##kind
-#define ON_CONDITION(kind) [P_SKIP + (kind)] = &&on_P_SKIP_##kind, [P_B + (kind)] = &&on_P_B_##kind
+#define ONE(kind) [kind] = &&on_##kind - &&on_P_END
+#define ON_CONDITION(kind) [P_SKIP + (kind)] = &&on_P_SKIP_##kind - &&on_P_END, [P_B + (kind)] = &&on_P_B_##kind - &&on_P_END
 #define ON_ACCESS(what) \
-	[P_MEM + (what) * 9 + 0] = &&on_P_MEM_##what##_0, \
-	[P_MEM + (what) * 9 + 1] = &&on_P_MEM_##what##_1, \
-	[P_MEM + (what) * 9 + 2] = &&on_P_MEM_##what##_2, \
-	[P_MEM + (what) * 9 + 3] = &&on_P_MEM_##what##_3, \
-	[P_MEM + (what) * 9 + 4] = &&on_P_MEM_##what##_4, \
-	[P_MEM + (what) * 9 + 5] = &&on_P_MEM_##what##_5, \
-	[P_MEM + (what) * 9 + 6] = &&on_P_MEM_##what##_6, \
-	[P_MEM + (what) * 9 + 7] = &&on_P_MEM_##what##_7, \
-	[P_MEM + (what) * 9 + 8] = &&on_P_MEM_##what##_8
-#define ON_FORM(what, form, flags) [P_ALU + ((what) * 6 + (form)) * 2 + (flags)] = &&on_##what##_##form##_##flags
+	[P_MEM + (what) * 9 + 0] = &&on_P_MEM_##what##_0 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 1] = &&on_P_MEM_##what##_1 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 2] = &&on_P_MEM_##what##_2 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 3] = &&on_P_MEM_##what##_3 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 4] = &&on_P_MEM_##what##_4 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 5] = &&on_P_MEM_##what##_5 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 6] = &&on_P_MEM_##what##_6 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 7] = &&on_P_MEM_##what##_7 - &&on_P_END, \
+	[P_MEM + (what) * 9 + 8] = &&on_P_MEM_##what##_8 - &&on_P_END
+#define ON_FORM(what, form, flags) [P_ALU + ((what) * 6 + (form)) * 2 + (flags)] = &&on_##what##_##form##_##flags - &&on_P_END
 #define ON_ALU(what, flags) \
 	ON_FORM(what, BY_IMM, flags), ON_FORM(what, BY_REG, flags), ON_FORM(what, BY_LSL, flags), \
 	ON_FORM(what, BY_LSR, flags), ON_FORM(what, BY_ASR, flags), ON_FORM(what, BY_SHIFTED, flags)
-	static const void* const on[P_KINDS] = {
+	static const int32_t on[P_KINDS] = {
 		ONE(P_END), ONE(P_SLOW), ONE(P_CALL), ONE(P_BL), ONE(P_BLX), ONE(P_BX), ONE(P_BLXR),
 		ONE(P_PC), ONE(P_JUMP), ONE(P_JUMP_LOADED), ONE(P_LR), ONE(P_MRS), ONE(P_MSR), ONE(P_CLZ),
 		ONE(P_MUL), ONE(P_MULS), ONE(P_MLA), ONE(P_UMULL), ONE(P_SMULL), ONE(P_UMLAL), ONE(P_SMLAL),
 		ONE(P_LDM), ONE(P_STM), ONE(P_LITERAL), ONE(P_ROR), ONE(P_OFFSET), ONE(P_SWP), ONE(P_SWPB),
-		[P_B + COND_AL] = &&branch,
+		[P_B + COND_AL] = &&branch - &&on_P_END,
 		ON_CONDITION(0x0), ON_CONDITION(0x1), ON_CONDITION(0x2), ON_CONDITION(0x3), ON_CONDITION(0x4),
 		ON_CONDITION(0x5), ON_CONDITION(0x6), ON_CONDITION(0x7), ON_CONDITION(0x8), ON_CONDITION(0x9),
 		ON_CONDITION(0xA), ON_CONDITION(0xB), ON_CONDITION(0xC), ON_CONDITION(0xD),
-		[P_SHIFT + SHIFT_LSL] = &&on_P_SHIFT, [P_SHIFT + SHIFT_LSR] = &&on_P_SHIFT, [P_SHIFT + SHIFT_ASR] = &&on_P_SHIFT, [P_SHIFT + SHIFT_ROR] = &&on_P_SHIFT,
+		[P_SHIFT + SHIFT_LSL] = &&on_P_SHIFT - &&on_P_END, [P_SHIFT + SHIFT_LSR] = &&on_P_SHIFT - &&on_P_END, [P_SHIFT + SHIFT_ASR] = &&on_P_SHIFT - &&on_P_END, [P_SHIFT + SHIFT_ROR] = &&on_P_SHIFT - &&on_P_END,
 		ON_ACCESS(0), ON_ACCESS(1), ON_ACCESS(2), ON_ACCESS(3), ON_ACCESS(4), ON_ACCESS(5), ON_ACCESS(6), ON_ACCESS(7),
 		ON_ALU(ALU_AND, 0), ON_ALU(ALU_EOR, 0), ON_ALU(ALU_SUB, 0), ON_ALU(ALU_RSB, 0), ON_ALU(ALU_ADD, 0), ON_ALU(ALU_ADC, 0),
 		ON_ALU(ALU_SBC, 0), ON_ALU(ALU_RSC, 0), ON_ALU(ALU_ORR, 0), ON_ALU(ALU_MOV, 0), ON_ALU(ALU_BIC, 0), ON_ALU(ALU_MVN, 0),
@@ -326,8 +326,15 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 #undef ON_ACCESS
 #undef ON_FORM
 #undef ON_ALU
-#define NEXT goto *on[(++op)->kind]
-	goto *on[op->kind];
+	// (asked only for where they are)
+	if (!b) {
+		c->plainAt = on;
+		return;
+	}
+	op = b->plain;
+	const char* const base = &&on_P_END;
+#define NEXT goto *(base + (++op)->run)
+	goto *(base + op->run);
 
 	on_P_END:
 	end:
@@ -760,7 +767,7 @@ next:
 gone:
 	b = go;
 	op = b->plain;
-	goto *on[op->kind];
+	goto *(base + op->run);
 leave:
 	JUMPED()
 	cpu->time = time;

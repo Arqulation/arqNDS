@@ -39,11 +39,14 @@ struct JitInst {
 // its constant, which of the block's instructions it is, and the fetches' cycles from the block's
 // start up to its own.
 struct PlainOp {
-	uint16_t kind;
+	// Where in plainRun it's run (while the operations are worked out: its kind).
+	int32_t run;
 	uint8_t rd, rn, rm, shift;
-	uint8_t at;
-	uint16_t before;
 	uint32_t imm;
+	uint16_t before;
+	uint8_t at;
+	// Its kind, 255 for the ones past that.
+	uint8_t kind;
 };
 
 // Fast memory for compiled code: per CPU, a table of 2^20 entries for reads and another for writes
@@ -129,6 +132,7 @@ struct JitCore {
 	// Without a backend, the blocks' operations.
 	struct PlainOp* plain;
 	uint32_t plainUsed;
+	const int32_t* plainAt;
 	// Block index + 1 by jitSlot of the key, 0 for none; blocks in the same slot are chained.
 	uint32_t table[1 << JIT_TABLE_BITS];
 	struct LinkSites* links;
