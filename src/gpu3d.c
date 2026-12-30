@@ -113,6 +113,9 @@ struct RenderThread {
 	// drawing that it hasn't finished (written out). Only the CPUs' thread uses these.
 	struct Gpu3dRenderer renderer;
 	bool rendererDrawing;
+	// Whether the renderer's own picture of each buffer, at its resolution, is of the frame the buffer
+	// holds (gpu3dRendered).
+	atomic_bool rendered[2];
 	// Set while a frame renders, for the 2D engines' thread, which waits for it (gpu3dFrameLine).
 	atomic_bool busy;
 	// The buffer it draws into.
@@ -2410,6 +2413,20 @@ static inline i32x2 toInt2(f64x2 v) {
 #endif
 }
 
+// A color or texture coordinate about to be truncated, moved a little away from 0 first: a whole
+// number that the division leaves just short of itself is that number (polygon.glsl's truncated).
+static inline f64x2 nudged2(f64x2 v) {
+	i64x2 const sign = { INT64_MIN, INT64_MIN };
+	f64x2 const by = { 1.0 / 512, 1.0 / 512 };
+	return v + (f64x2) (((i64x2) v & sign) | (i64x2) by);
+}
+
+#if defined(__arm__)
+static inline double nudged(double v) {
+	return v + (v < 0 ? -1.0 / 512 : 1.0 / 512);
+}
+#endif
+
 static inline i32x4 pick4(i32x4 mask, i32x4 a, i32x4 b) {
 	return (a & mask) | (b & ~mask);
 }
@@ -2701,6 +2718,14 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			crossed -= crossed > left.ex;
 			lx = crossed < lx ? crossed : lx;
 		}
+		// Where a line segment's two sides are one edge that isn't x-major, anti-aliasing gives it one
+		// pixel a line, covered as a left edge's: from the right as well it would hardly show. A single
+		// dot does hardly show (GBATEK: not at all).
+		bool const thin = line && (d3 & 0x10) && !p->translucent && !wire && mode != 3 && p->minY < p->maxY
+				&& !left.xMajor && !right.xMajor && right.ex - left.ex < 0.01 && left.ex - right.ex < 0.01;
+		if (thin) {
+			rx = lx;
+		}
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
 		double const width = (double) (right.x - left.x);
@@ -2924,7 +2949,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 						double const r = (double) (right.runMax - px + 1) / (right.runMax - right.runMin + 2);
 						c = r < c ? r : c;
 					}
-				} else {
+				} else if (!thin) {
 					double const r = right.ex - px;
 					c = r < c ? r : c;
 				}
@@ -2945,13 +2970,13 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			int const pairs = (drawn + 1) & ~1;
 			for (int k = 0; byW && k < pairs; ++k) {
 				double const f = fs[at[k]];
-				int32_t const r = (int32_t) ((lr + sr * f) * w);
+				int32_t const r = (int32_t) nudged((lr + sr * f) * w);
 				vrs[k] = r;
-				vgs[k] = sameG ? r : (int32_t) ((lg + sg * f) * w);
-				vbs[k] = sameB ? r : (int32_t) ((lb + sb * f) * w);
+				vgs[k] = sameG ? r : (int32_t) nudged((lg + sg * f) * w);
+				vbs[k] = sameB ? r : (int32_t) nudged((lb + sb * f) * w);
 				if (textured) {
-					tss[k] = (int32_t) ((ls + ss * f) * w) >> 4;
-					tts[k] = (int32_t) ((lt + st * f) * w) >> 4;
+					tss[k] = (int32_t) nudged((ls + ss * f) * w) >> 4;
+					tts[k] = (int32_t) nudged((lt + st * f) * w) >> 4;
 				}
 			}
 			// The next pixel's 1/W (and its reciprocal where fused) starts a pixel ahead, so an
@@ -2972,13 +2997,13 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 					yNext = fused ? 1 / iwNext : 0;
 				}
 				// Colors are in 0-63.
-				int32_t const r = (int32_t) quotient1(lr + sr * f, iw, y, fused);
+				int32_t const r = (int32_t) nudged(quotient1(lr + sr * f, iw, y, fused));
 				vrs[k] = r;
-				vgs[k] = sameG ? r : (int32_t) quotient1(lg + sg * f, iw, y, fused);
-				vbs[k] = sameB ? r : (int32_t) quotient1(lb + sb * f, iw, y, fused);
+				vgs[k] = sameG ? r : (int32_t) nudged(quotient1(lg + sg * f, iw, y, fused));
+				vbs[k] = sameB ? r : (int32_t) nudged(quotient1(lb + sb * f, iw, y, fused));
 				if (textured) {
-					tss[k] = (int32_t) quotient1(ls + ss * f, iw, y, fused) >> 4;
-					tts[k] = (int32_t) quotient1(lt + st * f, iw, y, fused) >> 4;
+					tss[k] = (int32_t) nudged(quotient1(ls + ss * f, iw, y, fused)) >> 4;
+					tts[k] = (int32_t) nudged(quotient1(lt + st * f, iw, y, fused)) >> 4;
 				}
 			}
 		}
@@ -3000,15 +3025,15 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				} else {
 					f = (f64x2) { fs[at[k]], fs[at[k + 1]] };
 				}
-				i32x2 const r = toInt2((lr + sr2 * f) * wv);
-				i32x2 const gg = sameG ? r : toInt2((lg + sg2 * f) * wv);
-				i32x2 const bb = sameB ? r : toInt2((lb + sb2 * f) * wv);
+				i32x2 const r = toInt2(nudged2((lr + sr2 * f) * wv));
+				i32x2 const gg = sameG ? r : toInt2(nudged2((lg + sg2 * f) * wv));
+				i32x2 const bb = sameB ? r : toInt2(nudged2((lb + sb2 * f) * wv));
 				memcpy(&vrs[k], &r, sizeof(r));
 				memcpy(&vgs[k], &gg, sizeof(gg));
 				memcpy(&vbs[k], &bb, sizeof(bb));
 				if (textured) {
-					i32x2 const ts = __builtin_convertvector((ls + ss2 * f) * wv, i32x2) >> 4;
-					i32x2 const tt = __builtin_convertvector((lt + st2 * f) * wv, i32x2) >> 4;
+					i32x2 const ts = toInt2(nudged2((ls + ss2 * f) * wv)) >> 4;
+					i32x2 const tt = toInt2(nudged2((lt + st2 * f) * wv)) >> 4;
 					memcpy(&tss[k], &ts, sizeof(ts));
 					memcpy(&tts[k], &tt, sizeof(tt));
 				}
@@ -3040,15 +3065,15 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 				f64x2 const per = recip2(iw);
 #endif
 				// Colors are in 0-63.
-				i32x2 const r = toInt2(quotient2(lr + sr2 * f, iw, per));
-				i32x2 const gg = sameG ? r : toInt2(quotient2(lg + sg2 * f, iw, per));
-				i32x2 const bb = sameB ? r : toInt2(quotient2(lb + sb2 * f, iw, per));
+				i32x2 const r = toInt2(nudged2(quotient2(lr + sr2 * f, iw, per)));
+				i32x2 const gg = sameG ? r : toInt2(nudged2(quotient2(lg + sg2 * f, iw, per)));
+				i32x2 const bb = sameB ? r : toInt2(nudged2(quotient2(lb + sb2 * f, iw, per)));
 				memcpy(&vrs[k], &r, sizeof(r));
 				memcpy(&vgs[k], &gg, sizeof(gg));
 				memcpy(&vbs[k], &bb, sizeof(bb));
 				if (textured) {
-					i32x2 const ts = __builtin_convertvector(quotient2(ls + ss2 * f, iw, per), i32x2) >> 4;
-					i32x2 const tt = __builtin_convertvector(quotient2(lt + st2 * f, iw, per), i32x2) >> 4;
+					i32x2 const ts = toInt2(nudged2(quotient2(ls + ss2 * f, iw, per))) >> 4;
+					i32x2 const tt = toInt2(nudged2(quotient2(lt + st2 * f, iw, per))) >> 4;
 					memcpy(&tss[k], &ts, sizeof(ts));
 					memcpy(&tts[k], &tt, sizeof(tt));
 				}
@@ -3951,6 +3976,7 @@ void gpu3dRender(struct NDS* nds) {
 	g->queuedAtFlip = video2dQueued();
 	g->target ^= 1;
 	g->out = g->target ? g->frame2 : g->frame;
+	atomic_store_explicit(&t->rendered[g->target], false, memory_order_relaxed);
 	g->r.buffer = buffer;
 	g->r.frame = nds->frame;
 	if (deferring(nds)) {
@@ -3970,6 +3996,7 @@ static void startRender(struct NDS* nds) {
 		struct Gpu3dScene const scene = { g->order, g->orderCount, &g->r, g->fogDensity };
 		if (t->renderer.draw(t->renderer.user, nds, &scene)) {
 			t->rendererDrawing = true;
+			atomic_store_explicit(&t->rendered[g->target], true, memory_order_relaxed);
 			return;
 		}
 	}
@@ -4016,7 +4043,11 @@ void gpu3dNeed(struct NDS* nds) {
 void gpu3dSetRenderer(struct NDS* nds, const struct Gpu3dRenderer* renderer) {
 	gpu3dSync(nds);
 	struct RenderThread* t = nds->gpu3d->thread;
+	atomic_store(&t->rendered[0], false);
+	atomic_store(&t->rendered[1], false);
 	t->renderer = renderer ? *renderer : (struct Gpu3dRenderer) { 0 };
+	// The next frame is drawn even if it's like the last one: the new renderer has no picture of it.
+	nds->gpu3d->lastValid = false;
 }
 
 void gpu3dTexels(struct NDS* nds, uint32_t param, uint32_t palette, uint8_t* texels) {
@@ -4084,6 +4115,10 @@ const uint32_t* gpu3dFrameLine(struct NDS* nds, int line, int buffer) {
 
 int gpu3dBuffer(const struct NDS* nds) {
 	return nds->gpu3d->target;
+}
+
+bool gpu3dRendered(const struct NDS* nds, int buffer) {
+	return atomic_load_explicit(&nds->gpu3d->thread->rendered[buffer & 1], memory_order_relaxed);
 }
 
 const uint32_t* gpu3dLine(struct NDS* nds, int line) {
@@ -4194,6 +4229,14 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	struct GeometryThread* geo = g->geo;
 	struct Polygon* last = g->lastPolys;
 	struct TexCache* texCache = g->texCache;
+	// Run-ahead goes back to a state each frame: where a renderer's picture is of the frame the state
+	// shows, that buffer stays the one shown.
+	int kept = -1;
+	for (int b = 0; b < 2; ++b) {
+		if (gpu3dRendered(nds, b) && !memcmp(in + offsetof(struct Gpu3D, frame), b ? g->frame2 : g->frame, sizeof(g->frame))) {
+			kept = b;
+		}
+	}
 	memcpy(g, in, stateHead());
 	in += stateHead();
 	g->polys[0] = polys[0];
@@ -4203,6 +4246,13 @@ bool gpu3dStateLoad(struct NDS* nds, const uint8_t* in, size_t size) {
 	g->lastPolys = last;
 	g->texCache = texCache;
 	g->target = 0;
+	if (kept == 1) {
+		memcpy(g->frame2, g->frame, sizeof(g->frame));
+		g->target = 1;
+	}
+	for (int b = 0; b < 2; ++b) {
+		atomic_store_explicit(&thread->rendered[b], b == kept, memory_order_relaxed);
+	}
 	g->inFlight = false;
 	g->cpuMatrices = false;
 	g->cpuMatricesRead = false;

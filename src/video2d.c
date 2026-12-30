@@ -1641,6 +1641,7 @@ static void capture(struct NDS* nds, const struct LineJob* job, const uint32_t* 
 	bool const a3d = c & (1u << 24);
 	const uint32_t* a3dLine = a3d ? gpu3dFrameLine(nds, line, buffer3d) : NULL;
 	int const source = (c >> 29) & 3;
+	bool const rendered = keepInfo3d && gpu3dRendered(nds, buffer3d);
 	int eva = c & 0x1F, evb = (c >> 8) & 0x1F;
 	eva = eva > 16 ? 16 : eva;
 	evb = evb > 16 ? 16 : evb;
@@ -1674,8 +1675,10 @@ static void capture(struct NDS* nds, const struct LineJob* job, const uint32_t* 
 		dest[at] = (uint8_t) out;
 		dest[at + 1] = (uint8_t) (out >> 8);
 		if (keepInfo3d) {
+			uint8_t const bit = (uint8_t) (1u << ((at >> 1) & 7));
 			captured[bank][at >> 1] = out;
-			capturedSet[bank][at >> 4] |= (uint8_t) (1u << ((at >> 1) & 7));
+			// Without the renderer's picture of the 3D, the texel shows as it is.
+			capturedSet[bank][at >> 4] = (uint8_t) (rendered ? capturedSet[bank][at >> 4] | bit : capturedSet[bank][at >> 4] & ~bit);
 		}
 	}
 }
@@ -1743,6 +1746,12 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 			memset(cf->info[line], 0, sizeof(cf->info[line]));
 		}
 	}
+	if (shown3d && !gpu3dRendered(nds, job->buffer3d)) {
+		// The renderer has no picture of this 3D: it shows as it is.
+		for (int x = 0; x < 256; ++x) {
+			info3d[0][line][x] = infoSource[0][line][x] ? info3d[0][line][x] : 0;
+		}
+	}
 	if (keepInfo3d) {
 		if (!shown3d) {
 			memset(info3d[0][line], 0, sizeof(info3d[0][line]));
@@ -1760,7 +1769,7 @@ static void drawEngineA(struct NDS* nds, const struct LineJob* job) {
 		uint32_t const evy = (e.bldy & 0x1F) > 16 ? 16 : e.bldy & 0x1F;
 		uint32_t const bright = (e.masterBright & 0x1F) > 16 ? 16 : e.masterBright & 0x1F;
 		info3d[0][192][line] = evy | bright << 5 | (uint32_t) ((e.masterBright >> 14) & 3) << 10 | (uint32_t) (e.bghofs[0] & 511) << 12
-		                       | (uint32_t) (job->buffer3d & 1) << 21 | (swap ? 1u << 22 : 0) | (shown3d ? 1u << 23 : 0);
+		                       | (uint32_t) (job->buffer3d & 1) << 21 | (swap ? 1u << 22 : 0) | (shown3d && gpu3dRendered(nds, job->buffer3d) ? 1u << 23 : 0);
 	}
 	if (record) {
 		memcpy(cf->graphics[line], graphics, sizeof(cf->graphics[line]));
@@ -2247,8 +2256,25 @@ void video2dForget(struct NDS* nds) {
 	video2dSync(nds);
 	memset(lineKeys, 0, sizeof(lineKeys));
 	late.last = -1;
-	// The renderer's copies of captured texels are of what VRAM held before.
-	memset(capturedSet, 0, sizeof(capturedSet));
+	// The renderer's copies of captured texels are of what VRAM held before. Run-ahead goes back to a
+	// state each frame, with most of it the same: a line of 256 texels that is all as a capture wrote it
+	// keeps its copy.
+	for (int bank = 0; keepInfo3d && bank < 4; ++bank) {
+		for (int row = 0; row < 256; ++row) {
+			uint8_t* const set = &capturedSet[bank][row * 32];
+			bool same = true;
+			for (int x = 0; x < 256 && same; ++x) {
+				if (x % 8 == 0 && !set[x >> 3]) {
+					x += 7;
+				} else if (set[x >> 3] & (1u << (x & 7))) {
+					same = read16(nds->vram + (size_t) bank * 0x20000 + (size_t) (row * 256 + x) * 2) == captured[bank][row * 256 + x];
+				}
+			}
+			if (!same) {
+				memset(set, 0, 32);
+			}
+		}
+	}
 	memset(snapValid, 0, sizeof(snapValid));
 }
 

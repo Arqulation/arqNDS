@@ -1005,7 +1005,14 @@ int main(int argc, char** argv) {
 				aheadSave += loadStart - saveStart;
 			}
 			for (int k = 1; k <= runahead; ++k) {
-				ndsSkipFrame(nds, k < runahead, k < runahead - 1 || k == runahead);
+#if defined(ARQ_NDS_GPU)
+				if (pictureTarget) {
+					// The unseen frame's capture, as libretro.c makes it.
+					video2dSync(nds);
+					gpuCapture(gpu, video2dCapture());
+				}
+#endif
+				ndsSkipFrame(nds, k < runahead, k == runahead);
 				ndsRunFrame(nds);
 			}
 			double const loadAt = milliseconds();

@@ -184,14 +184,22 @@ void main() {
 		a = b;
 	}
 	int x0 = 0, x1 = 0;
+	float rightEx = 0.0;
 	if (found) {
 		int lx = min(left.x, coverMin), rx = max(right.x, coverMax);
 		bool shorter = !isLine && (small || (right.vertical && rx == right.x)) && rx > lx;
 		// gpu3d.c's: with anti-aliasing, an opaque polygon's left edge starts at the pixel it crosses.
 		int mode = int((shape.x >> 4) & 3u);
 		bool wire = ((shape.x >> 16) & 31u) == 0u;
-		if ((k.disp3dcnt & 0x10u) != 0u && more.w == 0u && !wire && mode != 3 && left.runMax < left.runMin && !left.vertical) {
+		bool edgeAa = (k.disp3dcnt & 0x10u) != 0u && more.w == 0u && !wire && mode != 3 && left.runMax < left.runMin;
+		if (edgeAa && !left.vertical) {
 			lx = min(lx, int(floor(left.ex)));
+		}
+		// gpu3d.c's: a line segment whose sides are one edge is a pixel (of 1x) wide, covered as a left edge.
+		rightEx = right.ex;
+		if (edgeAa && isLine && minY < maxY && right.runMax < right.runMin && abs(right.ex - left.ex) < 0.01) {
+			rx = lx;
+			rightEx = left.ex + float(N);
 		}
 		rx = shorter ? rx - 1 : rx + N - 1;
 		x0 = max(lx, 0);
@@ -206,7 +214,7 @@ void main() {
 	poly |= ((attr & (1u << 14)) != 0u ? P_EQUAL : 0u) | ((attr & (1u << 15)) != 0u ? P_FOG : 0u) | ((attr & (1u << 11)) != 0u ? P_DEPTH : 0u);
 	poly |= (y < minY * N + N || y >= maxY * N ? P_ENDS : 0u) | ((info & 16u) != 0u ? P_TEXTURED : 0u) | ((info & 128u) != 0u ? P_WBUFFER : 0u) | (more.w != 0u ? P_TRANSLUCENT : 0u);
 	poly |= (leftRun ? P_LEFT_RUN : 0u) | (rightRun ? P_RIGHT_RUN : 0u);
-	uvec2 edges = uvec2(leftRun ? pack16(left.runMin, left.runMax) : floatBitsToUint(left.ex), rightRun ? pack16(right.runMin, right.runMax) : floatBitsToUint(right.ex));
+	uvec2 edges = uvec2(leftRun ? pack16(left.runMin, left.runMax) : floatBitsToUint(left.ex), rightRun ? pack16(right.runMin, right.runMax) : floatBitsToUint(rightEx));
 	if ((pixel.x & 1) == 0) {
 		o0 = uvec4(pack16(x0, x1), uint(y), pack16(left.x, right.x), poly);
 		o1 = floatBitsToUint(vec4(left.depth, left.iw, left.r, left.g));

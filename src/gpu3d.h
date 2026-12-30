@@ -50,6 +50,9 @@ const uint32_t* gpu3dLine(struct NDS*, int line);
 const uint32_t* gpu3dFrameLine(struct NDS*, int line, int buffer);
 // Which of the two buffers holds the frame drawn last.
 int gpu3dBuffer(const struct NDS*);
+// Whether a renderer (gpu3dSetRenderer) has its own picture of the frame in that buffer; not where the
+// frame came from a state that isn't of a frame it drew last.
+bool gpu3dRendered(const struct NDS*, int buffer);
 // Save states (state.c), once the geometry thread and the frame being drawn are done: the engine,
 // the polygons in both lists and the frame drawn last.
 size_t gpu3dStateSize(struct NDS*);

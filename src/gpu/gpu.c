@@ -166,9 +166,7 @@ struct Gpu {
 	GfxTexture* depth;
 	GfxTexture* out;
 	// The finished frames at scale, for the picture: one for each of gpu3d.c's buffers (gpu3dBuffer).
-	// They're drawn once gpuPicture has been called.
 	GfxTexture* frame3d[2];
-	bool pictures;
 	// The picture's layout at the console's resolution, and video2d3dInfo's words.
 	GfxTexture* layout;
 	int layoutW, layoutH;
@@ -811,20 +809,18 @@ static bool drawScene(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* s
 	}
 	gfxDraw(D, 3, 0);
 	gfxEndPass(D);
-	if (G->pictures) {
-		// The same at the render's resolution, for the picture, into the frame's buffer.
-		gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->frame3d[gpu3dBuffer(nds) & 1], GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
-		gfxUse(D, finishing, &(struct GfxState) { 0 });
-		fk.scale = 1;
-		fk.span = G->scale;
-		gfxConstants(D, &fk, sizeof(fk));
-		gfxBindTexture(D, 0, finished, (struct GfxSampler) { 0 });
-		if (!G->fast) {
-			gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
-		}
-		gfxDraw(D, 3, 0);
-		gfxEndPass(D);
+	// The same at the render's resolution, for the picture, into the frame's buffer.
+	gfxBeginPass(D, &(struct GfxPass) { .colors = { { G->frame3d[gpu3dBuffer(nds) & 1], GFX_DISCARD, false, { 0, 0, 0, 0 } } } });
+	gfxUse(D, finishing, &(struct GfxState) { 0 });
+	fk.scale = 1;
+	fk.span = G->scale;
+	gfxConstants(D, &fk, sizeof(fk));
+	gfxBindTexture(D, 0, finished, (struct GfxSampler) { 0 });
+	if (!G->fast) {
+		gfxBindTexture(D, 1, G->fog, (struct GfxSampler) { 0 });
 	}
+	gfxDraw(D, 3, 0);
+	gfxEndPass(D);
 	// NDS_GPU_DUMP=frame: that frame's pixels (ds.glsl's first two words each, at scale) into
 	// gpu-state.bin.
 	if (G->dumpFrame == (int64_t) r->frame) {
@@ -921,12 +917,6 @@ static void picture(struct Gpu* G, GfxTexture* target, int outScale, const uint3
                 const uint32_t (*sources)[256], struct Video2dAffine* affine, const int top[3], const int bottom[3], const int copy[4],
                 int turns, const uint32_t* under, int insetAlpha) {
 	GfxDevice* D = G->device;
-	if (!G->pictures) {
-		// The frames are drawn from the next one on; until then there are none.
-		G->pictures = true;
-		gfxClearTexture(D, G->frame3d[0], (const float[4]) { 0, 0, 0, 0 });
-		gfxClearTexture(D, G->frame3d[1], (const float[4]) { 0, 0, 0, 0 });
-	}
 	width = width > GPU_LAYOUT_MAX_W ? GPU_LAYOUT_MAX_W : width;
 	height = height > GPU_LAYOUT_MAX_H ? GPU_LAYOUT_MAX_H : height;
 	if (width > G->layoutW || height > G->layoutH) {
@@ -1048,7 +1038,7 @@ static void capture(struct Gpu* G, struct Video2dCapture* c) {
 	GfxDevice* D = G->device;
 	int const lines = c->lines;
 	c->lines = 0;
-	if (!lines || !G->pictures) {
+	if (!lines) {
 		return;
 	}
 	int const N = G->scale;
@@ -1262,6 +1252,9 @@ struct Gpu* gpuCreate(GfxDevice* device, int scale, bool fast, char* error, size
 		snprintf(error, errorSize, "%s", gfxError(device) ? gfxError(device) : "out of memory");
 		gpuDestroy(G);
 		return NULL;
+	}
+	for (int i = 0; i < 2; ++i) {
+		gfxClearTexture(device, G->frame3d[i], (const float[4]) { 0, 0, 0, 0 });
 	}
 	// The rear plane and the polygons that read the target write the depth target as it is; the opaque
 	// polygons test against it.
