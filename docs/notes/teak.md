@@ -15,7 +15,7 @@ by Citra and melonDS) was read for notes only, as Flycast was for arqDC. None of
   then the instruction, then interrupts) and for edge cases its documents leave out.
 - Teakra's hardware test vectors (`teaklite2_tests_result.bin`): each case holds the registers and
   two 512-word memory windows before and after one instruction, recorded on a 3DS's DSP (the same
-  TeakLite II core). Jake approved downloading them on 2026-12-16.
+  TeakLite II core). The maintainer approved downloading them on 2026-12-16.
 
 ## The core
 
