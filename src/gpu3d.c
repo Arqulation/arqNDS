@@ -2701,6 +2701,14 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 			crossed -= crossed > left.ex;
 			lx = crossed < lx ? crossed : lx;
 		}
+		// Where a line segment's two sides are one edge that isn't x-major, anti-aliasing gives it one
+		// pixel a line, covered as a left edge's: from the right as well it would hardly show. A single
+		// dot does hardly show (GBATEK: not at all).
+		bool const thin = line && (d3 & 0x10) && !p->translucent && !wire && mode != 3 && p->minY < p->maxY
+				&& !left.xMajor && !right.xMajor && right.ex - left.ex < 0.01 && left.ex - right.ex < 0.01;
+		if (thin) {
+			rx = lx;
+		}
 		int const x0 = lx < 0 ? 0 : lx;
 		int const x1 = rx > 255 ? 255 : rx;
 		double const width = (double) (right.x - left.x);
@@ -2924,7 +2932,7 @@ static inline __attribute__((always_inline)) void drawPolygon(struct NDS* nds, c
 						double const r = (double) (right.runMax - px + 1) / (right.runMax - right.runMin + 2);
 						c = r < c ? r : c;
 					}
-				} else {
+				} else if (!thin) {
 					double const r = right.ex - px;
 					c = r < c ? r : c;
 				}
