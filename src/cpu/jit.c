@@ -22,7 +22,8 @@
 // the code alone, not on where compiling began: interrupts are taken between blocks, so a run that
 // starts with nothing compiled (after a save state is loaded) takes them where a run that compiled
 // the same code earlier does. A backend (x64/backend.c, a64/backend.c) compiles them; without one,
-// the block interpreter here runs them, and its results are what compiled code must match.
+// the block interpreter runs them, and its results are what compiled code must match: runBlock here an
+// instruction at a time, or plain.inc's loop, which does the same faster.
 
 enum { TABLE_BITS = JIT_TABLE_BITS };
 
@@ -109,6 +110,12 @@ bool jitCreate(struct NDS* nds) {
 		}
 	}
 	nds->jit = j;
+	// (NDS_PLAIN=0 has runBlock run every block; without the memory it does too)
+	const char* plain = getenv("NDS_PLAIN");
+	for (int i = 0; i < 2 && !j->compiles && (!plain || atoi(plain) != 0); ++i) {
+		j->core[i].plain = calloc(MAX_PLAIN, sizeof(struct PlainOp));
+		j->core[i].ops.plainRun(nds, &j->core[i], NULL, 0);
+	}
 	jitFlush(nds);
 	return true;
 }
@@ -132,6 +139,7 @@ void jitDestroy(struct NDS* nds) {
 		free(j->core[i].links);
 		free(j->core[i].entries);
 		free(j->core[i].pages);
+		free(j->core[i].plain);
 	}
 	for (int p = 0; p < CODE_ALL_PAGES; ++p) {
 		free(j->aliases[p].list);
@@ -319,6 +327,7 @@ void jitFlush(struct NDS* nds) {
 		struct JitCore* c = &j->core[i];
 		c->blockCount = 0;
 		c->poolUsed = 0;
+		c->plainUsed = 0;
 		memset(c->table, 0, sizeof(c->table));
 		memset(c->entries, 0, sizeof(struct JitEntry) << TABLE_BITS);
 		for (uint32_t k = 0; k < (1u << TABLE_BITS); ++k) {
@@ -376,7 +385,7 @@ static void addSite(struct LinkSites* l, uint8_t* site) {
 
 // The valid block for a key. Invalidated blocks leave the chain as it's walked: code rewritten and
 // compiled again and again would otherwise leave a longer chain to walk each time.
-static struct Block* lookup(struct JitCore* c, uint32_t key) {
+struct Block* jitFind(struct JitCore* c, uint32_t key) {
 	uint32_t* link = &c->table[slot(key)];
 	for (uint32_t index = *link; index; index = *link) {
 		struct Block* b = &c->blocks[index - 1];
@@ -570,7 +579,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 		return once(nds, c, address, thumb);
 	}
 	// Out of blocks, code memory or link table: start again with nothing compiled.
-	if (c->blockCount == MAX_BLOCKS || c->poolUsed + MAX_INSTS > MAX_POOL || (j->compiles && (j->codeNext + BLOCK_ROOM > j->codeEnd || c->linksUsed > (1u << TABLE_BITS) / 2))) {
+	if (c->blockCount == MAX_BLOCKS || c->poolUsed + MAX_INSTS > MAX_POOL || c->plainUsed + PLAIN_EACH * MAX_INSTS + 1 > MAX_PLAIN || (j->compiles && (j->codeNext + BLOCK_ROOM > j->codeEnd || c->linksUsed > (1u << TABLE_BITS) / 2))) {
 		jitFlush(nds);
 	}
 	uint32_t const first = c->poolUsed;
@@ -607,6 +616,16 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	b->isIdle = readingLoop(&c->pool[first], count, address, &b->idle.written);
 	b->mode = (uint8_t) c->ops.cpu(nds)->mode;
 	b->idle.valid = false;
+	b->to[0] = b->to[1] = b->to[2] = NULL;
+	if (c->plain) {
+		b->plain = &c->plain[c->plainUsed];
+		uint32_t const from = c->plainUsed;
+		c->plainUsed += c->ops.plainOps(&c->pool[first], count, &c->plain[from]);
+		for (uint32_t i = from; i < c->plainUsed; ++i) {
+			c->plain[i].kind = (uint8_t) (c->plain[i].run < 255 ? c->plain[i].run : 255);
+			c->plain[i].run = c->plainAt[c->plain[i].run];
+		}
+	}
 	if (j->compiles) {
 		struct JitLink links[MAX_LINKS];
 		int linkCount = 0;
@@ -623,7 +642,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 		}
 		c->entries[slot(b->key)] = (struct JitEntry) { .key = b->key, .entry = b->entry };
 		for (int i = 0; i < linkCount; ++i) {
-			struct Block* to = lookup(c, links[i].key);
+			struct Block* to = jitFind(c, links[i].key);
 			if (to && to->entry) {
 				backendPatchJump(links[i].site, to->entry);
 			}
@@ -704,7 +723,7 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 			c->enter(nds, fast->entry);
 			continue;
 		}
-		struct Block* b = lookup(c, address | thumb);
+		struct Block* b = jitFind(c, address | thumb);
 		if (!b) {
 			b = compile(nds, core, address, thumb);
 		} else if (b->entry) {
@@ -719,7 +738,11 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 			b->idle.valid = false;
 		}
 		looping = NULL;
-		runBlock(nds, c, cpu, b, b == &j->once ? &j->onceInst : &c->pool[b->first]);
+		if (c->plain && b != &j->once && !nds->jitExit) {
+			c->ops.plainRun(nds, c, b, until);
+		} else {
+			runBlock(nds, c, cpu, b, b == &j->once ? &j->onceInst : &c->pool[b->first]);
+		}
 		if (b->isIdle && cpu->r[15] == (b->key & ~1u) + (thumb ? 2 : 4)) {
 			if (b->idle.valid && idleSame(cpu, &b->idle)) {
 				if (cpu->time < until) {
