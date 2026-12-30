@@ -6,7 +6,6 @@
 
 #include <stdint.h>
 #include <stdio.h>
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -62,6 +61,8 @@ struct Shape {
 	uint32_t translucent;
 };
 
+// A triangle of the Fast mode's strips (fast.vert): the edge's first corner in bits 0-3, and which half it is
+enum { FAST_STRIP = 1 << 7, FAST_STRIP_SECOND = 1 << 6 };
 enum { S_TEXTURED = 1 << 4, S_SMALL = 1 << 5, S_LINE = 1 << 6, S_WBUFFER = 1 << 7 };
 
 // A polygon's corner as lines.frag reads it: its position (x in the low 16 bits, y in the high), its
@@ -473,45 +474,11 @@ static void kind(const struct Polygon* p, uint16_t d3, bool* line, bool* small) 
 	*small = !*line && ((!p->translucent && !wire && !(d3 & 0x30)) || (p->translucent && !(d3 & 8)));
 }
 
-// The Fast mode's part of "small": a polygon that keeps its lower edge draws its last line too, but the GPU's
-// rasterizer leaves it out. Between polygons the next one covers it; on the screen's last line nothing does,
-// and the rear plane showed there. So the corners on that line go one further down their sides, with all
-// that's taken across the polygon (each is linear on the screen) carried on as it was.
-static void lowerEdge(const struct Polygon* p, struct Point* points) {
-	int const n = p->count;
-	struct Point moved[10];
-	for (int k = 0; k < n; ++k) {
-		const struct Vertex* v = &p->v[k];
-		moved[k] = points[k];
-		if (v->sy != HEIGHT - 1) {
-			continue;
-		}
-		int const before = k ? k - 1 : n - 1, after = k + 1 < n ? k + 1 : 0;
-		bool const beforeAbove = p->v[before].sy < v->sy, afterAbove = p->v[after].sy < v->sy;
-		if (beforeAbove && afterAbove) {
-			continue;  // a point, with no edge along the line
-		}
-		int32_t x = v->sx;
-		if (beforeAbove || afterAbove) {
-			int const from = beforeAbove ? before : after;
-			float const step = 1.0f / (float) (v->sy - p->v[from].sy);
-			const struct Point* a = &points[from];
-			struct Point* to = &moved[k];
-			float const iw = to->iw + (to->iw - a->iw) * step;
-			if (iw > 0) {
-				to->depth += (to->depth - a->depth) * step;
-				to->iw = iw;
-				to->r += (to->r - a->r) * step;
-				to->g += (to->g - a->g) * step;
-				to->b += (to->b - a->b) * step;
-				to->s += (to->s - a->s) * step;
-				to->t += (to->t - a->t) * step;
-				x += (int32_t) lrintf((float) (v->sx - p->v[from].sx) * step);
-			}
-		}
-		moved[k].position = ((uint32_t) x & 0xFFFF) | (uint32_t) HEIGHT << 16;
-	}
-	memcpy(points, moved, (size_t) n * sizeof(*points));
+// The Fast mode's part of "small": whether a polygon that keeps its lower edge has it on the screen's last line.
+// The GPU's rasterizer leaves a lower edge's line out. Between polygons the next one covers it; there nothing
+// does, and the rear plane showed. So fast.vert draws a strip under each such edge, one line high.
+static bool lowest(const struct Polygon* p, bool small) {
+	return !small && p->maxY == HEIGHT - 1 && p->minY < HEIGHT - 1;
 }
 
 // The scene's polygons for lines.frag (fast.vert in the Fast mode), with their textures in the atlas, and the list
@@ -528,7 +495,7 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 		kind(p, d3, &line, &small);
 		points += (size_t) p->count;
 		int const count = linesOf(p, small, &top);
-		lines += G->fast ? (size_t) (p->count >= 3 ? p->count - 2 : 0) : (size_t) count;
+		lines += G->fast ? (size_t) (p->count >= 3 ? p->count - 2 + (lowest(p, small) ? p->count * 2 : 0) : 0) : (size_t) count;
 	}
 	size_t const head = (size_t) scene->count * sizeof(struct Shape) + points * sizeof(struct Point);
 	*linesAt = (uint32_t) (head / 16);
@@ -594,9 +561,6 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 			if (n < 3 || line || wire || ((p->attr >> 4) & 3) == 3 || maxX < 0 || minX >= WIDTH) {
 				continue;
 			}
-			if (!small && p->maxY == HEIGHT - 1) {
-				lowerEdge(p, point - n);
-			}
 			bool const blended = p->translucent && (d3 & 8);
 			int const fk = (blended ? FAST_TRANSLUCENT : 0) | (!p->translucent || (p->attr & (1u << 11)) ? FAST_DEPTH_WRITE : 0) |
 			               (p->attr & (1u << 14) ? FAST_EQUAL : 0);
@@ -608,6 +572,14 @@ static int polygons(struct Gpu* G, struct NDS* nds, const struct Gpu3dScene* sce
 			for (int k = 1; k + 1 < n; ++k) {
 				*out++ = (uint32_t) i << 8 | (uint32_t) k;
 				run->count++;
+			}
+			for (int k = 0; k < n && lowest(p, small); ++k) {
+				const struct Vertex *a = &p->v[k], *b = &p->v[k + 1 < n ? k + 1 : 0];
+				if (a->sy == HEIGHT - 1 && b->sy == HEIGHT - 1 && a->sx != b->sx) {
+					*out++ = (uint32_t) i << 8 | FAST_STRIP | (uint32_t) k;
+					*out++ = (uint32_t) i << 8 | FAST_STRIP | FAST_STRIP_SECOND | (uint32_t) k;
+					run->count += 2;
+				}
 			}
 			continue;
 		}
