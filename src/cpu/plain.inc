@@ -57,7 +57,10 @@ enum {
 	// Loads and stores: by enum MemKind's order, then by where the address comes from.
 	P_MEM,
 	P_ALU = P_MEM + 8 * 9,
-	P_KINDS = P_ALU + 16 * 6 * 2,
+	// A comparison and the branch or the skip on what it says, in one: the comparison, by PAIR_ below,
+	// then the condition, a branch's first.
+	P_PAIR = P_ALU + 16 * 6 * 2,
+	P_KINDS = P_PAIR + 5 * 14 * 2,
 };
 
 // Where a load's or store's address comes from: the base with a constant, a register (shifted left) or
@@ -66,6 +69,24 @@ enum { AT_IMM, AT_REG, AT_OFFSET, AT_BACK = 3, AT_AFTER = 6 };
 // The second operand: a constant, a register, one shifted by a constant from 1 to 31, or what P_SHIFT
 // or P_ROR worked out.
 enum { BY_IMM, BY_REG, BY_LSL, BY_LSR, BY_ASR, BY_SHIFTED };
+
+// Which comparisons pair up: the ones games are full of.
+enum { PAIR_CMP_IMM, PAIR_CMP_REG, PAIR_TST_IMM, PAIR_AND_IMM, PAIR_SUB_IMM };
+
+static int ARM(plainPair)(int kind, int next) {
+	int const first = kind == P_ALU + (ALU_CMP * 6 + BY_IMM) * 2 + 1 ? PAIR_CMP_IMM :
+		kind == P_ALU + (ALU_CMP * 6 + BY_REG) * 2 + 1 ? PAIR_CMP_REG :
+		kind == P_ALU + (ALU_TST * 6 + BY_IMM) * 2 + 1 ? PAIR_TST_IMM :
+		kind == P_ALU + (ALU_AND * 6 + BY_IMM) * 2 + 1 ? PAIR_AND_IMM :
+		kind == P_ALU + (ALU_SUB * 6 + BY_IMM) * 2 + 1 ? PAIR_SUB_IMM : -1;
+	if (first < 0) {
+		return kind;
+	}
+	if (next >= P_B && next < P_B + 14) {
+		return P_PAIR + first * 28 + next - P_B;
+	}
+	return next >= P_SKIP && next < P_SKIP + 14 ? P_PAIR + first * 28 + 14 + next - P_SKIP : kind;
+}
 
 static int ARM(plainMemKind)(const struct Inst* in) {
 	const struct Operand* const by = &in->op2;
@@ -259,6 +280,9 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 		}
 	}
 	*op++ = (struct PlainOp) { .run = P_END, .at = (uint8_t) (count - 1), .before = (uint16_t) cost };
+	for (struct PlainOp* pair = ops; pair < op - 1; ++pair) {
+		pair->run = ARM(plainPair)(pair->run, pair[1].run);
+	}
 	return (uint32_t) (op - ops);
 }
 
@@ -320,7 +344,16 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 		ON_ALU(ALU_AND, 1), ON_ALU(ALU_EOR, 1), ON_ALU(ALU_SUB, 1), ON_ALU(ALU_RSB, 1), ON_ALU(ALU_ADD, 1), ON_ALU(ALU_ADC, 1),
 		ON_ALU(ALU_SBC, 1), ON_ALU(ALU_RSC, 1), ON_ALU(ALU_ORR, 1), ON_ALU(ALU_MOV, 1), ON_ALU(ALU_BIC, 1), ON_ALU(ALU_MVN, 1),
 		ON_ALU(ALU_TST, 1), ON_ALU(ALU_TEQ, 1), ON_ALU(ALU_CMP, 1), ON_ALU(ALU_CMN, 1),
+#define ON_PAIR(first, kind) \
+	[P_PAIR + (first) * 28 + (kind)] = &&on_pair_##first##_##kind - &&on_P_END, [P_PAIR + (first) * 28 + 14 + (kind)] = &&on_skip_##first##_##kind - &&on_P_END
+#define ON_PAIRS(first) \
+		ON_PAIR(first, 0x0), ON_PAIR(first, 0x1), ON_PAIR(first, 0x2), ON_PAIR(first, 0x3), ON_PAIR(first, 0x4), \
+		ON_PAIR(first, 0x5), ON_PAIR(first, 0x6), ON_PAIR(first, 0x7), ON_PAIR(first, 0x8), ON_PAIR(first, 0x9), \
+		ON_PAIR(first, 0xA), ON_PAIR(first, 0xB), ON_PAIR(first, 0xC), ON_PAIR(first, 0xD)
+		ON_PAIRS(PAIR_CMP_IMM), ON_PAIRS(PAIR_CMP_REG), ON_PAIRS(PAIR_TST_IMM), ON_PAIRS(PAIR_AND_IMM), ON_PAIRS(PAIR_SUB_IMM),
 	};
+#undef ON_PAIR
+#undef ON_PAIRS
 #undef ONE
 #undef ON_CONDITION
 #undef ON_ACCESS
@@ -376,6 +409,55 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 	CONDITION(0xC, z && !((n ^ v) >> 31))
 	CONDITION(0xD, !z || (n ^ v) >> 31)
 #undef CONDITION
+// A comparison, then its branch or skip, which is the operation after it.
+#define PAIR_TESTS(first, x, y, kind, passes) \
+	on_pair_##first##_##kind: \
+		COMPARE_##first(x, y) \
+		++op; \
+		if (passes) { \
+			goto branch; \
+		} \
+		goto end; \
+	on_skip_##first##_##kind: \
+		COMPARE_##first(x, y) \
+		++op; \
+		if (!(passes)) { \
+			op += op->imm; \
+		} \
+		NEXT;
+#define COMPARE_PAIR_CMP_IMM(x, y) { uint32_t const a = x, d = a - (y); cf = a >= (y); v = (a ^ (y)) & (a ^ d); n = z = d; }
+#define COMPARE_PAIR_CMP_REG(x, y) { uint32_t const a = x, e = y, d = a - e; cf = a >= e; v = (a ^ e) & (a ^ d); n = z = d; }
+#define COMPARE_PAIR_TST_IMM(x, y) { n = z = (x) & (y); cf = op->shift < 2 ? op->shift : cf; }
+#define COMPARE_PAIR_AND_IMM(x, y) { r[op->rd] = n = z = (x) & (y); cf = op->shift < 2 ? op->shift : cf; }
+#define COMPARE_PAIR_SUB_IMM(x, y) { uint32_t const a = x, d = a - (y); cf = a >= (y); v = (a ^ (y)) & (a ^ d); r[op->rd] = n = z = d; }
+#define PAIRS(first, x, y) \
+	PAIR_TESTS(first, x, y, 0x0, !z) \
+	PAIR_TESTS(first, x, y, 0x1, z) \
+	PAIR_TESTS(first, x, y, 0x2, cf) \
+	PAIR_TESTS(first, x, y, 0x3, !cf) \
+	PAIR_TESTS(first, x, y, 0x4, n >> 31) \
+	PAIR_TESTS(first, x, y, 0x5, !(n >> 31)) \
+	PAIR_TESTS(first, x, y, 0x6, v >> 31) \
+	PAIR_TESTS(first, x, y, 0x7, !(v >> 31)) \
+	PAIR_TESTS(first, x, y, 0x8, cf && z) \
+	PAIR_TESTS(first, x, y, 0x9, !cf || !z) \
+	PAIR_TESTS(first, x, y, 0xA, !((n ^ v) >> 31)) \
+	PAIR_TESTS(first, x, y, 0xB, (n ^ v) >> 31) \
+	PAIR_TESTS(first, x, y, 0xC, z && !((n ^ v) >> 31)) \
+	PAIR_TESTS(first, x, y, 0xD, !z || (n ^ v) >> 31)
+	PAIRS(PAIR_CMP_IMM, r[op->rn], op->imm)
+	PAIRS(PAIR_CMP_REG, r[op->rn], r[op->rm])
+	PAIRS(PAIR_TST_IMM, r[op->rn], op->imm)
+	PAIRS(PAIR_AND_IMM, r[op->rn], op->imm)
+	PAIRS(PAIR_SUB_IMM, r[op->rn], op->imm)
+#undef PAIRS
+#undef PAIR_TESTS
+#undef COMPARE_PAIR_CMP_IMM
+#undef COMPARE_PAIR_CMP_REG
+#undef COMPARE_PAIR_TST_IMM
+#undef COMPARE_PAIR_AND_IMM
+#undef COMPARE_PAIR_SUB_IMM
+
 	on_P_BL:
 		r[14] = (b->key & 1) ? (INST->address + 2) | 1 : INST->address + 4;
 		goto branch;
