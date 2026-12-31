@@ -1692,7 +1692,7 @@ static void relax(void) {
 }
 
 // Waiting for the drawing threads: spinning first, then giving the core away.
-static void wait(int* spins) {
+static void drawWait(int* spins) {
 	if (++*spins < SPINS) {
 		relax();
 	} else {
@@ -2113,7 +2113,7 @@ void video2dSync(struct NDS* nds) {
 	int spins = 0;
 	for (int i = 0; i < queue.drawers; ++i) {
 		while (atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire) != queued) {
-			wait(&spins);
+			drawWait(&spins);
 		}
 	}
 	applyAll(nds);
@@ -2145,7 +2145,7 @@ void video2dSyncEngine(struct NDS* nds, int engine) {
 	int const from = engine ? queue.drawersA : 0, to = engine ? queue.drawers : queue.drawersA;
 	for (int i = from; i < to; ++i) {
 		while (atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire) != queued) {
-			wait(&spins);
+			drawWait(&spins);
 		}
 	}
 	applyWrites(nds, engine, writeLog[engine].put);
@@ -2166,7 +2166,7 @@ void video2dDrawnA(struct NDS* nds, unsigned n) {
 	int spins = 0;
 	for (int i = 0; i < queue.drawersA; ++i) {
 		while ((int) (n - atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire)) > 0) {
-			wait(&spins);
+			drawWait(&spins);
 		}
 	}
 }
@@ -2345,7 +2345,7 @@ static void waitLast(void) {
 	int spins = 0;
 	for (int i = 0; i < queue.drawers; ++i) {
 		while ((int) (late.lastQueued - atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire)) > 0) {
-			wait(&spins);
+			drawWait(&spins);
 		}
 	}
 }
@@ -2463,7 +2463,7 @@ void video2dRenderLine(struct NDS* nds, int line) {
 		for (int i = 0; i < queue.drawers; ++i) {
 			unsigned drawn;
 			while (queued - (drawn = atomic_load_explicit(&queue.drawn[i].n, memory_order_acquire)) >= QUEUE) {
-				wait(&spins);
+				drawWait(&spins);
 			}
 			room = queued - drawn > queued - room ? drawn : room;
 		}
