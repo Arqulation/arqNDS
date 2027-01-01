@@ -33,6 +33,8 @@ enum {
 	P_PC,
 	P_JUMP,
 	P_JUMP_LOADED,
+	// After an LDM that loads the PC: the block it last went on to (nothing to run).
+	P_LINK,
 	P_LR,
 	P_MRS,
 	P_MSR,
@@ -175,12 +177,14 @@ static int ARM(plainKind)(const struct Inst* in, struct PlainOp* op) {
 		return in->accumulate ? (in->signedMul ? P_SMLAL : P_UMLAL) : in->signedMul ? P_SMULL : P_UMULL;
 	case I_B:
 		op->imm = in->target;
+		op->link = 0;
 		return in->link ? P_BL : P_B + in->cond;
 	case I_BL1:
 		op->imm = in->target;
 		return P_LR;
 	case I_BX:
 		op->rm = in->rm;
+		op->imm = 0;
 		return in->rm == 15 ? P_SLOW : in->link ? P_BLXR : P_BX;
 	case I_SWP:
 		op->rm = in->rm;
@@ -201,6 +205,7 @@ static int ARM(plainKind)(const struct Inst* in, struct PlainOp* op) {
 #if ARM_V5TE
 	case I_BLX:
 		op->imm = in->target;
+		op->link = 0;
 		return P_BLX;
 	case I_CLZ:
 		op->rm = in->rm;
@@ -239,6 +244,7 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 		// Thumb's BL is two instructions, and the first says where it goes but for the last bits.
 		if (i && insts[i - 1].in.kind == I_BL1 && (in->kind == I_BL2 || in->kind == I_BLX2)) {
 			made.imm = insts[i - 1].in.target + in->target;
+			made.link = 0;
 			made.run = P_BL;
 			if (in->kind == I_BLX2) {
 				made.imm &= ~3u;
@@ -265,13 +271,19 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 		if (kind >= P_MEM && kind < P_ALU && (kind - P_MEM) % 3 == AT_OFFSET) {
 			*op = here;
 			op->run = P_OFFSET;
-			op++->rd = !in->up;
+			op->rd = !in->up;
+			op->rn = in->op2.type;
+			op->rm = in->op2.rm;
+			op++->shift = in->op2.amount;
 		}
 		made.run = kind;
 		*op++ = made;
 		if (kind >= P_MEM && in->rd == 15 && !(in->kind == I_ALU && isTest(in->op))) {
 			*op = here;
 			op++->run = in->kind == I_ALU ? P_JUMP : P_JUMP_LOADED;
+		} else if (kind == P_LDM && (in->list & 0x8000)) {
+			*op = here;
+			op++->run = P_LINK;
 		}
 		if (skip) {
 			*skip = here;
@@ -279,7 +291,9 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 			skip->imm = (uint32_t) (op - skip - 1);
 		}
 	}
-	*op++ = (struct PlainOp) { .run = P_END, .at = (uint8_t) (count - 1), .before = (uint16_t) cost };
+	// Its constant is the key of what follows the block, which is also what a call there leaves in r14.
+	const struct Inst* const last = &insts[count - 1].in;
+	*op++ = (struct PlainOp) { .run = P_END, .imm = last->thumb ? (last->address + 2) | 1 : last->address + 4, .at = (uint8_t) (count - 1), .before = (uint16_t) cost };
 	for (struct PlainOp* pair = ops; pair < op - 1; ++pair) {
 		pair->run = ARM(plainPair)(pair->run, pair[1].run);
 	}
@@ -288,11 +302,12 @@ static uint32_t ARM(plainOps)(const struct JitInst* insts, int count, struct Pla
 
 // Runs from a block on for as long as each goes on to one that is made, up to the slice's end. The CPU
 // is left between two blocks, as runBlock leaves it.
-static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, int64_t const until) {
+static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct PlainOp* head, int64_t const until) {
 	struct ArmCpu* const cpu = ARM_CPU(nds);
 	uint32_t* const r = cpu->r;
 	const uintptr_t* const pages = c->pages;
-	const struct PlainOp* op;
+	struct PlainOp* const plain = c->plain;
+	struct PlainOp* op;
 	int64_t time = cpu->time;
 	// N and V in bit 31, Z when z is 0, and C as 0 or 1.
 	uint32_t n = cpu->cpsr, z = ~cpu->cpsr & PSR_Z, cf = cpu->cpsr >> 29 & 1, v = cpu->cpsr << 3;
@@ -300,12 +315,13 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 	uintptr_t page;
 	// Whether a block has jumped to another since r15 and what ARM(stepReload) keeps were written.
 	bool jumped = false;
-	struct Block* go;
-	int which;
+	struct PlainOp* go;
+	// Where the operation that ends the block keeps the one it goes on to, if it does.
+	uint32_t* link;
 #define FLAGS_OUT() (cpu->cpsr = (cpu->cpsr & 0x0FFFFFFF) | (n & PSR_N) | (z ? 0 : PSR_Z) | cf << 29 | v >> 31 << 28)
 #define FLAGS_IN() (n = cpu->cpsr, z = ~cpu->cpsr & PSR_Z, cf = cpu->cpsr >> 29 & 1, v = cpu->cpsr << 3)
-#define INST (&c->pool[b->first + op->at].in)
-#define PC (pcRead(INST))
+#define INST (&c->pool[c->blocks[head->link].first + op->at].in)
+#define PC ((head->imm & 1) ? (head->imm & ~1u) + op->at * 2u + 4 : head->imm + op->at * 4u + 8)
 #define JUMPED() { if (jumped) { cpu->fetchSeq = false; cpu->irqMasked = cpu->cpsr & PSR_I; jumped = false; } }
 // The time and r15 as an access to I/O wants them, and what is left to do after it.
 #define BEFORE() (cpu->time = time + op->before, r[15] = PC)
@@ -330,7 +346,7 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 	ON_FORM(what, BY_LSR, flags), ON_FORM(what, BY_ASR, flags), ON_FORM(what, BY_SHIFTED, flags)
 	static const int32_t on[P_KINDS] = {
 		ONE(P_END), ONE(P_SLOW), ONE(P_CALL), ONE(P_BL), ONE(P_BLX), ONE(P_BX), ONE(P_BLXR),
-		ONE(P_PC), ONE(P_JUMP), ONE(P_JUMP_LOADED), ONE(P_LR), ONE(P_MRS), ONE(P_MSR), ONE(P_CLZ),
+		ONE(P_PC), ONE(P_JUMP), ONE(P_JUMP_LOADED), ONE(P_LINK), ONE(P_LR), ONE(P_MRS), ONE(P_MSR), ONE(P_CLZ),
 		ONE(P_MUL), ONE(P_MULS), ONE(P_MLA), ONE(P_UMULL), ONE(P_SMULL), ONE(P_UMLAL), ONE(P_SMLAL),
 		ONE(P_LDM), ONE(P_STM), ONE(P_LITERAL), ONE(P_ROR), ONE(P_OFFSET), ONE(P_SWP), ONE(P_SWPB),
 		[P_B + COND_AL] = &&branch - &&on_P_END,
@@ -360,25 +376,28 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 #undef ON_FORM
 #undef ON_ALU
 	// (asked only for where they are)
-	if (!b) {
+	if (!head) {
 		c->plainAt = on;
 		return;
 	}
-	op = b->plain;
+	op = head;
 	const char* const base = &&on_P_END;
 #define NEXT goto *(base + (++op)->run)
-	goto *(base + op->run);
+	NEXT;
 
 	on_P_END:
 	end:
+		// (from a branch that isn't taken too, which ends its block: with op on to P_END)
 		time += op->before;
-		go = b->to[0];
-		if (time < until && go && go->valid) {
+		go = plain + op->link;
+		if (time < until && op->link && go->before) {
 			goto gone;
 		}
-		to = INST->address + ((b->key & 1) ? 2 : 4);
-		which = 0;
+		to = op->imm & ~1u;
+		link = &op->link;
 		goto next;
+	on_P_LINK:
+		NEXT;
 	on_P_CALL:
 		ARM(stepExecute)(nds, INST);
 		NEXT;
@@ -393,6 +412,7 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 		if (passes) { \
 			goto branch; \
 		} \
+		++op; \
 		goto end;
 	CONDITION(0x0, !z)
 	CONDITION(0x1, z)
@@ -417,6 +437,7 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 		if (passes) { \
 			goto branch; \
 		} \
+		++op; \
 		goto end; \
 	on_skip_##first##_##kind: \
 		COMPARE_##first(x, y) \
@@ -458,36 +479,39 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 #undef COMPARE_PAIR_AND_IMM
 #undef COMPARE_PAIR_SUB_IMM
 
+	// (a call ends its block, so P_END is next)
 	on_P_BL:
-		r[14] = (b->key & 1) ? (INST->address + 2) | 1 : INST->address + 4;
+		r[14] = op[1].imm;
 		goto branch;
 	branch:
 		to = op->imm;
 		time += op->before;
 		jumped = true;
-		go = b->to[1];
-		if (time < until && go && go->valid) {
+		go = plain + op->link;
+		if (time < until && op->link && go->before) {
 			goto gone;
 		}
-		which = 1;
+		link = &op->link;
 		goto next;
 	on_P_BLX:
-		r[14] = (b->key & 1) ? (INST->address + 2) | 1 : INST->address + 4;
+		r[14] = op[1].imm;
 		cpu->cpsr ^= PSR_T;
 		goto branch;
 	on_P_BX:
 	on_P_BLXR:
 		to = r[op->rm];
 		if (op->kind == P_BLXR) {
-			r[14] = (b->key & 1) ? (INST->address + 2) | 1 : INST->address + 4;
+			r[14] = op[1].imm;
 		}
 		cpu->cpsr = (cpu->cpsr & ~(uint32_t) PSR_T) | ((to & 1) ? PSR_T : 0);
+		link = &op->imm;
 		goto jump;
 	on_P_PC:
 		r[15] = op->imm;
 		NEXT;
 	on_P_JUMP:
 		to = r[15];
+		link = &op->imm;
 		goto jump;
 	on_P_LR:
 		r[14] = op->imm;
@@ -666,7 +690,11 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 			NEXT;
 		}
 	}
+		link = &op[1].imm;
+		goto loaded;
 	on_P_JUMP_LOADED:
+		link = &op->imm;
+	loaded:
 		to = r[15];
 #if ARM_V5TE
 		if (ARM_INTERWORK(nds)) {
@@ -708,7 +736,9 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 		NEXT;
 
 	on_P_OFFSET:
-		shifted = ARM(offsetOf)(nds, &INST->op2);
+		value = r[op->rm];
+		shifted = op->rn == SHIFT_LSL ? value << op->shift : op->rn == SHIFT_LSR ? (op->shift ? value >> op->shift : 0) :
+			op->rn == SHIFT_ASR ? (uint32_t) ((int32_t) value >> (op->shift ? op->shift : 31)) : ARM(ror32)(value, op->shift);
 		shifted = op->rd ? -shifted : shifted;
 		NEXT;
 	on_P_SWP:
@@ -817,12 +847,12 @@ static void ARM(plainRun)(struct NDS* nds, struct JitCore* c, struct Block* b, i
 		if (nds->jitExit || jitMustStop(nds, PLAIN_CORE)) {
 			goto stop;
 		}
-		if (r[15] == pc && !(cpu->cpsr & PSR_T) == !(b->key & 1)) {
+		if (r[15] == pc && !(cpu->cpsr & PSR_T) == !(head->imm & 1)) {
 			NEXT;
 		}
 		time += op->before;
 		to = r[15] - ((cpu->cpsr & PSR_T) ? 2 : 4);
-		which = 2;
+		link = NULL;
 		goto next;
 	}
 
@@ -830,26 +860,29 @@ jump:
 	time += op->before;
 	to &= ~1u;
 	jumped = true;
-	go = b->to[2];
-	if (time < until && go && go->valid && go->key == ((cpu->cpsr & PSR_T) ? to | 1 : to & ~3u)) {
+	go = plain + *link;
+	if (time < until && *link && go->before && go->imm == ((cpu->cpsr & PSR_T) ? to | 1 : to & ~3u)) {
 		goto gone;
 	}
-	which = 2;
 next:
 	// The next block looked up, if it's made, and kept for the next time. One that only reads is left
 	// to jitRun, which keeps its passes.
-	if (time >= until || b->isIdle) {
+	if (time >= until || head->at) {
+		c->plainNext = link ? *link : 0;
 		goto leave;
 	}
-	go = jitFind(c, (cpu->cpsr & PSR_T) ? to | 1 : to & ~3u);
-	if (!go || go->isIdle) {
+	value = plainFind(c, (cpu->cpsr & PSR_T) ? to | 1 : to & ~3u);
+	go = plain + value;
+	if (!value || go->at) {
 		goto leave;
 	}
-	b->to[which] = go;
+	if (link) {
+		*link = value;
+	}
 gone:
-	b = go;
-	op = b->plain;
-	goto *(base + op->run);
+	head = go;
+	op = go;
+	NEXT;
 leave:
 	JUMPED()
 	cpu->time = time;

@@ -58,7 +58,7 @@ struct JitCpu {
 	// Without a backend (plain.inc): a block's operations worked out from its instructions (how
 	// many is returned), and run, going on to the blocks after it until the slice's end.
 	uint32_t (*plainOps)(const struct JitInst*, int count, struct PlainOp*);
-	void (*plainRun)(struct NDS*, struct JitCore*, struct Block*, int64_t until);
+	void (*plainRun)(struct NDS*, struct JitCore*, struct PlainOp* head, int64_t until);
 };
 
 void arm9JitCpu(struct JitCpu*);

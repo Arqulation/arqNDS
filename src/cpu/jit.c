@@ -114,6 +114,11 @@ bool jitCreate(struct NDS* nds) {
 	const char* plain = getenv("NDS_PLAIN");
 	for (int i = 0; i < 2 && !j->compiles && (!plain || atoi(plain) != 0); ++i) {
 		j->core[i].plain = calloc(MAX_PLAIN, sizeof(struct PlainOp));
+		j->core[i].near = calloc(1u << PLAIN_NEAR_BITS, sizeof(struct PlainNear));
+		if (!j->core[i].near) {
+			free(j->core[i].plain);
+			j->core[i].plain = NULL;
+		}
 		j->core[i].ops.plainRun(nds, &j->core[i], NULL, 0);
 	}
 	jitFlush(nds);
@@ -140,6 +145,7 @@ void jitDestroy(struct NDS* nds) {
 		free(j->core[i].entries);
 		free(j->core[i].pages);
 		free(j->core[i].plain);
+		free(j->core[i].near);
 	}
 	for (int p = 0; p < CODE_ALL_PAGES; ++p) {
 		free(j->aliases[p].list);
@@ -305,7 +311,7 @@ void jitMemoryChanged(struct NDS* nds) {
 	struct Jit* j = nds->jit;
 	if (!j->uncached && memcmp(map, j->map, sizeof(map))) {
 		if (++j->mapChanges > MAP_CHANGES) {
-			j->uncached = true;
+			j->uncached = j->apart = true;
 		} else {
 			jitFlush(nds);
 		}
@@ -327,7 +333,12 @@ void jitFlush(struct NDS* nds) {
 		struct JitCore* c = &j->core[i];
 		c->blockCount = 0;
 		c->poolUsed = 0;
-		c->plainUsed = 0;
+		// (0 is no block's)
+		c->plainUsed = 1;
+		c->plainNext = 0;
+		if (c->near) {
+			memset(c->near, 0, sizeof(*c->near) << PLAIN_NEAR_BITS);
+		}
 		memset(c->table, 0, sizeof(c->table));
 		memset(c->entries, 0, sizeof(struct JitEntry) << TABLE_BITS);
 		for (uint32_t k = 0; k < (1u << TABLE_BITS); ++k) {
@@ -343,6 +354,7 @@ void jitFlush(struct NDS* nds) {
 	j->codeNext = j->codeStart;
 	currentMap(nds, j->map);
 	j->uncached = false;
+	j->apart = j->core[0].plain || j->core[1].plain;
 	mapAll(nds);
 }
 
@@ -443,6 +455,9 @@ void jitInvalidate(struct NDS* nds, int page, uint32_t offset) {
 		struct Block* b = &j->core[entry >> 31].blocks[entry & 0x7FFFFFFF];
 		if (offset < b->end && offset + 4 > b->start) {
 			b->valid = false;
+			if (b->plain) {
+				b->plain->before = 0;
+			}
 			struct JitEntry* fast = &j->core[entry >> 31].entries[slot(b->key)];
 			if (b->entry && fast->entry == b->entry) {
 				fast->entry = NULL;
@@ -579,7 +594,7 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 		return once(nds, c, address, thumb);
 	}
 	// Out of blocks, code memory or link table: start again with nothing compiled.
-	if (c->blockCount == MAX_BLOCKS || c->poolUsed + MAX_INSTS > MAX_POOL || c->plainUsed + PLAIN_EACH * MAX_INSTS + 1 > MAX_PLAIN || (j->compiles && (j->codeNext + BLOCK_ROOM > j->codeEnd || c->linksUsed > (1u << TABLE_BITS) / 2))) {
+	if (c->blockCount == MAX_BLOCKS || c->poolUsed + MAX_INSTS > MAX_POOL || c->plainUsed + PLAIN_EACH * MAX_INSTS + 2 > MAX_PLAIN || (j->compiles && (j->codeNext + BLOCK_ROOM > j->codeEnd || c->linksUsed > (1u << TABLE_BITS) / 2))) {
 		jitFlush(nds);
 	}
 	uint32_t const first = c->poolUsed;
@@ -616,10 +631,11 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	b->isIdle = readingLoop(&c->pool[first], count, address, &b->idle.written);
 	b->mode = (uint8_t) c->ops.cpu(nds)->mode;
 	b->idle.valid = false;
-	b->to[0] = b->to[1] = b->to[2] = NULL;
+	b->plain = NULL;
 	if (c->plain) {
 		b->plain = &c->plain[c->plainUsed];
-		uint32_t const from = c->plainUsed;
+		*b->plain = (struct PlainOp) { .link = index, .imm = b->key, .before = 1, .at = b->isIdle };
+		uint32_t const from = ++c->plainUsed;
 		c->plainUsed += c->ops.plainOps(&c->pool[first], count, &c->plain[from]);
 		for (uint32_t i = from; i < c->plainUsed; ++i) {
 			c->plain[i].kind = (uint8_t) (c->plain[i].run < 255 ? c->plain[i].run : 255);
@@ -691,7 +707,25 @@ bool jitMustStop(struct NDS* nds, int core) {
 	return cpu->halted || (!(cpu->cpsr & PSR_I) && irqLine(nds, core));
 }
 
-void jitRun(struct NDS* nds, int which, int64_t until) {
+// Goes on in the block interpreter's loop from where the last slice stopped, or another block that is
+// made. The loops that only read are left to the run loop, and false returned.
+static bool plainGo(struct NDS* nds, struct JitCore* c, uint32_t key, int64_t until) {
+	uint32_t at = c->plainNext;
+	if (!at || c->plain[at].imm != key || !c->plain[at].before) {
+		at = plainFind(c, key);
+	}
+	if (!at || c->plain[at].at) {
+		return false;
+	}
+	c->ops.plainRun(nds, c, &c->plain[at], until);
+	return true;
+}
+
+static void runPlain(struct NDS* nds, int which, int64_t until);
+
+// The run loop, made once for the block interpreter and once for the rest: compiled code comes back
+// here thousands of times a frame, and a test more each time is measurable.
+static inline __attribute__((always_inline)) void runUntil(struct NDS* nds, int which, int64_t until, bool const plain) {
 	struct Jit* j = nds->jit;
 	int const core = which == 7;
 	struct JitCore* c = &j->core[core];
@@ -711,8 +745,18 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 		}
 		bool const thumb = cpu->cpsr & PSR_T;
 		uint32_t const address = (cpu->r[15] - (thumb ? 2 : 4)) & ~(thumb ? 1u : 3u);
-		if (j->uncached) {
-			runBlock(nds, c, cpu, once(nds, c, address, thumb), &j->onceInst);
+		if (plain ? j->uncached : j->apart) {
+			if (!plain && c->plain) {
+				runPlain(nds, which, until);
+				return;
+			}
+			if (j->uncached) {
+				runBlock(nds, c, cpu, once(nds, c, address, thumb), &j->onceInst);
+				looping = NULL;
+				continue;
+			}
+		}
+		if (plain && !nds->jitExit && plainGo(nds, c, address | thumb, until)) {
 			looping = NULL;
 			continue;
 		}
@@ -738,8 +782,8 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 			b->idle.valid = false;
 		}
 		looping = NULL;
-		if (c->plain && b != &j->once && !nds->jitExit) {
-			c->ops.plainRun(nds, c, b, until);
+		if (plain && b != &j->once && !nds->jitExit) {
+			c->ops.plainRun(nds, c, b->plain, until);
 		} else {
 			runBlock(nds, c, cpu, b, b == &j->once ? &j->onceInst : &c->pool[b->first]);
 		}
@@ -754,4 +798,12 @@ void jitRun(struct NDS* nds, int which, int64_t until) {
 			}
 		}
 	}
+}
+
+static __attribute__((noinline)) void runPlain(struct NDS* nds, int which, int64_t until) {
+	runUntil(nds, which, until, true);
+}
+
+void jitRun(struct NDS* nds, int which, int64_t until) {
+	runUntil(nds, which, until, false);
 }

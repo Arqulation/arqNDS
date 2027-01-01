@@ -38,10 +38,20 @@ struct JitInst {
 // An instruction as the block interpreter's loop runs it (plain.inc): what it does, its registers and
 // its constant, which of the block's instructions it is, and the fetches' cycles from the block's
 // start up to its own.
+//
+// Before a block's first is its head, which isn't run: the block's index in link, its key in imm,
+// whether it's still valid in before and whether it's a reading loop in at. What goes on to another
+// block keeps where that one's head is (an index in JitCore.plain, 0 for none yet): then all that going
+// there takes is beside the operations it runs next.
 struct PlainOp {
 	// Where in plainRun it's run (while the operations are worked out: its kind).
 	int32_t run;
-	uint8_t rd, rn, rm, shift;
+	union {
+		struct {
+			uint8_t rd, rn, rm, shift;
+		};
+		uint32_t link;
+	};
 	uint32_t imm;
 	uint16_t before;
 	uint8_t at;
@@ -98,10 +108,8 @@ struct Block {
 	uint16_t count;
 	bool valid;
 	uint32_t first;
-	// For the block interpreter: its operations, and the blocks it last went on to, past its end, by a
-	// branch and by a jump to an address in a register.
-	const struct PlainOp* plain;
-	struct Block* to[3];
+	// For the block interpreter: its head, with its operations after it.
+	struct PlainOp* plain;
 	// Its code, and the jump near its start that a change to the code it came from points at
 	// leave, which sets r15 to the block's address and goes back to the run loop.
 	uint8_t* entry;
@@ -122,6 +130,16 @@ struct LinkSites {
 	uint32_t count, capacity;
 	uint8_t** sites;
 };
+
+struct PlainNear {
+	uint32_t key, link;
+};
+
+enum { PLAIN_NEAR_BITS = 10 };
+
+static inline uint32_t plainNear(uint32_t key) {
+	return (key ^ key >> PLAIN_NEAR_BITS) & ((1u << PLAIN_NEAR_BITS) - 1);
+}
 
 struct JitCore {
 	struct JitCpu ops;
@@ -156,6 +174,10 @@ struct JitCore {
 	uint8_t* dispatchCpu;
 	uint8_t* mem[8];
 	uint8_t* shift[4];
+	// Where the heads of blocks lately gone on to are, by plainNear of their keys, and of the one the
+	// last slice ended before: the whole table is too large to stay in a small processor's cache.
+	struct PlainNear* near;
+	uint32_t plainNext;
 };
 
 // Per code page, the blocks compiled from it: core in bit 31, block index below; and the bytes they
@@ -191,6 +213,8 @@ struct Jit {
 	// frame: both cores run an instruction at a time, keeping nothing.
 	int mapChanges;
 	bool uncached;
+	// That, or the block interpreter: the one test that compiled code's run loop makes for both.
+	bool apart;
 	struct JitCore core[2];
 	struct PageBlocks pages[CODE_ALL_PAGES];
 	// A block of one instruction, for code that isn't kept (VRAM, I/O).
@@ -205,6 +229,21 @@ static inline size_t jitCpuOffset(int core) {
 
 // The valid block for a key, or NULL.
 struct Block* jitFind(struct JitCore*, uint32_t key);
+
+// The head of the valid block for a key, as an index in JitCore.plain, or 0.
+static inline uint32_t plainFind(struct JitCore* c, uint32_t key) {
+	struct PlainNear* const near = &c->near[plainNear(key)];
+	if (near->link && near->key == key && c->plain[near->link].before) {
+		return near->link;
+	}
+	const struct Block* const b = jitFind(c, key);
+	if (!b) {
+		return 0;
+	}
+	near->key = key;
+	near->link = (uint32_t) (b->plain - c->plain);
+	return near->link;
+}
 
 // With NDS_PERFMAP set, names generated code for perf in /tmp/perf-<pid>.map.
 void jitNameCode(const void* start, const void* end, const char* name);
