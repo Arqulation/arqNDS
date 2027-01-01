@@ -378,8 +378,6 @@ struct Compiler {
 	// Whether each instruction's flags are read before being written again.
 	bool live[MAX_INSTS];
 	bool flagsLive;
-	// Where a reading loop goes round again.
-	uint8_t* loop;
 	// Jumps to cold code that sets r15 and goes on to a shared routine.
 	struct Stub {
 		uint8_t* site;
@@ -1447,55 +1445,6 @@ static void goOn(struct Compiler* c, uint32_t target, bool thumb) {
 	c->links[(*c->linkCount)++] = (struct JitLink) { .key = (target & ~1u) | thumb, .site = site };
 }
 
-// A reading loop's branch back: when the registers it writes and the flags are as the last pass
-// left them, the time goes to the end of the slice; otherwise they're kept for the next pass, which
-// runs while there's time.
-static void emitIdleLoop(struct Compiler* c, const struct Inst* in) {
-	struct Emitter* e = &c->e;
-	struct JitIdle* idle = &c->block->idle;
-	uint32_t const r15 = (in->target & ~1u) + (in->thumb ? 2 : 4);
-	struct Opnd const valid = M(RAX, (int32_t) offsetof(struct JitIdle, valid));
-	xMovI64(e, RAX, (uint64_t) (uintptr_t) idle);
-	xAluI(e, X_CMP, 1, valid, 0);
-	uint8_t* keeps[18];
-	int keepCount = 0;
-	keeps[keepCount++] = xJcc(e, CC_E, NULL);
-	for (int r = 0; r < 15; ++r) {
-		if (idle->written >> r & 1) {
-			loadGuest(c, RCX, r, in);
-			xAluRM(e, X_CMP, 4, RCX, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 4 * (size_t) r)));
-			keeps[keepCount++] = xJcc(e, CC_NE, NULL);
-		}
-	}
-	if (idle->written >> 16 & 1) {
-		xMovRR(e, 4, RCX, FLAGS);
-		xAluI(e, X_AND, 4, R(RCX), FX_ALL);
-		xAluRM(e, X_CMP, 4, RCX, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 64)));
-		keeps[keepCount++] = xJcc(e, CC_NE, NULL);
-	}
-	xTest(e, 8, R(CYCLES), CYCLES);
-	uint8_t* later = xJcc(e, CC_NS, NULL);
-	xMovI(e, CYCLES, 0);
-	patchHere(e, later);
-	addStub(c, xJmp(e, NULL), r15, c->jc->exit);
-	for (int i = 0; i < keepCount; ++i) {
-		patchHere(e, keeps[i]);
-	}
-	for (int r = 0; r < 15; ++r) {
-		if (idle->written >> r & 1) {
-			loadGuest(c, RCX, r, in);
-			xStore(e, 4, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 4 * (size_t) r)), RCX);
-		}
-	}
-	xMovRR(e, 4, RCX, FLAGS);
-	xAluI(e, X_AND, 4, R(RCX), FX_ALL);
-	xStore(e, 4, M(RAX, (int32_t) (offsetof(struct JitIdle, regs) + 64)), RCX);
-	xStoreI(e, 1, valid, 1);
-	xTest(e, 8, R(CYCLES), CYCLES);
-	addStub(c, xJcc(e, CC_NS, NULL), r15, c->jc->exit);
-	xJmp(e, c->loop);
-}
-
 static void emitBranch(struct Compiler* c, const struct Inst* in, const struct Inst* bl1) {
 	struct Emitter* e = &c->e;
 	flush(c);
@@ -1504,11 +1453,7 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, const struct I
 		if (in->link) {
 			storeGuestImm(c, 14, in->address + 4);
 		}
-		if (c->block->isIdle && !in->link && (in->target & ~1u) == (c->block->key & ~1u)) {
-			emitIdleLoop(c, in);
-		} else {
-			goOn(c, in->target, in->thumb);
-		}
+		goOn(c, in->target, in->thumb);
 	} else if (in->kind == I_BLX) {
 		storeGuestImm(c, 14, in->address + 4);
 		xAluI(e, X_OR, 4, cpsrSlot(c->core), PSR_T);
@@ -1559,12 +1504,7 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 	e->end = jit->codeNext + BLOCK_ROOM;
 	*linkCount = 0;
 	block->entry = e->p;
-	if (block->isIdle) {
-		xMovI64(e, RAX, (uint64_t) (uintptr_t) &block->idle.valid);
-		xStoreI(e, 1, M(RAX, 0), 0);
-	}
 	// The guard: a jump to the next instruction until the block's code changes.
-	c->loop = e->p;
 	block->guard = xJmp(e, NULL);
 	patchHere(e, block->guard);
 	liveFlags(core, insts, count, c->live);

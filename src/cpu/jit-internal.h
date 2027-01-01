@@ -11,7 +11,7 @@
 
 #include <stddef.h>
 
-// The recompiler's own structures (blocks, links, code pages, reading loops) and what jit.c and the
+// The recompiler's own structures (blocks, links, code pages) and what jit.c and the
 // backends share.
 
 enum {
@@ -40,9 +40,9 @@ struct JitInst {
 // start up to its own.
 //
 // Before a block's first is its head, which isn't run: the block's index in link, its key in imm,
-// whether it's still valid in before and whether it's a reading loop in at. What goes on to another
-// block keeps where that one's head is (an index in JitCore.plain, 0 for none yet): then all that going
-// there takes is beside the operations it runs next.
+// and whether it's still valid in before. What goes on to another block keeps where that one's head is
+// (an index in JitCore.plain, 0 for none yet): then all that going there takes is beside the operations
+// it runs next.
 struct PlainOp {
 	// Where in plainRun it's run (while the operations are worked out: its kind).
 	int32_t run;
@@ -83,16 +83,6 @@ static inline uint32_t jitSlot(uint32_t key) {
 	return (key * JIT_HASH) >> (32 - JIT_TABLE_BITS);
 }
 
-// A loop that only reads: a block ending in a branch back to its start, with loads and register
-// operations alone. When the registers it writes (and the flags) come out of a pass as they came
-// out of the one before, nothing changes until the slice ends, so the CPU's time goes there.
-struct JitIdle {
-	// Registers written (bit 16 for the flags), and the values after the last pass.
-	uint32_t written;
-	bool valid;
-	uint32_t regs[17];
-};
-
 // A place where a block goes on to another, by key, to be pointed at that block's code.
 struct JitLink {
 	uint32_t key;
@@ -117,8 +107,6 @@ struct Block {
 	uint8_t* leave;
 	// The next block (index + 1) in the same slot of the table, 0 for none.
 	uint32_t next;
-	bool isIdle;
-	struct JitIdle idle;
 	// The CPU's mode as the block was compiled (its code checks it where it matters).
 	uint8_t mode;
 };

@@ -500,74 +500,6 @@ static bool endsBlock(const struct JitCore* c, int core, const struct Inst* in) 
 	return true;
 }
 
-// Whether a block is a reading loop (jit-internal.h), and which registers it writes.
-static bool readingLoop(const struct JitInst* insts, int count, uint32_t address, uint32_t* written) {
-	const struct Inst* last = &insts[count - 1].in;
-	if (last->kind != I_B || last->link || (last->target & ~1u) != address) {
-		return false;
-	}
-	uint32_t w = 0;
-	bool loads = false;
-	for (int i = 0; i < count - 1; ++i) {
-		const struct Inst* in = &insts[i].in;
-		switch (in->kind) {
-		case I_ALU:
-			if (in->rd == 15 || (!in->op2.isImm && in->op2.byReg && in->op2.rs == 15)) {
-				return false;
-			}
-			if (in->op < ALU_TST || in->op > ALU_CMN) {
-				w |= 1u << in->rd;
-			}
-			if (in->setFlags) {
-				w |= 1u << 16;
-			}
-			break;
-		case I_MEM:
-			if (!in->load || in->rd == 15 || in->writeback || in->size == 8) {
-				return false;
-			}
-			w |= 1u << in->rd;
-			loads = true;
-			break;
-		case I_MUL:
-			if (in->rd == 15) {
-				return false;
-			}
-			w |= 1u << in->rd | (in->setFlags ? 1u << 16 : 0);
-			break;
-		case I_MRS:
-			if (in->rd == 15) {
-				return false;
-			}
-			w |= 1u << in->rd;
-			break;
-		default:
-			return false;
-		}
-	}
-	*written = w | (last->cond != COND_AL ? 0 : 0);
-	return loads;
-}
-
-static bool idleSame(const struct ArmCpu* cpu, const struct JitIdle* idle) {
-	for (int r = 0; r < 15; ++r) {
-		if ((idle->written >> r & 1) && cpu->r[r] != idle->regs[r]) {
-			return false;
-		}
-	}
-	return !(idle->written >> 16 & 1) || cpu->cpsr == idle->regs[16];
-}
-
-static void idleKeep(const struct ArmCpu* cpu, struct JitIdle* idle) {
-	for (int r = 0; r < 15; ++r) {
-		if (idle->written >> r & 1) {
-			idle->regs[r] = cpu->r[r];
-		}
-	}
-	idle->regs[16] = cpu->cpsr;
-	idle->valid = true;
-}
-
 // The instruction at an address as a block that isn't kept.
 static struct Block* once(struct NDS* nds, struct JitCore* c, uint32_t address, bool thumb) {
 	struct Jit* j = nds->jit;
@@ -628,13 +560,11 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	b->entry = NULL;
 	b->guard = NULL;
 	b->leave = NULL;
-	b->isIdle = readingLoop(&c->pool[first], count, address, &b->idle.written);
 	b->mode = (uint8_t) c->ops.cpu(nds)->mode;
-	b->idle.valid = false;
 	b->plain = NULL;
 	if (c->plain) {
 		b->plain = &c->plain[c->plainUsed];
-		*b->plain = (struct PlainOp) { .link = index, .imm = b->key, .before = 1, .at = b->isIdle };
+		*b->plain = (struct PlainOp) { .link = index, .imm = b->key, .before = 1 };
 		uint32_t const from = ++c->plainUsed;
 		c->plainUsed += c->ops.plainOps(&c->pool[first], count, &c->plain[from]);
 		for (uint32_t i = from; i < c->plainUsed; ++i) {
@@ -734,7 +664,6 @@ static inline __attribute__((always_inline)) void runUntil(struct NDS* nds, int 
 		cpu->time = nds->now;
 	}
 	nds->jitUntil = until;
-	struct Block* looping = NULL;
 	while (cpu->time < until) {
 		if (cpu->halted) {
 			cpu->time = until;
@@ -752,12 +681,10 @@ static inline __attribute__((always_inline)) void runUntil(struct NDS* nds, int 
 			}
 			if (j->uncached) {
 				runBlock(nds, c, cpu, once(nds, c, address, thumb), &j->onceInst);
-				looping = NULL;
 				continue;
 			}
 		}
 		if (plain && !nds->jitExit && plainGo(nds, c, address | thumb, until)) {
-			looping = NULL;
 			continue;
 		}
 		// A compiled block's entry where the indirect jumps find it (kept to valid blocks alone)
@@ -777,25 +704,10 @@ static inline __attribute__((always_inline)) void runUntil(struct NDS* nds, int 
 			c->enter(nds, b->entry);
 			continue;
 		}
-		// The block interpreter keeps a reading loop's passes as the compiled code does.
-		if (b != looping) {
-			b->idle.valid = false;
-		}
-		looping = NULL;
 		if (plain && b != &j->once && !nds->jitExit) {
 			c->ops.plainRun(nds, c, b->plain, until);
 		} else {
 			runBlock(nds, c, cpu, b, b == &j->once ? &j->onceInst : &c->pool[b->first]);
-		}
-		if (b->isIdle && cpu->r[15] == (b->key & ~1u) + (thumb ? 2 : 4)) {
-			if (b->idle.valid && idleSame(cpu, &b->idle)) {
-				if (cpu->time < until) {
-					cpu->time = until;
-				}
-			} else {
-				idleKeep(cpu, &b->idle);
-				looping = b;
-			}
 		}
 	}
 }

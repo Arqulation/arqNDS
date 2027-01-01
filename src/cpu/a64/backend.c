@@ -408,8 +408,6 @@ struct Compiler {
 	// Whether each instruction's flags are read before being written again.
 	bool live[MAX_INSTS];
 	bool flagsLive;
-	// Where a reading loop goes round again.
-	uint8_t* loop;
 	// Branches to cold code that sets r15 (unless it's NO_R15) and goes on to a shared routine.
 	struct Stub {
 		uint8_t* site;
@@ -1398,50 +1396,6 @@ static void goOn(struct Compiler* c, uint32_t target, bool thumb) {
 	c->links[(*c->linkCount)++] = (struct JitLink) { .key = (target & ~1u) | thumb, .site = site };
 }
 
-// A reading loop's branch back: when the registers it writes and the flags are as the last pass
-// left them, the time goes to the end of the slice; otherwise they're kept for the next pass, which
-// runs while there's time.
-static void emitIdleLoop(struct Compiler* c, const struct Inst* in) {
-	struct Emitter* e = &c->e;
-	struct JitIdle* idle = &c->block->idle;
-	uint32_t const r15 = (in->target & ~1u) + (in->thumb ? 2 : 4);
-	uint32_t const regs = offsetof(struct JitIdle, regs);
-	aMovImm64(e, 8, (uint64_t) (uintptr_t) idle);
-	aLdrb(e, 16, 8, offsetof(struct JitIdle, valid));
-	uint8_t* keeps[18];
-	int keepCount = 0;
-	keeps[keepCount++] = aCbz(e, 16, NULL);
-	for (int r = 0; r < 15; ++r) {
-		if (idle->written >> r & 1) {
-			aLdr(e, 16, 8, regs + 4 * (uint32_t) r);
-			aDp(e, A_SUBS, ZR, hostReg[r], 16, S_LSL, 0);
-			keeps[keepCount++] = aBcond(e, C_NE, NULL);
-		}
-	}
-	if (idle->written >> 16 & 1) {
-		aLdr(e, 16, 8, regs + 64);
-		aDp(e, A_SUBS, ZR, FLAGS, 16, S_LSL, 0);
-		keeps[keepCount++] = aBcond(e, C_NE, NULL);
-	}
-	cmpZeroX(e, CYCLES);
-	aCselX(e, CYCLES, CYCLES, ZR, C_GE);
-	addStub(c, aB(e, NULL), r15, c->jc->exit);
-	for (int i = 0; i < keepCount; ++i) {
-		patchHere(e, keeps[i]);
-	}
-	for (int r = 0; r < 15; ++r) {
-		if (idle->written >> r & 1) {
-			aStr(e, hostReg[r], 8, regs + 4 * (uint32_t) r);
-		}
-	}
-	aStr(e, FLAGS, 8, regs + 64);
-	aMovImm(e, 16, 1);
-	aStrb(e, 16, 8, offsetof(struct JitIdle, valid));
-	cmpZeroX(e, CYCLES);
-	addStub(c, aBcond(e, C_GE, NULL), r15, c->jc->exit);
-	aB(e, c->loop);
-}
-
 static void emitBranch(struct Compiler* c, const struct Inst* in, const struct Inst* bl1) {
 	struct Emitter* e = &c->e;
 	flush(c);
@@ -1450,11 +1404,7 @@ static void emitBranch(struct Compiler* c, const struct Inst* in, const struct I
 		if (in->link) {
 			storeGuestImm(c, 14, in->address + 4);
 		}
-		if (c->block->isIdle && !in->link && (in->target & ~1u) == (c->block->key & ~1u)) {
-			emitIdleLoop(c, in);
-		} else {
-			goOn(c, in->target, in->thumb);
-		}
+		goOn(c, in->target, in->thumb);
 	} else if (in->kind == I_BLX) {
 		storeGuestImm(c, 14, in->address + 4);
 		aLdr(e, 16, NDS_REG, cpsrOffset(c->core));
@@ -1507,12 +1457,7 @@ bool backendCompile(struct Jit* jit, int core, struct Block* block, const struct
 	e->end = jit->codeNext + BLOCK_ROOM;
 	*linkCount = 0;
 	block->entry = e->p;
-	if (block->isIdle) {
-		aMovImm64(e, 16, (uint64_t) (uintptr_t) &block->idle.valid);
-		aStrb(e, ZR, 16, 0);
-	}
 	// The guard: a branch to the next instruction until the block's code changes.
-	c->loop = e->p;
 	block->guard = aB(e, NULL);
 	patchHere(e, block->guard);
 	liveFlags(core, insts, count, c->live);

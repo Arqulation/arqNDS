@@ -865,15 +865,14 @@ jump:
 		goto gone;
 	}
 next:
-	// The next block looked up, if it's made, and kept for the next time. One that only reads is left
-	// to jitRun, which keeps its passes.
-	if (time >= until || head->at) {
+	// The next block looked up, if it's made, and kept for the next time.
+	if (time >= until) {
 		c->plainNext = link ? *link : 0;
 		goto leave;
 	}
 	value = plainFind(c, (cpu->cpsr & PSR_T) ? to | 1 : to & ~3u);
 	go = plain + value;
-	if (!value || go->at) {
+	if (!value) {
 		goto leave;
 	}
 	if (link) {
