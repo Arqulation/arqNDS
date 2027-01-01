@@ -324,6 +324,10 @@ bool ndsPowerOn(struct NDS* nds) {
 }
 
 static void reset(struct NDS* nds, bool powerOn) {
+	// The drawing and geometry threads read the console, so they finish before it is cleared.
+	video2dSync(nds);
+	gpu3dSync(nds);
+	gpu3dSyncGeometry(nds);
 	struct Cart* cart = nds->cart;
 	nds->cart = NULL;
 	uint8_t* main = nds->main;
