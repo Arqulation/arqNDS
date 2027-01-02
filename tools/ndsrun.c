@@ -3,6 +3,10 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Licensed under the GNU General Public License, version 2 or (at your option) any later version: see LICENSE. */
 #define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+// mkdtemp, which macOS's headers otherwise leave out
+#define _DARWIN_C_SOURCE
+#endif
 #include "nds.h"
 #include "dsi.h"
 

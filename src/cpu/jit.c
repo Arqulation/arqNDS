@@ -8,6 +8,7 @@
 
 #include "jit-internal.h"
 
+#include "codemem.h"
 #include "dsi.h"
 
 #include <stdio.h>
@@ -102,11 +103,13 @@ bool jitCreate(struct NDS* nds) {
 	}
 	const char* env = getenv("NDS_JIT");
 	if (!env || atoi(env) != 0) {
-		void* code = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		void* code = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, CODEMEM_FLAGS, -1, 0);
 		if (code != MAP_FAILED) {
 			j->code = code;
 			j->codeEnd = j->code + CODE_SIZE;
+			codeMemWrite();
 			j->compiles = backendInit(j);
+			codeMemRun();
 		}
 	}
 	nds->jit = j;
@@ -575,7 +578,10 @@ static struct Block* compile(struct NDS* nds, int core, uint32_t address, bool t
 	if (j->compiles) {
 		struct JitLink links[MAX_LINKS];
 		int linkCount = 0;
-		if (!backendCompile(j, core, b, &c->pool[first], links, &linkCount)) {
+		codeMemWrite();
+		bool const compiled = backendCompile(j, core, b, &c->pool[first], links, &linkCount);
+		codeMemRun();
+		if (!compiled) {
 			c->blockCount--;
 			c->poolUsed = first;
 			jitFlush(nds);
