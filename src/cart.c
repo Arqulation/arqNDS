@@ -9,6 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // The game card, after GBATEK's "DS Cartridges, Encryption, Firmware" chapter. The emulator starts
 // games the way the BIOS and firmware leave them (direct boot), so the card is already in its main
@@ -318,28 +324,104 @@ bool cartDsiPartMissing(const uint8_t* rom, uint32_t size) {
 	return length > BLOCK && !memcmp(rom + at, rom + at + BLOCK, length - BLOCK);
 }
 
+// The ROM is kept in a mapping of its chip's size (the next power of two): a game's file is mapped
+// there, so that only what the game reads is in memory, and can go again. What is past its end is
+// never touched: cartWord reads it as FFh.
+static uint32_t chipSize(uint32_t size) {
+	uint32_t mirror = 0x20000;
+	while (mirror < size) {
+		mirror <<= 1;
+	}
+	return mirror;
+}
+
+#if defined(_WIN32)
+// Windows can't map a file over a part of another mapping: the game is copied, as ever.
+static uint8_t* mapChip(uint32_t size) {
+	return malloc(chipSize(size));
+}
+
+uint8_t* cartMapFile(const char* path, size_t* size) {
+	(void) path, (void) size;
+	return NULL;
+}
+
+void cartUnmap(uint8_t* rom, size_t size) {
+	(void) size;
+	free(rom);
+}
+#else
+static uint8_t* mapChip(uint32_t size) {
+	void* const chip = mmap(NULL, chipSize(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return chip == MAP_FAILED ? NULL : chip;
+}
+
+uint8_t* cartMapFile(const char* path, size_t* size) {
+	int const fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return NULL;
+	}
+	struct stat st;
+	uint8_t* chip = NULL;
+	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0x200 && st.st_size <= 0x20000000) {
+		chip = mapChip((uint32_t) st.st_size);
+		// Private: what the emulator writes (the secure area, the DLDI driver) stays in memory.
+		if (chip && mmap(chip, (size_t) st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, 0) == MAP_FAILED) {
+			munmap(chip, chipSize((uint32_t) st.st_size));
+			chip = NULL;
+		}
+		*size = (size_t) st.st_size;
+	}
+	close(fd);
+	return chip;
+}
+
+void cartUnmap(uint8_t* rom, size_t size) {
+	if (rom) {
+		munmap(rom, chipSize((uint32_t) size));
+	}
+}
+#endif
+
+static uint32_t cartWord(const struct Cart* cart, uint32_t at) {
+	at &= cart->mirrorMask;
+	if ((uint64_t) at + 4 <= cart->size) {
+		return read32(cart->rom + at);
+	}
+	uint32_t word = 0;
+	for (uint32_t i = 0; i < 4; ++i) {
+		word |= (uint32_t) (at + i < cart->size ? cart->rom[at + i] : 0xFF) << (8 * i);
+	}
+	return word;
+}
+
 bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 	if (!headerFits(rom, size)) {
+		return false;
+	}
+	uint8_t* const chip = mapChip(size);
+	if (!chip) {
+		return false;
+	}
+	memcpy(chip, rom, size);
+	return cartLoadMapped(nds, chip, size);
+}
+
+bool cartLoadMapped(struct NDS* nds, uint8_t* rom, uint32_t size) {
+	if (!headerFits(rom, size)) {
+		cartUnmap(rom, size);
 		return false;
 	}
 	cartUnload(nds);
 	struct Cart* cart = calloc(1, sizeof(*cart));
 	if (!cart) {
+		cartUnmap(rom, size);
 		return false;
 	}
-	uint32_t mirror = 0x20000;
-	while (mirror < size) {
-		mirror <<= 1;
-	}
-	cart->rom = malloc(mirror);
-	if (!cart->rom) {
-		free(cart);
-		return false;
-	}
-	memcpy(cart->rom, rom, size);
+	uint32_t const mirror = chipSize(size);
+	cart->rom = rom;
 	cart->dldi = dldiPatch(cart->rom, size);
-	// A trimmed image reads as the FFh padding the rest of a chip holds.
-	memset(cart->rom + size, 0xFF, mirror - size);
+	// A trimmed image reads as the FFh padding the rest of a chip holds (cartWord).
 	cart->size = size;
 	cart->mirrorMask = mirror - 1;
 	memcpy(cart->gameCode, rom + 0xC, 4);
@@ -398,7 +480,7 @@ bool cartLoad(struct NDS* nds, const uint8_t* rom, uint32_t size) {
 
 void cartUnload(struct NDS* nds) {
 	if (nds->cart) {
-		free(nds->cart->rom);
+		cartUnmap(nds->cart->rom, nds->cart->size);
 		free(nds->cart->save);
 		free(nds->cart->nand);
 		free(nds->cart->dsiSave[0]);
@@ -416,7 +498,7 @@ void cartDirectBoot(struct NDS* nds) {
 	// The ARM9 code, with its secure area decrypted.
 	for (uint32_t i = 0; i < size9; i += 4) {
 		uint32_t at = rom9 + i;
-		uint32_t value = read32(cart->rom + (at & cart->mirrorMask));
+		uint32_t value = cartWord(cart, at);
 		ndsWrite9(nds, ram9 + i, value, 4);
 	}
 	if (rom9 >= 0x4000 && rom9 < 0x8000) {
@@ -437,7 +519,7 @@ void cartDirectBoot(struct NDS* nds) {
 	}
 	for (uint32_t i = 0; i < size7; i += 4) {
 		uint32_t at = rom7 + i;
-		ndsWrite7(nds, ram7 + i, read32(cart->rom + (at & cart->mirrorMask)), 4);
+		ndsWrite7(nds, ram7 + i, cartWord(cart, at), 4);
 	}
 	// The header at 27FFE00h, and what the BIOS and firmware leave around it ("BIOS RAM Usage").
 	for (int i = 0; i < 0x170; i += 4) {
@@ -482,7 +564,7 @@ static uint32_t romWord(const struct Cart* cart, uint32_t address) {
 	if (address < 0x8000) {
 		address = 0x8000 + (address & 0x1FF);
 	}
-	return read32(cart->rom + (address & cart->mirrorMask & ~3u));
+	return cartWord(cart, address & ~3u);
 }
 
 // Bus cycles per byte at the transfer's clock rate, in ARM9 cycles.
@@ -627,12 +709,12 @@ void cartEvent(struct NDS* nds) {
 	case CART_SECURE: {
 		// A block of the secure area, as it is, without the data mode's redirect below 8000h.
 		uint32_t at = cart->address | ((cart->moved) & 0xFFF);
-		cart->word = read32(cart->rom + (at & cart->mirrorMask & ~3u));
+		cart->word = cartWord(cart, at & ~3u);
 		break;
 	}
 	case CART_HEADER:
 		// The header, repeated every 1000h bytes.
-		cart->word = read32(cart->rom + (cart->moved & 0xFFC));
+		cart->word = cartWord(cart, cart->moved & 0xFFC);
 		break;
 	case CART_CHIP_ID:
 		cart->word = cart->chipId;

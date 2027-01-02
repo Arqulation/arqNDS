@@ -2535,7 +2535,13 @@ bool retro_load_game(const struct retro_game_info* game) {
 		log_cb(RETRO_LOG_INFO, "arqNDS: built in:%s%s%s\n", bios9 ? "" : " bios9.bin", bios7 ? "" : " bios7.bin", firmware ? "" : " firmware.bin");
 	}
 	snprintf(gamePath, sizeof(gamePath), "%s", game->path);
-	uint8_t* rom = readGame(game->path, &nr);
+	// A plain file with no patch beside it stays on the card, mapped.
+	bool mapped = !arqHasExtension(game->path, "zip") && !arqHasExtension(game->path, "7z") && !patchesBeside(game->path);
+	uint8_t* rom = mapped ? cartMapFile(game->path, &nr) : NULL;
+	if (!rom) {
+		mapped = false;
+		rom = readGame(game->path, &nr);
+	}
 	if (!rom || nr < 0x200) {
 		free(bios9);
 		free(bios7);
@@ -2548,7 +2554,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	// of the game leaves it as it was.
 	char patchName[256] = "";
 	void* patched = rom;
-	int const patches = patchGame(game->path, &patched, &nr, patchName, sizeof(patchName));
+	int const patches = mapped ? 0 : patchGame(game->path, &patched, &nr, patchName, sizeof(patchName));
 	rom = patched;
 	if (patches) {
 		char text[320];
@@ -2607,12 +2613,16 @@ bool retro_load_game(const struct retro_game_info* game) {
 		cameraAvailable = environ_cb(RETRO_ENVIRONMENT_GET_CAMERA_INTERFACE, &camera) && camera.start;
 	}
 	bool const systemOk = nds && ndsLoadSystem(nds, bios9, n9, bios7, n7, firmware, nf);
-	bool ok = systemOk && ndsLoadGame(nds, rom, nr);
 	bool const encrypted = !bios7 && ndsNeedsBios7(rom, nr);
+	bool ok = systemOk && (mapped ? ndsLoadGameMapped(nds, rom, nr) : ndsLoadGame(nds, rom, nr));
 	free(bios9);
 	free(bios7);
 	free(firmware);
-	free(rom);
+	if (!mapped) {
+		free(rom);
+	} else if (!systemOk) {
+		cartUnmap(rom, nr);
+	}
 	if (!ok) {
 		ndsDestroy(nds);
 		nds = NULL;

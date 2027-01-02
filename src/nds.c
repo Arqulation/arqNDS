@@ -147,6 +147,14 @@ bool ndsLoadGame(struct NDS* nds, const uint8_t* rom, size_t size) {
 	return size <= 0x80000000u && cartLoad(nds, rom, (uint32_t) size);
 }
 
+bool ndsLoadGameMapped(struct NDS* nds, uint8_t* rom, size_t size) {
+	if (!memcmp(nds->bios7, ndsOpenBios7, SIZE_BIOS7) && ndsNeedsBios7(rom, size)) {
+		cartUnmap(rom, size);
+		return false;
+	}
+	return cartLoadMapped(nds, rom, (uint32_t) size);
+}
+
 // A DS card's secure area (its first 2K at 4000h, where the ARM9 binary starts there) as dumped from
 // the card, KEY1-encrypted: not yet "encryObj", nor E7FFDEFFh twice as a decrypted dump has it, nor
 // homebrew's, which never was encrypted (cartPlainSecureArea).
