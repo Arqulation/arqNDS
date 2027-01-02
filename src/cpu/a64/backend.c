@@ -1111,7 +1111,7 @@ static void emitMrs(struct Compiler* c, const struct Inst* in) {
 // An MRC from p15 that cp15ReadCompiles answers.
 static void emitCp15Read(struct Compiler* c, const struct Inst* in) {
 	struct Emitter* e = &c->e;
-	uint32_t value;
+	uint32_t value = 0;
 	int const kind = cp15ReadCompiles(c->core, in, &value);
 	uint8_t* skip = condSkip(c, in->cond);
 	if (kind == CP15_FIELD) {
