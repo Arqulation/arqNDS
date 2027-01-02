@@ -6,6 +6,7 @@
 #define ARQ_NDS_CART_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct NDS;
@@ -100,6 +101,11 @@ struct Cart {
 };
 
 bool cartLoad(struct NDS*, const uint8_t* rom, uint32_t size);
+// A game's file without a copy of it in memory: cartMapFile maps it (NULL when it can't), and
+// cartLoadMapped takes the mapping, also when it fails. cartUnmap is for one not handed over.
+uint8_t* cartMapFile(const char* path, size_t* size);
+bool cartLoadMapped(struct NDS*, uint8_t* rom, uint32_t size);
+void cartUnmap(uint8_t* rom, size_t size);
 void cartUnload(struct NDS*);
 // Copies the boot code into memory and sets up what the BIOS and firmware leave behind.
 void cartDirectBoot(struct NDS*);

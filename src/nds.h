@@ -498,6 +498,8 @@ extern const uint8_t ndsDldiDriver[];
 // is refused (cartLoad), and so is one whose secure area is still encrypted with the built-in ARM7
 // BIOS, which hasn't the console's key table to decrypt it (ndsNeedsBios7).
 bool ndsLoadGame(struct NDS*, const uint8_t* rom, size_t size);
+// The same with a mapping of cartMapFile, which it takes, also when it fails.
+bool ndsLoadGameMapped(struct NDS*, uint8_t* rom, size_t size);
 bool ndsNeedsBios7(const uint8_t* rom, size_t size);
 // Starts the game as the firmware would have left it (direct boot).
 void ndsReset(struct NDS*);
