@@ -3061,6 +3061,11 @@ void retro_run(void) {
 		ndsSwitchFast(nds, fast);
 	}
 	input_poll_cb();
+#ifdef ARQ_NDS_GPU
+	if (device && hw.context_type != RETRO_HW_CONTEXT_NONE && hw.context_type != RETRO_HW_CONTEXT_VULKAN) {
+		gfxGlForget(device);   // (the frontend drew in the same context since the last frame)
+	}
+#endif
 	gpuApply();
 	readLayout();
 	readImages();
